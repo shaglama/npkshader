@@ -27,7 +27,9 @@ llc-opt-flags = ["-O2", "-filetype=obj", "-relocation-model=static"]
 opt-flags     = ["-O2", "-S"]
 lld-flags     = ["-static"]
 
-# EMPTY ON PURPOSE: a leaf package. It depends on Nitpick and on no other repository of this stack.
+# EMPTY ON PURPOSE: a leaf package. No module under `src/` depends on another repository of this stack.
+# Three late test programs import `npkvulkan` (tests/test_safety_lavapipe.npk, tests/test_layout_lavapipe_roundtrip.npk,
+# tests/test_gui_frag_vk_fb_parity.npk); their [[test]] tables are added when `npkvulkan` can be built, not before.
 [dependencies]
 
 # Compile, link, run, exit 0. Add a table for each suite as its directory gets its first test, not before.

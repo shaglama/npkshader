@@ -5,7 +5,7 @@ Date: 2026-12-27
 
 - **Upstream Repository**: `https://github.com/shaglama/npkshader` (skeleton commit `d73e5f1fb6e25599b7ed6a45162ca75cbdd36c33`)
 - **Ecosystem Build Tier**: `Tier 0` (Linux-only)
-- **Scope**: `32` Work Packages | `13` Frozen Interface Ports | `24` Acceptance Gates
+- **Scope**: `34` Work Packages | `15` Frozen Interface Ports | `27` Acceptance Gates
 
 ## Included Blueprints
 - `research/NPKSHADER-MASTER-BLUEPRINT.md`
