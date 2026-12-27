@@ -1,0 +1,127 @@
+// Phase-0 Executable Seed & NIKOS Formal Soundness Harness for npkshader (shaglama/npkshader).
+mod:npkshader_seed;
+
+pub fixed int64:LAYOUT_SCALAR_VK14  = 1i64; // Vulkan 1.4 scalarBlockLayout (natural scalar alignment)
+pub fixed int64:LAYOUT_STD430_WGSL  = 2i64; // WGSL / std430 (vec3 align = 16, size = 12!)
+pub fixed int64:LAYOUT_HLSL_CBUFFER = 3i64; // D3D12 HLSL cbuffer (16B register rows; vectors never straddle 16B boundary!)
+
+// 1. Tint/Naga-Style Runtime Array Bounds-Clamping Pass Helper (`clamp(idx, 0, len - 1)` on the signed index, so `-5` reads element 0; `len == 0` answers 0 and the caller must skip the access).
+pub func:clamp_shader_array_index = uint32(int64:raw_idx, uint32:arr_len) pure never fails {
+    if (arr_len == 0u32) { pass 0u32; }
+    if (raw_idx <= 0i64) { pass 0u32; }
+    uint32:max_idx = arr_len - 1u32;
+    if (raw_idx >= (max_idx => int64)) { pass max_idx; }
+    pass (raw_idx =>! uint32);
+};
+
+// 2. W3C WGSL Integer Division Sanitizer (prevents SPIR-V `OpSDiv` UB on `rhs == 0` AND signed overflow `INT32_MIN / -1`!).
+// Per WGSL spec, runtime `lhs / 0` returns `lhs`, and `INT32_MIN / -1` wraps/returns `INT32_MIN` without trapping.
+pub func:sanitize_wgsl_sdiv_i32 = int32(int32:lhs, int32:rhs) pure never fails {
+    int64:l64 = lhs => int64;
+    int64:r64 = rhs => int64;
+    if (r64 == 0i64) { pass lhs; }
+    int64:i32_min64 = (0i64 - 2147483647i64) - 1i64;
+    if ((l64 == i32_min64) && (r64 == (0i64 - 1i64))) { pass lhs; }
+    int64:quot = l64 / r64;
+    pass (quot =>! int32);
+};
+
+// 3. Multi-API Host/Shader Struct Member Offset & Next-Cursor Calculator (`scalarBlockLayout` vs `WGSL/std430` vs `HLSL cbuffer`).
+#[derive(Copy)]
+pub struct:MemberPlacement = {
+    int64:member_off;
+    int64:next_off;
+    int64:member_align;
+};
+
+pub func:place_vector_member = MemberPlacement(int64:curr_off, int64:lanes, int64:layout_mode) pure never fails {
+    int64:off0 = is (curr_off < 0i64) : 0i64 : (is (curr_off > 65536i64) : 65536i64 : curr_off);
+    int64:n = is (lanes < 1i64) : 1i64 : (is (lanes > 4i64) : 4i64 : lanes);
+    int64:byte_sz = n * 4i64;
+
+    if (layout_mode == 1i64) {
+        // Vulkan 1.4 scalarBlockLayout: vec2/vec3/vec4 of f32/i32/u32 all align to 4 bytes!
+        int64:rem4 = off0 % 4i64;
+        int64:a4 = is (rem4 == 0i64) : off0 : (off0 + (4i64 - rem4));
+        pass MemberPlacement{ member_off: a4, next_off: a4 + byte_sz, member_align: 4i64 };
+    }
+    if (layout_mode == 3i64) {
+        // HLSL cbuffer: 4B base alignment, BUT if `[aligned_off, aligned_off + byte_sz)` crosses a 16-byte register boundary, bump to next 16B row!
+        int64:rem_c4 = off0 % 4i64;
+        int64:ac = is (rem_c4 == 0i64) : off0 : (off0 + (4i64 - rem_c4));
+        int64:row_rem = ac % 16i64;
+        int64:eff_off = is ((row_rem + byte_sz) > 16i64) : (ac + (16i64 - row_rem)) : ac;
+        pass MemberPlacement{ member_off: eff_off, next_off: eff_off + byte_sz, member_align: 4i64 };
+    }
+    // Default WGSL / std430: scalar=4, vec2=8, vec3=16 (size 12!), vec4=16
+    int64:al = is (n == 1i64) : 4i64 : (is (n == 2i64) : 8i64 : 16i64);
+    int64:rem_w = off0 % al;
+    int64:aw = is (rem_w == 0i64) : off0 : (off0 + (al - rem_w));
+    pass MemberPlacement{ member_off: aw, next_off: aw + byte_sz, member_align: al };
+};
+
+// 4. W3C WGSL Uniformity & Loop-Bound TDR Guard Verifier.
+pub func:verify_shader_safety_node = bool(bool:is_collective_op, bool:cf_is_uniform, int64:loop_max_trips, int64:struct_field_cnt) pure never fails {
+    if (is_collective_op && (!cf_is_uniform)) { pass false; }
+    if ((loop_max_trips < 0i64) || (loop_max_trips > 65536i64)) { pass false; }
+    // Defeats CVE-2026-40393 unbounded struct field VLA stack corruption
+    if ((struct_field_cnt < 0i64) || (struct_field_cnt > 128i64)) { pass false; }
+    pass true;
+};
+
+pub func:nikos_proof_harness = int32() never fails {
+    // 1. Array clamping: negative -> 0, OOB 99 on len 16 -> 15, len 0 -> 0
+    if ((raw clamp_shader_array_index(0i64 - 5i64, 16u32)) != 0u32) { pass 1i32; }
+    if ((raw clamp_shader_array_index(99i64, 16u32)) != 15u32) { pass 2i32; }
+    if ((raw clamp_shader_array_index(3i64, 0u32)) != 0u32) { pass 3i32; }
+
+    // 2. WGSL safe signed division: `42 / 0 -> 42`, `INT32_MIN / -1 -> INT32_MIN` without trap!
+    if ((raw sanitize_wgsl_sdiv_i32(42i32, 0i32)) != 42i32) { pass 4i32; }
+    int32:imin = (0i32 - 2147483647i32) - 1i32;
+    if ((raw sanitize_wgsl_sdiv_i32(imin, 0i32 - 1i32)) != imin) { pass 5i32; }
+
+    // 3. The classic `f32` (`curr_off = 4`) followed by `vec3<f32>` (`lanes = 3`) cross-API layout test:
+    // - scalarBlockLayout (1): member_off = 4, next_off = 16
+    // - WGSL/std430 (2):       member_off = 16 (16B align!), next_off = 28 (12B size!)
+    // - HLSL cbuffer (3):      4 + 12 == 16 <= 16 -> fits in same 16B row at member_off = 4! Whereas at curr_off = 8, 8 + 12 = 20 > 16 -> bumps to 16!
+    MemberPlacement:p_sc = raw place_vector_member(4i64, 3i64, 1i64);
+    if ((p_sc.member_off != 4i64) || (p_sc.next_off != 16i64)) { pass 6i32; }
+    MemberPlacement:p_wg = raw place_vector_member(4i64, 3i64, 2i64);
+    if ((p_wg.member_off != 16i64) || (p_wg.next_off != 28i64)) { pass 7i32; }
+    MemberPlacement:p_hl_fit = raw place_vector_member(4i64, 3i64, 3i64);
+    MemberPlacement:p_hl_bump = raw place_vector_member(8i64, 3i64, 3i64);
+    if ((p_hl_fit.member_off != 4i64) || (p_hl_bump.member_off != 16i64)) { pass 8i32; }
+
+    // 4. Reject collective derivative/barrier op in non-uniform control flow
+    if (raw verify_shader_safety_node(true, false, 64i64, 8i64)) { pass 9i32; }
+    if (!(raw verify_shader_safety_node(true, true, 64i64, 8i64))) { pass 10i32; }
+
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 0i64) { exit 2i32; }
+    exit (raw nikos_proof_harness());
+};
+
+// Exit codes: nitpick-libs/PLAYBOOK.md section 3 (DriverLeak = 103 is this stack's own; the PLAYBOOK assigns none).
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};
