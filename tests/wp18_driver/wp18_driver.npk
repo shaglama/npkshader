@@ -130,6 +130,40 @@ func:test_bundle = int32() {
     pass 0i32;
 };
 
+// A constant of the module is the same code as the constant in the function that uses it (first of all, as here).
+func:test_constants = int32() {
+    fixed string[24]:CASES = [
+        "2.0 * 3.14159274", "vec4<f32>(X)",
+        "vec3<f32>(1.0, 0.8, 0.6) * 0.5", "vec4<f32>(X, 1.0)",
+        "mat2x2<f32>(vec2<f32>(0.6, 0.8), vec2<f32>(-0.8, 0.6))", "vec4<f32>(X * uv, uv)",
+        "(64 / 5 % 7) << 2u", "vec4<f32>(f32(X) / 64.0)",
+        "u32(i32(-1)) >> 28u", "vec4<f32>(f32(X) / 64.0)",
+        "sin(1.0) + sqrt(2.0) / 3.0", "vec4<f32>(X - uv.x)",
+        "array<f32, 3>(0.1, 0.2, 0.3)", "vec4<f32>(X[1])",
+        "1.5 < 2.0 && !false", "vec4<f32>(f32(X), uv, 1.0)",
+        "vec4<f32>(0.1, 0.2, 0.3, 0.4).zyx", "vec4<f32>(X, uv.x)",
+        "i32(2.75) * 3", "vec4<f32>(f32(X) / 9.0)",
+        "max(vec2<f32>(0.5), vec2<f32>(0.25, 0.75))", "vec4<f32>(X, uv)",
+        "bool(3) == (7 > 4)", "vec4<f32>(f32(X))"
+    ];
+    string:head = "@gui_fragment fn g(uv: vec2<f32>, r: vec2<f32>, t: f32) -> vec4<f32> { ";
+    int64:k = 0i64;
+    while (k < 24i64) decreases (24i64 - k) {
+        string:decl = raw join3("const X = ", CASES[k], "; ");
+        string:use_it = raw join3("return ", CASES[k +% 1i64], "; }\n");
+        CompiledShaderBundle:outside = relay compiled(string_concat(decl, string_concat(head, use_it)), 31u32);
+        CompiledShaderBundle:inside = relay compiled(string_concat(head, string_concat(decl, use_it)), 31u32);
+        if ((!outside.ok) || (!inside.ok) || (outside.npkshd.count != inside.npkshd.count)) { pass (50i32 +% ((k / 2i64) =>! int32)); }
+        int64:i = 0i64;
+        while (i < outside.npkshd.count) decreases (outside.npkshd.count - i) {
+            if (outside.npkshd[i] != inside.npkshd[i]) { pass (70i32 +% ((k / 2i64) =>! int32)); }
+            i = i +% 1i64;
+        }
+        k = k +% 2i64;
+    }
+    pass 0i32;
+};
+
 // --- Files for the Script --------------------------------------------------
 
 func:stem_of = string(string:path) never fails {
@@ -349,7 +383,9 @@ func:main = int32(cstring[]:argv) {
         int32:r0 = raw test_hash();
         if (r0 != 0i32) { exit r0; }
         int32:r1 = test_bundle() ?! EShdIrInvalid;
-        exit r1;
+        if (r1 != 0i32) { exit r1; }
+        int32:r2 = test_constants() ?! EShdIrInvalid;
+        exit r2;
     }
     string:mode = raw text_of(argv[1i64]);
     int32:r = 2i32;

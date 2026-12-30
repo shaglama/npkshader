@@ -22,8 +22,8 @@
 # condition as a flag in memory, and NIKOS would not learn that neither holds
 # behind it.
 #
-# NIKOS_KEEP=DIR keeps the analyzed IR and the results as DIR/PROGRAM.ENTRY.ll and
-# .DOMAIN.db, to find in them what no harness reaches.
+# NIKOS_KEEP=DIR keeps the analyzed IR, which is what the entry reaches, and the results
+# as DIR/PROGRAM.ENTRY.ll and .DOMAIN.db.
 #
 # Limit: sroa runs before NIKOS and deletes a store past the end of a stack
 # array that nothing reads. npkc guards every index, so its output has no such
@@ -97,7 +97,10 @@ run_nikos() { # domain, bitcode, database, log
 }
 
 python3 -I "$scripts/nikos_gate.py" prepare ${rewritten:+--run} "$ir" "$work/ready.ll" "$entry"
-opt --passes='function(sroa,early-cse,jump-threading,early-cse,simplifycfg,lower-switch),dce' "$work/ready.ll" -o "$work/ready.bc"
+# What the entry point does not reach is not analyzed, so it is left out: it may be code NIKOS cannot read, such as vector compares.
+reached=",internalize<preserve-gv=$entry>,globaldce"
+[[ -z "$rewritten" ]] || reached=""
+opt --passes="function(sroa,early-cse,jump-threading,early-cse,simplifycfg,lower-switch),dce$reached" "$work/ready.ll" -o "$work/ready.bc"
 "$pp" -opt=basic "$work/ready.bc" -o "$work/plain.bc"
 opt -S --passes=verify "$work/plain.bc" -o "$work/plain.ll"
 python3 -I "$scripts/nikos_gate.py" refresh "$work/plain.ll" "$work/fresh.ll"

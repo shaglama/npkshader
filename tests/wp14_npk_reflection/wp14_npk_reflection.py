@@ -284,27 +284,6 @@ def check_ir(ll_path: Path) -> int:
     return len(fns)
 
 
-def without_unused_runtime(ll_path: Path, out: Path) -> Path:
-    """The program without the q16_rt functions nothing outside q16_rt reaches. NIKOS cannot read their
-    vector compares, and it analyzes only what the harness reaches, so it loses nothing by not seeing them.
-    (WP-SHD-33 proves the runtime itself.)"""
-    text = ll_path.read_text(encoding="utf-8")
-    bodies = {m[1] or m[2]: m[3] for m in FUNCTION_RE.finditer(text)}
-    runtime = {n for n in bodies if n.startswith("npk.q16_rt.")}
-    outside = FUNCTION_RE.sub(lambda m: "" if (m[1] or m[2]) in runtime else m[0], text)
-    used, todo = set(), [a or b for a, b in NAME_RE.findall(outside)]
-    while todo:
-        n = todo.pop()
-        if n in runtime and n not in used:
-            used.add(n)
-            todo += [a or b for a, b in NAME_RE.findall(bodies[n])]
-    assert used and used < runtime, "expected some q16_rt functions in use and some not"
-    out.mkdir()
-    trimmed = out / ll_path.name
-    trimmed.write_text(FUNCTION_RE.sub(lambda m: "" if (m[1] or m[2]) in runtime - used else m[0], text), encoding="utf-8")
-    return trimmed
-
-
 def check_nikos(ll_path: Path) -> str:
     def run(*entry: str) -> str:
         r = subprocess.run([str(ROOT / "scripts/verify_nikos.sh"), str(ll_path), *entry], text=True, capture_output=True, check=False)
@@ -370,7 +349,7 @@ def main() -> None:
                 (GOLDEN / f"{n}.npk").write_text(texts[n])
         check_goldens(texts)
         n_fns = check_ir(Path(f"{prefix}.ll"))
-        nikos_note = check_nikos(without_unused_runtime(Path(f"{prefix}.ll"), work / "nikos"))
+        nikos_note = check_nikos(Path(f"{prefix}.ll"))
         messages = [f.result() for f in faults]
     if "-v" in os.environ.get("WP14_FLAGS", ""):
         print("\n".join(messages))

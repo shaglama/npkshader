@@ -494,54 +494,24 @@ pub func:find_struct_layout_plan = int32(
     pass -1i32;
 };
 
-// Recursively-free (iterative worklist) helper that ensures `root_ty` and every nested
-// struct reachable through fields/arrays under `mode` has a `StructLayoutPlan` in `plan`.
+// Sees to it that a struct and every struct in it have a `StructLayoutPlan` under `mode` in `plan`.
 func:ensure_struct_and_children_planned = int32(
     TypeArena->:ta, List<TypeLayout>->:tlayouts, ShaderTypeId:root_struct_ty,
     LayoutMode:mode, ModuleLayoutPlan->:plan
 ) {
-    // Iterative worklist collecting reachable struct ShaderTypeIds (depth <= 8, bounded by ta.types.count).
-    int64:tcnt = ta.types.count;
-    List<int32>:work = raw list_init::<int32>(16i64);
-    List<int32>:order = raw list_init::<int32>(16i64);
-    drop list_push(@work, root_struct_ty.id);
-
-    int64:guard = tcnt * 4i64 +% 8i64;
-    while ((work.count > 0i64) && (guard > 0i64)) decreases guard {
-        guard = guard -% 1i64;
-        Result<int32>:popped = list_pop(@work);
-        if (popped.is_error) { break; }
-        int64:cid = popped.value => int64;
-        if ((cid < 0i64) || (cid >= tcnt)) { fail EShdLayout; }
-        ShaderType:ct = ta.types[cid];
-        if (ct.kind == ShaderTypeKind.FixedArray) {
-            drop list_push(@work, ct.elem_type.id);
-        } else if (ct.kind == ShaderTypeKind.RuntimeArray) {
-            drop list_push(@work, ct.elem_type.id);
-        } else if (ct.kind == ShaderTypeKind.Struct) {
-            drop list_push(@order, cid =>! int32);
-            StructTypeMeta:sm = ta.structs[ct.struct_idx => int64];
-            int64:fs = sm.field_start => int64;
-            int64:fc = sm.field_count => int64;
-            int64:k = 0i64;
-            while (k < fc) decreases (fc - k) {
-                drop list_push(@work, ta.fields[fs +% k].ty.id);
-                k = k +% 1i64;
+    // The structs in a struct were declared before it and have lower numbers.
+    if ((root_struct_ty.id < 0i32) || ((root_struct_ty.id => int64) >= ta.types.count)) { fail EShdLayout; }
+    List<bool>:within = raw types_within(ta, root_struct_ty);
+    int64:ti = 0i64;
+    while (ti < within.count) decreases (within.count - ti) {
+        ShaderTypeId:stid = ShaderTypeId{ id: ti =>! int32 };
+        if (within[ti] && (ta.types[ti].kind == ShaderTypeKind.Struct)) {
+            if ((raw find_struct_layout_plan(plan, stid, mode)) < 0i32) {
+                StructLayoutPlan:sp = relay build_struct_plan_from_table(ta, tlayouts, stid, mode, @plan.fields);
+                drop list_push(@plan.structs, sp);
             }
         }
-    }
-
-    // Plan in reverse discovery order (nested children before parents) & deduplicate.
-    int64:oi = order.count -% 1i64;
-    while (oi >= 0i64) decreases (oi + 1i64) {
-        ShaderTypeId:stid = ShaderTypeId{ id: order[oi] };
-        if ((raw find_struct_layout_plan(plan, stid, mode)) < 0i32) {
-            StructLayoutPlan:sp = relay build_struct_plan_from_table(
-                ta, tlayouts, stid, mode, @plan.fields
-            );
-            drop list_push(@plan.structs, sp);
-        }
-        oi = oi -% 1i64;
+        ti = ti +% 1i64;
     }
 
     int32:root_idx = raw find_struct_layout_plan(plan, root_struct_ty, mode);
@@ -568,35 +538,17 @@ func:first_overflowing_field = int32(
 // over nested structs & fixed arrays: f32/i32/u32, vectors, matCxR<f32>, fixed arrays/structs of those;
 // NEVER bool, atomics, runtime arrays, or resource handles!).
 func:gui_params_struct_valid = bool(TypeArena->:ta, ShaderTypeId:root_ty) never fails {
-    List<int32>:work = raw list_init::<int32>(16i64);
-    drop list_push(@work, root_ty.id);
-    int64:guard = ta.types.count * 4i64 +% 8i64;
-    while ((work.count > 0i64) && (guard > 0i64)) decreases guard {
-        guard = guard -% 1i64;
-        Result<int32>:popped = list_pop(@work);
-        if (popped.is_error) { break; }
-        int64:ty_i = popped.value => int64;
-        if ((ty_i < 0i64) || (ty_i >= ta.types.count)) { pass false; }
-        ShaderType:t = ta.types[ty_i];
-        if (t.kind == ShaderTypeKind.Struct) {
-            StructTypeMeta:sm = ta.structs[t.struct_idx => int64];
-            if (sm.has_runtime_array) { pass false; }
-            int64:fs = sm.field_start => int64;
-            int64:fc = sm.field_count => int64;
-            int64:k = 0i64;
-            while (k < fc) decreases (fc - k) {
-                drop list_push(@work, ta.fields[fs +% k].ty.id);
-                k = k +% 1i64;
-            }
-        } else if (t.kind == ShaderTypeKind.FixedArray) {
-            drop list_push(@work, t.elem_type.id);
-        } else if ((t.kind == ShaderTypeKind.Scalar) || (t.kind == ShaderTypeKind.Vector)) {
-            if (t.scalar == ScalarKind.Bool) { pass false; }
-        } else if (t.kind == ShaderTypeKind.Matrix) {
-            if (t.scalar != ScalarKind.F32) { pass false; }
-        } else {
-            pass false;
+    if ((root_ty.id < 0i32) || ((root_ty.id => int64) >= ta.types.count)) { pass false; }
+    List<bool>:within = raw types_within(ta, root_ty);
+    int64:ti = 0i64;
+    while (ti < within.count) decreases (within.count - ti) {
+        if (within[ti]) {
+            ShaderType:t = ta.types[ti];
+            bool:numbers = ((t.kind == ShaderTypeKind.Scalar) || (t.kind == ShaderTypeKind.Vector)) && (t.scalar != ScalarKind.Bool);
+            bool:matrix = (t.kind == ShaderTypeKind.Matrix) && (t.scalar == ScalarKind.F32);
+            if (!(numbers || matrix || (t.kind == ShaderTypeKind.Struct) || (t.kind == ShaderTypeKind.FixedArray))) { pass false; }
         }
+        ti = ti +% 1i64;
     }
     pass true;
 };

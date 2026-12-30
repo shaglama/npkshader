@@ -224,7 +224,7 @@ func:analyze = AnalyzedShader(ShaderSourceSet->:sources, string:root_module, Com
 };
 
 // Analyzes `root_module` of `sources`. Fails if `diags` holds an error afterwards, which then says why: a failure
-// without a message of its own gets one here. `diags` is sorted by position.
+// without a message of its own gets one here. `diags` is sorted: the root module, the others by name, and in each by place.
 pub func:analyze_shader = AnalyzedShader(ShaderSourceSet->:sources, string:root_module, CompileOptions->:opts, DiagList->:diags) {
     Result<AnalyzedShader>:r = analyze(sources, root_module, opts, diags);
     if (r.is_error) {
@@ -234,11 +234,11 @@ pub func:analyze_shader = AnalyzedShader(ShaderSourceSet->:sources, string:root_
                 (*)         { drop diag_push(diags, DiagSeverity.Error, DiagCode.EShdIrInvalid, NO_SPAN, "the compiler broke one of its own rules (please report this)"); }
             }
         }
-        drop diag_sort(diags);
+        drop diag_sort(diags, sources, root_module);
         fail r.err;
     }
     AnalyzedShader:sh = move(r.value);
-    drop diag_sort(diags);
+    drop diag_sort(diags, sources, root_module);
     if (raw diag_has_errors(diags)) { fail EShdType; }
     pass sh;
 };

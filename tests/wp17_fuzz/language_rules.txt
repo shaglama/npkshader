@@ -539,6 +539,80 @@ var x = 0u;
 const c = vec2<f32>(1.0, sqrt(2.0));
 }
 
+//! 2 const must be a compile-time constant; use let
+const N = 4;
+@compute @workgroup_size(1) fn cs() { let N = 3; const M = N; }
+
+//! 4 module-scope const must be a compile-time constant
+struct S { a: f32, };
+@group(0) @binding(0) var<uniform> u: S;
+fn f() -> f32 { return 1.0; }
+const A = u.a;
+@compute @workgroup_size(1) fn cs() { let x = A; }
+
+//! 2 module-scope const must be a compile-time constant
+fn f() -> f32 { return 1.0; }
+const A = 2.0 * f();
+@compute @workgroup_size(1) fn cs() { let x = A; }
+
+//! 1 module-scope const must be a compile-time constant
+const A = vec2<f32>(dpdx(1.0), 2.0);
+@fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(A, A); }
+
+//! 1 undeclared identifier: B
+const A = B;
+const B = 1.0;
+@compute @workgroup_size(1) fn cs() { let x = A + B; }
+
+//! 1 binary operator operand type mismatch (no implicit conversions in NpkSL)
+const A = 1 + 1.0;
+@compute @workgroup_size(1) fn cs() { let x = A; }
+
+//! 1 const initializer type mismatch (no implicit cast)
+const A: vec3<f32> = vec2<f32>(1.0);
+@compute @workgroup_size(1) fn cs() { let x = A; }
+
+//! 3 GPU-only built-in is forbidden in @gui_fragment
+const A = asin(0.5);
+@compute @workgroup_size(1) fn cs() { let x = A; }
+@gui_fragment fn g(uv: vec2<f32>, r: vec2<f32>, t: f32) -> vec4<f32> { return vec4<f32>(A); }
+
+//! 1 fixed array length must be a constant in 1..65536
+const A = array<f32, 4 / 0>(1.0);
+@compute @workgroup_size(1) fn cs() { let x = A; }
+
+//! 3 const_assert evaluated to false or non-constant
+const PI = 3.14159274;
+const TAU = 2.0 * PI;
+const_assert TAU < 6.28;
+@compute @workgroup_size(1) fn cs() { }
+
+//! ok
+const PI = 3.14159274;
+const TAU = 2.0 * PI;
+const COUNT = 64 / 4 + i32(2u);
+const_assert TAU > 6.28 && COUNT == 18 && (1u << 5u) == 32u && i32(-2.75) == -2;
+struct Place { at: vec2<f32>, size: f32, };
+const HOME = Place(vec2<f32>(0.5, sqrt(0.25)), TAU / 4.0);
+const TURN = mat2x2<f32>(vec2<f32>(0.0, 1.0), vec2<f32>(-1.0, 0.0));
+const LUT = array<f32, 3>(0.1, 0.2, HOME.size);
+const LAST = LUT[2] + HOME.at.x;
+fn f(x: array<f32, COUNT>) -> f32 { return x[COUNT - 1]; }
+@fragment fn fs(@location(COUNT - 18) uv: vec2<f32>) -> @location(0) vec4<f32> { return vec4<f32>(TURN * uv, LAST, HOME.size); }
+
+//! 1 @location is a constant integer from 0 to 31
+@fragment fn fs(@location(NOPE) x: f32) -> @location(0) vec4<f32> { return vec4<f32>(x); }
+
+//! 1 @location is a constant integer from 0 to 31
+@fragment fn fs(@location(1.5) x: f32) -> @location(0) vec4<f32> { return vec4<f32>(x); }
+
+//! 1 @location is a constant integer from 0 to 31
+@fragment fn fs(@location(0) x: f32) -> @location(NOPE) vec4<f32> { return vec4<f32>(x); }
+
+//! 1 @location is a constant integer from 0 to 31
+struct O { @location(NOPE) a: vec4<f32>, };
+@fragment fn fs(@location(0) x: f32) -> O { return O(vec4<f32>(x)); }
+
 //! 4 invalid vector swizzle: z
 @compute @workgroup_size(8, 4)
 fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {

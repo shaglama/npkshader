@@ -752,32 +752,54 @@ pub struct:TypeContents = {
     bool:is_void;
 };
 
-pub func:type_contents = TypeContents(TypeArena->:a, ShaderTypeId:root) never fails {
-    TypeContents:c = TypeContents{ atomics: false, runtime_array: false, handle: false, is_void: false };
-    List<int32>:todo = raw list_init::<int32>(16i64);
-    drop list_push(@todo, root.id);
-    int64:fuel = 65536i64;
-    while ((todo.count > 0i64) && (fuel > 0i64)) decreases fuel {
-        fuel = fuel -% 1i64;
-        int64:ti = (raw list_pop(@todo)) => int64;
-        if ((ti < 0i64) || (ti >= a.types.count)) { c.is_void = true; continue; }
-        ShaderType:t = a.types[ti];
-        pick (t.kind) {
-            (ShaderTypeKind.Void)         { c.is_void = true; },
-            (ShaderTypeKind.Atomic)       { c.atomics = true; },
-            (ShaderTypeKind.RuntimeArray) { c.runtime_array = true; drop list_push(@todo, t.elem_type.id); },
-            (ShaderTypeKind.FixedArray)   { drop list_push(@todo, t.elem_type.id); },
-            (ShaderTypeKind.Texture2d)    { c.handle = true; }, (ShaderTypeKind.StorageTexture2d) { c.handle = true; }, (ShaderTypeKind.Sampler) { c.handle = true; },
-            (ShaderTypeKind.Struct) {
+// Every type a type is made of, itself included, each once. A type is declared after the types in it, so whoever goes
+// through them by number meets the parts first.
+pub func:types_within = List<bool>(TypeArena->:a, ShaderTypeId:root) never fails {
+    int64:n = a.types.count;
+    List<bool>:within = raw list_init::<bool>(n +% 1i64);
+    while (within.count < n) decreases (n - within.count) { drop list_push(@within, false); }
+    if ((root.id < 0i32) || ((root.id => int64) >= n)) { pass within; }
+    within[root.id => int64] = true;
+    int64:ti = root.id => int64;
+    while (ti >= 0i64) decreases (ti + 1i64) {
+        if (within[ti]) {
+            ShaderType:t = a.types[ti];
+            if ((t.kind == ShaderTypeKind.FixedArray) || (t.kind == ShaderTypeKind.RuntimeArray)) {
+                if (t.elem_type.id >= 0i32) { within[t.elem_type.id => int64] = true; }
+            }
+            if (t.kind == ShaderTypeKind.Struct) {
                 StructTypeMeta:sm = a.structs[t.struct_idx => int64];
                 int64:k = 0i64;
                 while (k < (sm.field_count => int64)) decreases ((sm.field_count => int64) - k) {
-                    drop list_push(@todo, a.fields[(sm.field_start => int64) +% k].ty.id);
+                    int32:f = a.fields[(sm.field_start => int64) +% k].ty.id;
+                    if (f >= 0i32) { within[f => int64] = true; }
                     k = k +% 1i64;
                 }
-            },
-            (*) { }
+            }
         }
+        ti = ti -% 1i64;
+    }
+    pass within;
+};
+
+pub func:type_contents = TypeContents(TypeArena->:a, ShaderTypeId:root) never fails {
+    TypeContents:c = TypeContents{ atomics: false, runtime_array: false, handle: false, is_void: false };
+    if ((root.id < 0i32) || ((root.id => int64) >= a.types.count)) { c.is_void = true; pass c; }
+    List<bool>:within = raw types_within(a, root);
+    int64:ti = 0i64;
+    while (ti < within.count) decreases (within.count - ti) {
+        if (within[ti]) {
+            pick (a.types[ti].kind) {
+                (ShaderTypeKind.Void)             { c.is_void = true; },
+                (ShaderTypeKind.Atomic)           { c.atomics = true; },
+                (ShaderTypeKind.RuntimeArray)     { c.runtime_array = true; },
+                (ShaderTypeKind.Texture2d)        { c.handle = true; },
+                (ShaderTypeKind.StorageTexture2d) { c.handle = true; },
+                (ShaderTypeKind.Sampler)          { c.handle = true; },
+                (*) { }
+            }
+        }
+        ti = ti +% 1i64;
     }
     pass c;
 };
@@ -864,6 +886,31 @@ pub func:diag_code_ord = int32(DiagCode:c) pure never fails {
     }
 };
 
+// The name of a code: of the error it stands for, or `WShd...` for a warning.
+pub func:diag_code_name = string(DiagCode:c) never fails {
+    pick (c) {
+        (DiagCode.EShdUnsupported)    { pass "EShdUnsupported"; },
+        (DiagCode.EShdLex)            { pass "EShdLex"; },
+        (DiagCode.EShdParse)          { pass "EShdParse"; },
+        (DiagCode.EShdImport)         { pass "EShdImport"; },
+        (DiagCode.EShdType)           { pass "EShdType"; },
+        (DiagCode.EShdRecursion)      { pass "EShdRecursion"; },
+        (DiagCode.EShdPurity)         { pass "EShdPurity"; },
+        (DiagCode.EShdUniformity)     { pass "EShdUniformity"; },
+        (DiagCode.EShdLoopBound)      { pass "EShdLoopBound"; },
+        (DiagCode.EShdLimit)          { pass "EShdLimit"; },
+        (DiagCode.EShdLayout)         { pass "EShdLayout"; },
+        (DiagCode.EShdIrInvalid)      { pass "EShdIrInvalid"; },
+        (DiagCode.EShdModuleTooLarge) { pass "EShdModuleTooLarge"; },
+        (DiagCode.EShdTargetDeferred) { pass "EShdTargetDeferred"; },
+        (DiagCode.EShdCpuRange)       { pass "EShdCpuRange"; },
+        (DiagCode.WShdCpuRange)       { pass "WShdCpuRange"; },
+        (DiagCode.EShdKernelSpan)     { pass "EShdKernelSpan"; },
+        (DiagCode.EShdBundleCorrupt)  { pass "EShdBundleCorrupt"; },
+        (DiagCode.EShdCheckMismatch)  { pass "EShdCheckMismatch"; }
+    }
+};
+
 pub struct:ShaderDiag = {
     DiagSeverity:severity;
     DiagCode:code;
@@ -920,23 +967,40 @@ pub func:diag_has_errors = bool(DiagList->:dl) never fails {
     pass false;
 };
 
-func:diag_comes_before = bool(ShaderDiag->:a, ShaderDiag->:b) never fails {
-    if (a.module_idx != b.module_idx) { pass (a.module_idx < b.module_idx); }
+// Whether messages about module `a` come before those about module `b`: first what has no place, then the root module,
+// then by name, since the numbers are places in a table whose order means nothing.
+func:module_comes_before = bool(ShaderSourceSet->:sources, string:root, int32:a, int32:b) never fails {
+    int64:n = sources.modules.count;
+    if ((a < 0i32) || (b < 0i32) || ((a => int64) >= n) || ((b => int64) >= n)) { pass (a < b); }
+    if (string_equals(sources.modules[a => int64].name, root)) { pass true; }
+    if (string_equals(sources.modules[b => int64].name, root)) { pass false; }
+    fixed uint8[]:x = string_bytes(sources.modules[a => int64].name);
+    fixed uint8[]:y = string_bytes(sources.modules[b => int64].name);
+    int64:i = 0i64;
+    while ((i < x.len) && (i < y.len)) decreases (x.len - i) {
+        if (x[i] != y[i]) { pass (x[i] < y[i]); }
+        i = i +% 1i64;
+    }
+    pass (x.len < y.len);
+};
+
+func:diag_comes_before = bool(ShaderDiag->:a, ShaderDiag->:b, ShaderSourceSet->:sources, string:root) never fails {
+    if (a.module_idx != b.module_idx) { pass raw module_comes_before(sources, root, a.module_idx, b.module_idx); }
     if (a.line != b.line) { pass (a.line < b.line); }
     if (a.col != b.col) { pass (a.col < b.col); }
     if (a.span_len != b.span_len) { pass (a.span_len < b.span_len); }
     pass ((raw diag_code_ord(a.code)) < (raw diag_code_ord(b.code)));
 };
 
-// Deterministic stable insertion sort of diagnostics by (module_idx, line, col, span_len, code).
-pub func:diag_sort = NIL(DiagList->:dl) never fails {
+// Sorts diagnostics by module, line, column, length and code. Equal ones keep their order.
+pub func:diag_sort = NIL(DiagList->:dl, ShaderSourceSet->:sources, string:root) never fails {
     int64:n = dl.items.count;
     int64:i = 1i64;
     while (i < n) decreases (n - i) {
         int64:j = i;
         while (j > 0i64) decreases j {
             int64:prev = j -% 1i64;
-            if (raw diag_comes_before(@dl.items[j], @dl.items[prev])) {
+            if (raw diag_comes_before(@dl.items[j], @dl.items[prev], sources, root)) {
                 DiagSeverity:t_sev = dl.items[prev].severity;
                 DiagCode:t_code = dl.items[prev].code;
                 int32:t_mod = dl.items[prev].module_idx;

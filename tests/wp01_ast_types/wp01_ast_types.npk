@@ -227,7 +227,8 @@ func:test_diags = int32() never fails {
         SourceSpan{ module_idx: 0i32, byte_off: 0i32, byte_len: 3i32, line: 1i32, col: 1i32 }, "err0");
 
     if (!(raw diag_has_errors(@dl))) { pass 72i32; }
-    drop diag_sort(@dl);
+    ShaderSourceSet:table = raw source_set_new();
+    drop diag_sort(@dl, @table, "");
     if ((dl.items.count != 4i64)
         || (dl.items[0i64].line != 1i32)
         || (dl.items[1i64].line != 2i32) || (dl.items[1i64].col != 2i32)
@@ -235,6 +236,23 @@ func:test_diags = int32() never fails {
         || (dl.items[3i64].line != 5i32)) {
         pass 73i32;
     }
+
+    // Several modules: no place, the root, the others by name, whatever their places in the table.
+    fixed string[4]:NAMES = ["ui::b", "ui", "main", "a"];
+    DiagList:far = raw diag_list_new(64i64);
+    drop diag_push(@far, DiagSeverity.Error, DiagCode.EShdLimit, NO_SPAN, "4");
+    int64:m = 0i64;
+    while (m < 4i64) decreases (4i64 - m) {
+        Result<int64>:added = source_set_add(@table, NAMES[m], "x", SHADER_DEFAULT_LIMITS);
+        if (added.is_error) { pass 75i32; }
+        drop diag_push(@far, DiagSeverity.Error, DiagCode.EShdParse,
+            SourceSpan{ module_idx: m =>! int32, byte_off: 0i32, byte_len: 1i32, line: 9i32 -% (m =>! int32), col: 1i32 }, "e");
+        m = m +% 1i64;
+    }
+    drop diag_sort(@far, @table, "main");
+    fixed int32[5]:WANT = [-1i32, 2i32, 3i32, 1i32, 0i32];
+    m = 0i64;
+    while (m < 5i64) decreases (5i64 - m) { if (far.items[m].module_idx != WANT[m]) { pass 76i32; } m = m +% 1i64; }
 
     // Cap enforcement at 64 diagnostics
     DiagList:cap_dl = raw diag_list_new(64i64);

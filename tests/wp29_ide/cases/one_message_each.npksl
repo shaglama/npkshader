@@ -25,12 +25,32 @@ struct Count { n: atomic<u32>, };
 fn bump() -> u32 { return atomicLoad(&count.n); }
 const SIZE: i32 = 2.0;                                            //~ const initializer type mismatch (no implicit cast)
 fn uses_size() -> i32 { return SIZE * 2; }
+const WIDTH = nothing * 2;                                        //~ undeclared identifier: nothing
+const ROWS = WIDTH + 1;
+const_assert ROWS > 1;
+fn uses_rows(v: array<f32, ROWS>) -> f32 {
+  const HALF = ROWS / 2;
+  const_assert HALF > 1;
+  switch HALF { case ROWS: { return v[0]; } default: { return v[HALF]; } }
+}
 fn conditions() -> f32 {
   if 1 { return 1.0; }                                            //~ if condition must have type bool
+  if nix2 { return nix3; } else if 2 { return nix4; }             //~ undeclared identifier: nix2 | undeclared identifier: nix3 | else-if condition must be bool | undeclared identifier: nix4
   let w: i32 = 2.0;                                               //~ let/const initializer type does not match annotation
   var v: array<f32, 0>;                                           //~ fixed array length must be a constant in 1..65536
   v[0] = f32(w);
   return v[0];
+}
+fn all_return(n: i32) -> f32 {
+  switch n * 1.0 {                                                //~ binary operator operand type mismatch (no implicit conversions in NpkSL)
+    case 1u: { return nix5; }                                     //~ undeclared identifier: nix5
+    default: { if nix6 { return 1.0; } else { return 2.0; } }     //~ undeclared identifier: nix6
+  }
+}
+fn loops() -> f32 {
+  while nix7 { let z = nix8; }                                    //~ undeclared identifier: nix7 | undeclared identifier: nix8
+  loop { continuing { break if 1; } }                             //~ break if condition must have type bool
+  return 1.0;
 }
 @fragment
 fn fs(@location(0) uv: vec2<f32>, @location(1) n: Missing) -> @location(0) vec4<f32> {    //~ unknown type name: Missing

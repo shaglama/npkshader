@@ -35,9 +35,8 @@ import tempfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT / "tests/wp11_emit_spirv"), str(ROOT / "tests/wp14_npk_reflection"), str(ROOT / "tests/wp33_q16_rt")]
+sys.path[:0] = [str(ROOT / "tests/wp11_emit_spirv"), str(ROOT / "tests/wp33_q16_rt")]
 from wp11_emit_spirv import FLOAT_RE, FUNCTION_RE, INDIRECT_RE, NAME_RE, build_o0  # noqa: E402
-from wp14_npk_reflection import without_unused_runtime  # noqa: E402
 from wp33_q16_rt import TRAPPING_ADD_RE, TRAPPING_MUL_RE, TRAPPING_SUB_RE  # noqa: E402
 
 HERE = ROOT / "tests/wp15_cpu_kernel"
@@ -413,7 +412,7 @@ def main() -> None:
         ll = quick.with_name(f"{PROG.stem}.ll")
         quick.with_name("m.ll").rename(ll)
         n_fns = check_generator_ir(ll)
-        nikos = pool.submit(check_nikos, without_unused_runtime(ll, work / "nikos"))
+        nikos = pool.submit(check_nikos, ll)
         kernels = pool.submit(check_kernels, work, quick)
         faults = [] if update else [pool.submit(caught, f, work) for f in FAULTS]
         texts, n_reports, n_kernel_fns, n_images, compared = kernels.result()

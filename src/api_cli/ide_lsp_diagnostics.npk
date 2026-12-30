@@ -8,8 +8,8 @@ mod:ide_lsp_diagnostics;
 
 pub use "./shader_analysis.npk".*;
 
-// Errors and warnings of `root_module` and what it imports, sorted by module, line and column, at most 64. The list
-// is empty exactly if the shader compiles without a warning.
+// Errors and warnings of `root_module` and what it imports, the root's first and the others' by name, in each by line and
+// column, at most 64. The list is empty exactly if the shader compiles without a warning.
 pub func:check_npksl_diagnostics = DiagList(ShaderSourceSet->:sources, string:root_module, CompileOptions->:opts) never fails {
     DiagList:diags = raw diag_list_new(opts.limits.max_diags);
     Result<AnalyzedShader>:r = analyze_shader(sources, root_module, opts, @diags);

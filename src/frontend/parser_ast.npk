@@ -2277,7 +2277,7 @@ func:parse_block = AstStmtId(
                 int32:s_start = ps.ast.expr_args.count =>! int32;
                 int32:s_cnt = 0i32;
                 if (t.kind == TokenKind.KwCase) {
-                    int64:cfuel = 64i64;
+                    int64:cfuel = ts.tokens.count;
                     while (cfuel > 0i64) decreases cfuel {
                         cfuel = cfuel -% 1i64;
                         if ((raw peek_kind(ps, ts)) == TokenKind.KwDefault) {
@@ -2751,7 +2751,7 @@ func:parse_top_level_decl = NIL(
         int32:items_cnt = 0i32;
         bool:braced = false;
 
-        int64:pfuel = 32i64;
+        int64:pfuel = ts.tokens.count;
         while (((raw peek_kind(ps, ts)) == TokenKind.ColonColon) && (pfuel > 0i64)) decreases pfuel {
             pfuel = pfuel -% 1i64;
             drop bump(ps, ts);
@@ -2759,7 +2759,7 @@ func:parse_top_level_decl = NIL(
             if (nt.kind == TokenKind.LBrace) {
                 braced = true;
                 drop bump(ps, ts);
-                int64:bfuel = 128i64;
+                int64:bfuel = ts.tokens.count;
                 while (bfuel > 0i64) decreases bfuel {
                     bfuel = bfuel -% 1i64;
                     if ((raw peek_kind(ps, ts)) == TokenKind.RBrace) { break; }
@@ -3025,7 +3025,7 @@ func:parse_top_level_decl = NIL(
         else { drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "expected '(' after function name"); }
         int32:p_start = ps.ast.fn_params.count =>! int32;
         int32:p_cnt = 0i32;
-        int64:pfuel = 256i64;
+        int64:pfuel = ts.tokens.count;
         while (pfuel > 0i64) decreases pfuel {
             pfuel = pfuel -% 1i64;
             TokenKind:pk = raw peek_kind(ps, ts);
@@ -3046,6 +3046,7 @@ func:parse_top_level_decl = NIL(
                 name_ident_idx: pn.ident_idx, ty: pty, attrs: pattrs, span: psp
             });
             p_cnt = p_cnt +% 1i32;
+            if (p_cnt == 256i32) { drop parse_err(ps, diags, DiagCode.EShdLimit, psp, "a function has at most 255 parameters"); }
             if ((raw peek_kind(ps, ts)) == TokenKind.Comma) { drop bump(ps, ts); }
             else { break; }
         }
@@ -3196,7 +3197,7 @@ func:eval_static_if_expr = BoolEvalResult(
 
     bool:cur_val = false;
     bool:has_val = false;
-    int64:fuel = 512i64;
+    int64:fuel = (m.exprs.count *% 3i64) +% 16i64;
 
     while ((sp > 0i64) && (fuel > 0i64)) decreases fuel {
         fuel = fuel -% 1i64;
@@ -3401,7 +3402,7 @@ pub func:resolve_static_if_imports = ResolvedProgram(
     }
     int64:root_src_idx = raw source_set_find(sources, root_module);
     if (root_src_idx < 0i64) {
-        drop diag_push(diags, DiagSeverity.Error, DiagCode.EShdImport, NO_SPAN, "root module not found in ShaderSourceSet");
+        drop diag_push(diags, DiagSeverity.Error, DiagCode.EShdImport, NO_SPAN, string_concat("module not found: ", root_module));
         prog.error_count = prog.error_count +% 1i32;
         pass prog;
     }
@@ -3425,7 +3426,13 @@ pub func:resolve_static_if_imports = ResolvedProgram(
     drop list_push(@dfs, ImportDfsFrame{ mod_slot: 0i32, next_decl_idx: 0i64 });
     dsp = 1i64;
 
-    int64:max_steps = (sources.modules.count *% 256i64) +% 1024i64;
+    // One step per declaration and one per module: never more than there are characters.
+    int64:max_steps = 1i64;
+    int64:src = 0i64;
+    while (src < sources.modules.count) decreases (sources.modules.count - src) {
+        max_steps = max_steps +% sources.modules[src].source.len +% 2i64;
+        src = src +% 1i64;
+    }
     while ((dsp > 0i64) && (max_steps > 0i64)) decreases max_steps {
         max_steps = max_steps -% 1i64;
         int32:mslot = dfs[dsp -% 1i64].mod_slot;
@@ -3468,7 +3475,9 @@ pub func:resolve_static_if_imports = ResolvedProgram(
             continue;
         }
         if (target_src < 0i64) {
-            drop diag_push(diags, DiagSeverity.Error, DiagCode.EShdImport, decl.span, "imported module not found in ShaderSourceSet");
+            string:name = "";
+            if (decl.import_path_idx >= 0i32) { name = string_concat(prog.modules[mslot => int64].import_paths[decl.import_path_idx => int64], ""); }
+            drop diag_push(diags, DiagSeverity.Error, DiagCode.EShdImport, decl.span, string_concat("imported module not found: ", name));
             prog.error_count = prog.error_count +% 1i32;
             continue;
         }

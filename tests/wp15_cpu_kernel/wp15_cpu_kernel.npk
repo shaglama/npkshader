@@ -377,7 +377,8 @@ func:write_one = NIL(cstring[]:argv, int64:i, string:src, ShaderLimits:lim, Diag
 
     CpuRangeReport:rep = relay check_cpu_range(@ir, false, dl);
     if ((rep.reports => int64) != dl.items.count) { fail EShdIrInvalid; }
-    drop diag_sort(dl);
+    ShaderSourceSet:none = raw source_set_new();
+    drop diag_sort(dl, @none, "");
     List<uint8>:t = raw list_init::<uint8>(64i64);
     int64:k = 0i64;
     while (k < dl.items.count) decreases (dl.items.count - k) {

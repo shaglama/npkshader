@@ -10,6 +10,7 @@ pub use "../contracts/ast_types.npk".*;
 pub use "../contracts/shader_ir.npk".*;
 pub use "../frontend/parser_ast.npk".*;
 use "./entry_interface.npk".*;
+use "./eval_ops.npk".{EvalMode, EvalWords, eval_nothing, eval_binary, eval_unary, eval_cast};
 
 // --- Pure NIKOS-Provable Built-In, Swizzle & Workgroup Helpers -------------
 
@@ -178,17 +179,21 @@ pub func:lookup_builtin_func = BuiltinLookup(string:nm) never fails {
 
 // --- Internal Symbol Tables & Constant Evaluator ---------------------------
 
+// A scalar known while the module is checked: array lengths, `const_assert`, `case`, attributes.
 #[derive(Copy)]
 struct:ConstVal = {
     bool:valid;
+    bool:rounds;        // an operation on `f32` led to it, whose rounding belongs to the target: not to be written as a literal
     ScalarKind:kind;
-    bool:bval;
-    int32:ival;
-    uint32:uval; // u32 value OR exact IEEE-754 f32 bit pattern
+    int32:bits;         // the bits of an `i32`, `u32` or `f32`; a `bool` is 0 or -1
+};
+
+func:const_val = ConstVal(ScalarKind:kind, int32:bits, bool:rounds) pure never fails {
+    pass ConstVal{ valid: true, rounds: rounds, kind: kind, bits: bits };
 };
 
 func:invalid_const = ConstVal() pure never fails {
-    pass ConstVal{ valid: false, kind: ScalarKind.I32, bval: false, ival: 0i32, uval: 0u32 };
+    pass ConstVal{ valid: false, rounds: false, kind: ScalarKind.I32, bits: 0i32 };
 };
 
 struct:TypeSym = {
@@ -196,10 +201,15 @@ struct:TypeSym = {
     ShaderTypeId:ty;
 };
 
+// A constant of the module. One that is no literal is a piece of code without a place: the instructions that compute it,
+// which are written again wherever it is used, and which the constant folder finishes for each target.
 struct:ConstSym = {
     string:name;
     ShaderTypeId:ty;
     ConstVal:val;
+    int64:code_start;      // in `const_code`; their operands count from there
+    int64:code_count;
+    int32:code_result;
 };
 
 struct:GlobalSym = {
@@ -247,6 +257,8 @@ struct:TypeChecker = {
     ShaderLimits:lim;
     List<TypeSym>:type_syms;
     List<ConstSym>:const_syms;
+    List<IrInst>:const_code;
+    List<IrInstId>:const_args; // and the lists of operands of their constructors and calls
     List<GlobalSym>:global_syms;
     List<FuncSym>:func_syms;
     List<LocalBinding>:locals;
@@ -279,6 +291,8 @@ func:tc_init = TypeChecker(ShaderLimits:lim) never fails {
         lim: lim,
         type_syms: raw list_init::<TypeSym>(16i64),
         const_syms: raw list_init::<ConstSym>(16i64),
+        const_code: raw list_init::<IrInst>(16i64),
+        const_args: raw list_init::<IrInstId>(16i64),
         global_syms: raw list_init::<GlobalSym>(16i64),
         func_syms: raw list_init::<FuncSym>(16i64),
         locals: raw list_init::<LocalBinding>(32i64),
@@ -314,6 +328,12 @@ func:tc_err = NIL(
     else                                     { tc.had_type_err = true; }
     drop diag_push(diags, DiagSeverity.Error, code, sp, msg);
     pass NIL;
+};
+
+// Where an expression stands, for a message about its value.
+func:expr_span = SourceSpan(AstModule->:m, AstExprId:e, SourceSpan:otherwise) never fails {
+    if ((e.id < 0i32) || ((e.id => int64) >= m.exprs.count)) { pass otherwise; }
+    pass m.exprs[e.id => int64].span;
 };
 
 func:mark_faulty = NIL(TypeChecker->:tc, string:name) never fails {
@@ -396,34 +416,6 @@ func:check_value_type = bool(TypeChecker->:tc, ShaderTypeId:ty, SourceSpan:sp, D
     pass (!(c.atomics || c.runtime_array || c.handle || c.is_void));
 };
 
-// Whether a value depends on nothing but constants: no parameter, variable or call on the way to it.
-func:is_from_constants = bool(TypeChecker->:tc, IrInstId:root) never fails {
-    List<int32>:todo = raw list_init::<int32>(16i64);
-    drop list_push(@todo, root.id);
-    int64:fuel = 65536i64;
-    while ((todo.count > 0i64) && (fuel > 0i64)) decreases fuel {
-        fuel = fuel -% 1i64;
-        int32:id = raw list_pop(@todo);
-        if (id < 0i32) { continue; }
-        IrInst:i = tc.ir.insts[id => int64];
-        pick (i.op) {
-            (IrOp.Param) { pass false; }, (IrOp.LocalLoad) { pass false; }, (IrOp.GlobalLoad) { pass false; }, (IrOp.GlobalElemLoad) { pass false; },
-            (IrOp.Call)  { pass false; }, (IrOp.AtomicOp) { pass false; }, (IrOp.ArrayLength) { pass false; }, (*) { }
-        }
-        drop list_push(@todo, i.op0.id);
-        drop list_push(@todo, i.op1.id);
-        drop list_push(@todo, i.op2.id);
-        if ((i.op == IrOp.Construct) || (i.op == IrOp.BuiltinCall)) {
-            int64:k = 0i64;
-            while (k < (i.extra_count => int64)) decreases ((i.extra_count => int64) - k) {
-                drop list_push(@todo, tc.ir.arg_vals[(i.extra_start => int64) +% k].id);
-                k = k +% 1i64;
-            }
-        }
-    }
-    pass true;
-};
-
 // `f32` bits as numbers in the same order.
 func:f32_order = int64(uint32:bits) pure never fails {
     int64:mag = (bits & 2147483647u32) => int64;
@@ -498,7 +490,66 @@ func:pop_scope = NIL(TypeChecker->:tc, int32:depth) never fails {
     pass NIL;
 };
 
-// --- Iterative Constant Expression Evaluator (Zero Recursion, Zero Floats) -
+// --- Constant Expressions --------------------------------------------------
+
+// The first part of an expression that is not known at compile time: a variable, a `let` or a parameter, a function of the
+// program, or a built-in function that needs the neighbouring invocations. A name nobody declares is left to `lower_expr`.
+func:first_not_constant = AstExprId(TypeChecker->:tc, AstModule->:m, AstExprId:root) never fails {
+    List<AstExprId>:todo = raw list_init::<AstExprId>(16i64);
+    drop list_push(@todo, root);
+    int64:left = (m.exprs.count +% m.expr_args.count) *% 2i64 +% 1i64;
+    while ((todo.count > 0i64) && (left > 0i64)) decreases left {
+        left = left -% 1i64;
+        AstExprId:e = raw list_pop(@todo);
+        if ((e.id < 0i32) || ((e.id => int64) >= m.exprs.count)) { continue; }
+        AstExpr:ex = m.exprs[e.id => int64];
+        if (ex.kind == AstExprKind.AddrOf) { pass e; }
+        if (ex.kind == AstExprKind.Ident) {
+            string:nm = raw ast_name(m, ex.name_ident_idx);
+            int64:li = raw find_local(tc, nm);
+            if (li >= 0i64) { if (!tc.locals[li].is_const) { pass e; } continue; }
+            if ((raw find_global_sym(tc, nm)) >= 0i64) { pass e; }
+            continue;
+        }
+        if ((ex.kind == AstExprKind.Call) || (ex.kind == AstExprKind.TypeCtor)) {
+            if (ex.kind == AstExprKind.Call) {
+                string:nm = raw ast_name(m, ex.name_ident_idx);
+                BuiltinLookup:bl = raw lookup_builtin_func(nm);
+                if (bl.found && (raw builtin_requires_uniform_cf(bl.bf))) { pass e; }
+                if ((raw find_func_sym(tc, nm)) >= 0i64) { pass e; }
+            }
+            int64:k = ex.args_count => int64;
+            while (k > 0i64) decreases k { k = k -% 1i64; drop list_push(@todo, m.expr_args[(ex.args_start => int64) +% k]); }
+            continue;
+        }
+        drop list_push(@todo, ex.rhs);
+        drop list_push(@todo, ex.lhs);
+    }
+    pass NO_AST_EXPR;
+};
+
+// A message about an expression that should have a value; none if it uses a name whose declaration is wrong.
+func:const_err = NIL(TypeChecker->:tc, AstModule->:m, AstExprId:root, DiagList->:diags, DiagCode:code, SourceSpan:sp, string:msg) never fails {
+    List<AstExprId>:todo = raw list_init::<AstExprId>(8i64);
+    drop list_push(@todo, root);
+    int64:left = (m.exprs.count +% m.expr_args.count) *% 2i64 +% 1i64;
+    while ((todo.count > 0i64) && (left > 0i64)) decreases left {
+        left = left -% 1i64;
+        AstExprId:e = raw list_pop(@todo);
+        if ((e.id < 0i32) || ((e.id => int64) >= m.exprs.count)) { continue; }
+        AstExpr:ex = m.exprs[e.id => int64];
+        if ((ex.kind == AstExprKind.Ident) && (raw is_faulty(tc, raw ast_name(m, ex.name_ident_idx)))) {
+            tc.errors = tc.errors +% 1i64;
+            pass NIL;
+        }
+        int64:k = is ((ex.kind == AstExprKind.Call) || (ex.kind == AstExprKind.TypeCtor)) : (ex.args_count => int64) : 0i64;
+        while (k > 0i64) decreases k { k = k -% 1i64; drop list_push(@todo, m.expr_args[(ex.args_start => int64) +% k]); }
+        drop list_push(@todo, ex.rhs);
+        drop list_push(@todo, ex.lhs);
+    }
+    drop tc_err(tc, diags, code, sp, msg);
+    pass NIL;
+};
 
 #[derive(Copy)]
 struct:CeFrame = {
@@ -507,6 +558,41 @@ struct:CeFrame = {
     ConstVal:lhs_v;
 };
 
+func:scalar_type = ShaderType(TypeChecker->:tc, ScalarKind:k) never fails {
+    pass tc.ir.types.types[(raw type_scalar_id(k)).id => int64];
+};
+
+func:const_words = EvalWords(ConstVal:v) pure never fails {
+    EvalWords:w = raw eval_nothing();
+    w.ok = true;
+    w.w[0i64] = v.bits;
+    pass w;
+};
+
+// The scalar type `T` of a conversion `T(x)`, or NO_TYPE.
+func:conversion_type = ShaderTypeId(TypeChecker->:tc, AstModule->:m, AstExpr:ex) never fails {
+    if (ex.args_count != 1i32) { pass NO_TYPE; }
+    ShaderTypeId:ty = NO_TYPE;
+    if (ex.kind == AstExprKind.TypeCtor) {
+        if ((ex.ctor_type.id < 0i32) || ((ex.ctor_type.id => int64) >= m.types.count)) { pass NO_TYPE; }
+        AstType:at = m.types[ex.ctor_type.id => int64];
+        if (at.kind == AstTypeKind.Scalar) { ty = raw type_scalar_id(at.scalar_kind); }
+        if (at.kind == AstTypeKind.Named)  { ty = raw find_type_sym(tc, raw ast_name(m, at.name_ident_idx)); }
+    } else if (ex.kind == AstExprKind.Call) {
+        string:nm = raw ast_name(m, ex.name_ident_idx);
+        if (string_equals(nm, "i32"))       { ty = TY_I32; }
+        else if (string_equals(nm, "u32"))  { ty = TY_U32; }
+        else if (string_equals(nm, "f32"))  { ty = TY_F32; }
+        else if (string_equals(nm, "bool")) { ty = TY_BOOL; }
+        else                                { ty = raw find_type_sym(tc, nm); }
+    }
+    if (ty.id < 0i32) { pass NO_TYPE; }
+    if (tc.ir.types.types[ty.id => int64].kind != ShaderTypeKind.Scalar) { pass NO_TYPE; }
+    pass ty;
+};
+
+// The value of an expression of literals, constants, operators and conversions between scalars. Invalid if it is anything
+// else, if its types do not fit, or if it divides an integer by zero. The operators are those of the constant folder.
 func:eval_const_expr = ConstVal(
     TypeChecker->:tc, AstModule->:m, AstExprId:root_id
 ) never fails {
@@ -520,7 +606,7 @@ func:eval_const_expr = ConstVal(
 
     ConstVal:cur = raw invalid_const();
     bool:has_val = false;
-    int64:fuel = 512i64;
+    int64:fuel = (m.exprs.count *% 3i64) +% 16i64;
 
     while ((sp > 0i64) && (fuel > 0i64)) decreases fuel {
         fuel = fuel -% 1i64;
@@ -531,67 +617,31 @@ func:eval_const_expr = ConstVal(
         AstExpr:ex = m.exprs[top.eid.id => int64];
 
         if (!has_val) {
-            if (ex.kind == AstExprKind.BoolLit) {
-                cur = ConstVal{ valid: true, kind: ScalarKind.Bool, bval: ex.bool_val, ival: 0i32, uval: 0u32 };
-                has_val = true; sp = sp -% 1i64; continue;
-            }
-            if (ex.kind == AstExprKind.IntLit) {
-                cur = ConstVal{ valid: true, kind: ScalarKind.I32, bval: false, ival: ex.u32_val =>! int32, uval: ex.u32_val };
-                has_val = true; sp = sp -% 1i64; continue;
-            }
-            if (ex.kind == AstExprKind.UintLit) {
-                cur = ConstVal{ valid: true, kind: ScalarKind.U32, bval: false, ival: 0i32, uval: ex.u32_val };
-                has_val = true; sp = sp -% 1i64; continue;
-            }
-            if (ex.kind == AstExprKind.FloatLit) {
-                cur = ConstVal{ valid: true, kind: ScalarKind.F32, bval: false, ival: 0i32, uval: ex.u32_val };
-                has_val = true; sp = sp -% 1i64; continue;
-            }
-            if (ex.kind == AstExprKind.Ident) {
+            AstExprId:child = NO_AST_EXPR;
+            if (ex.kind == AstExprKind.BoolLit)       { cur = raw const_val(ScalarKind.Bool, is (ex.bool_val) : -1i32 : 0i32, false); has_val = true; }
+            else if (ex.kind == AstExprKind.IntLit)   { cur = raw const_val(ScalarKind.I32, ex.u32_val =>! int32, false); has_val = true; }
+            else if (ex.kind == AstExprKind.UintLit)  { cur = raw const_val(ScalarKind.U32, ex.u32_val =>! int32, false); has_val = true; }
+            else if (ex.kind == AstExprKind.FloatLit) { cur = raw const_val(ScalarKind.F32, ex.u32_val =>! int32, false); has_val = true; }
+            else if (ex.kind == AstExprKind.Ident) {
                 string:nm = raw ast_name(m, ex.name_ident_idx);
                 int64:li = raw find_local(tc, nm);
-                if ((li >= 0i64) && tc.locals[li].is_const && tc.locals[li].cval.valid) {
-                    cur = tc.locals[li].cval;
-                    has_val = true; sp = sp -% 1i64; continue;
-                }
                 int64:ci = raw find_const_sym(tc, nm);
-                if ((ci >= 0i64) && tc.const_syms[ci].val.valid) {
-                    cur = tc.const_syms[ci].val;
-                    has_val = true; sp = sp -% 1i64; continue;
-                }
-                pass raw invalid_const();
+                if (li >= 0i64) { if (tc.locals[li].is_const) { cur = tc.locals[li].cval; has_val = cur.valid; } }       // a local hides the module's
+                else if (ci >= 0i64) { cur = tc.const_syms[ci].val; has_val = cur.valid; }
             }
-            if ((ex.kind == AstExprKind.Unary) || (ex.kind == AstExprKind.Binary)) {
-                if (sp >= 64i64) { pass raw invalid_const(); }
-                stk[sp -% 1i64].phase = 1i32;
-                CeFrame:cf = CeFrame{ eid: ex.lhs, phase: 0i32, lhs_v: raw invalid_const() };
-                if (sp < stk.count) { stk[sp] = cf; } else { drop list_push(@stk, cf); }
-                sp = sp +% 1i64;
-                continue;
-            }
-            pass raw invalid_const();
+            else if ((ex.kind == AstExprKind.Unary) || (ex.kind == AstExprKind.Binary)) { child = ex.lhs; }
+            else if ((raw conversion_type(tc, m, ex)).id >= 0i32) { child = m.expr_args[ex.args_start => int64]; }
+            if (has_val) { sp = sp -% 1i64; continue; }
+            if ((child.id < 0i32) || (sp >= 64i64)) { pass raw invalid_const(); }
+            stk[sp -% 1i64].phase = 1i32;
+            CeFrame:cf = CeFrame{ eid: child, phase: 0i32, lhs_v: raw invalid_const() };
+            if (sp < stk.count) { stk[sp] = cf; } else { drop list_push(@stk, cf); }
+            sp = sp +% 1i64;
+            continue;
         }
 
         // Process returned child value `cur`
-        if (!cur.valid) { pass raw invalid_const(); }
-        if (ex.kind == AstExprKind.Unary) {
-            if (ex.unary_op == UnaryOp.Neg) {
-                if (cur.kind == ScalarKind.I32) {
-                    cur.ival = 0i32 -% cur.ival; cur.uval = cur.ival =>! uint32;
-                } else if (cur.kind == ScalarKind.F32) {
-                    cur.uval = cur.uval ^ 2147483648u32; // exact IEEE-754 sign-bit flip, zero floats!
-                } else { pass raw invalid_const(); }
-            } else if (ex.unary_op == UnaryOp.Not) {
-                if (cur.kind != ScalarKind.Bool) { pass raw invalid_const(); }
-                cur.bval = !cur.bval;
-            } else if (ex.unary_op == UnaryOp.BitNot) {
-                if (cur.kind == ScalarKind.I32)      { cur.ival = ~cur.ival; cur.uval = cur.ival =>! uint32; }
-                else if (cur.kind == ScalarKind.U32) { cur.uval = ~cur.uval; }
-                else { pass raw invalid_const(); }
-            }
-            sp = sp -% 1i64;
-            continue;
-        }
+        ShaderType:ct = raw scalar_type(tc, cur.kind);
         if (ex.kind == AstExprKind.Binary) {
             if (top.phase == 1i32) {
                 stk[sp -% 1i64].phase = 2i32;
@@ -603,55 +653,28 @@ func:eval_const_expr = ConstVal(
                 continue;
             }
             ConstVal:lv = top.lhs_v;
-            ConstVal:rv = cur;
             BinaryOp:op = ex.binary_op;
-            if ((op == BinaryOp.LogAnd) || (op == BinaryOp.LogOr)) {
-                if ((lv.kind != ScalarKind.Bool) || (rv.kind != ScalarKind.Bool)) { pass raw invalid_const(); }
-                bool:bv = is (op == BinaryOp.LogAnd) : (lv.bval && rv.bval) : (lv.bval || rv.bval);
-                cur = ConstVal{ valid: true, kind: ScalarKind.Bool, bval: bv, ival: 0i32, uval: 0u32 };
-            } else if ((lv.kind == ScalarKind.Bool) && (rv.kind == ScalarKind.Bool)) {
-                if (op == BinaryOp.Eq)      { cur = ConstVal{ valid: true, kind: ScalarKind.Bool, bval: lv.bval == rv.bval, ival: 0i32, uval: 0u32 }; }
-                else if (op == BinaryOp.Ne) { cur = ConstVal{ valid: true, kind: ScalarKind.Bool, bval: lv.bval != rv.bval, ival: 0i32, uval: 0u32 }; }
-                else { pass raw invalid_const(); }
-            } else if ((lv.kind == ScalarKind.I32) && (rv.kind == ScalarKind.I32)) {
-                int32:a = lv.ival; int32:b = rv.ival;
-                if (op == BinaryOp.Add)         { cur = ConstVal{ valid: true, kind: ScalarKind.I32, bval: false, ival: a +% b, uval: (a +% b) =>! uint32 }; }
-                else if (op == BinaryOp.Sub)    { cur = ConstVal{ valid: true, kind: ScalarKind.I32, bval: false, ival: a -% b, uval: (a -% b) =>! uint32 }; }
-                else if (op == BinaryOp.Mul)    { cur = ConstVal{ valid: true, kind: ScalarKind.I32, bval: false, ival: a *% b, uval: (a *% b) =>! uint32 }; }
-                else if (op == BinaryOp.BitAnd) { cur = ConstVal{ valid: true, kind: ScalarKind.I32, bval: false, ival: a & b,  uval: (a & b) =>! uint32 }; }
-                else if (op == BinaryOp.BitOr)  { cur = ConstVal{ valid: true, kind: ScalarKind.I32, bval: false, ival: a | b,  uval: (a | b) =>! uint32 }; }
-                else if (op == BinaryOp.BitXor) { cur = ConstVal{ valid: true, kind: ScalarKind.I32, bval: false, ival: a ^ b,  uval: (a ^ b) =>! uint32 }; }
-                else if (op == BinaryOp.Eq)     { cur = ConstVal{ valid: true, kind: ScalarKind.Bool, bval: a == b, ival: 0i32, uval: 0u32 }; }
-                else if (op == BinaryOp.Ne)     { cur = ConstVal{ valid: true, kind: ScalarKind.Bool, bval: a != b, ival: 0i32, uval: 0u32 }; }
-                else if (op == BinaryOp.Lt)     { cur = ConstVal{ valid: true, kind: ScalarKind.Bool, bval: a < b,  ival: 0i32, uval: 0u32 }; }
-                else if (op == BinaryOp.Le)     { cur = ConstVal{ valid: true, kind: ScalarKind.Bool, bval: a <= b, ival: 0i32, uval: 0u32 }; }
-                else if (op == BinaryOp.Gt)     { cur = ConstVal{ valid: true, kind: ScalarKind.Bool, bval: a > b,  ival: 0i32, uval: 0u32 }; }
-                else if (op == BinaryOp.Ge)     { cur = ConstVal{ valid: true, kind: ScalarKind.Bool, bval: a >= b, ival: 0i32, uval: 0u32 }; }
-                else { pass raw invalid_const(); }
-            } else if ((lv.kind == ScalarKind.U32) && (rv.kind == ScalarKind.U32)) {
-                uint32:a = lv.uval; uint32:b = rv.uval;
-                if (op == BinaryOp.Add)         { cur = ConstVal{ valid: true, kind: ScalarKind.U32, bval: false, ival: 0i32, uval: a +% b }; }
-                else if (op == BinaryOp.Sub)    { cur = ConstVal{ valid: true, kind: ScalarKind.U32, bval: false, ival: 0i32, uval: a -% b }; }
-                else if (op == BinaryOp.Mul)    { cur = ConstVal{ valid: true, kind: ScalarKind.U32, bval: false, ival: 0i32, uval: a *% b }; }
-                else if (op == BinaryOp.BitAnd) { cur = ConstVal{ valid: true, kind: ScalarKind.U32, bval: false, ival: 0i32, uval: a & b }; }
-                else if (op == BinaryOp.BitOr)  { cur = ConstVal{ valid: true, kind: ScalarKind.U32, bval: false, ival: 0i32, uval: a | b }; }
-                else if (op == BinaryOp.BitXor) { cur = ConstVal{ valid: true, kind: ScalarKind.U32, bval: false, ival: 0i32, uval: a ^ b }; }
-                else if (op == BinaryOp.Shl)    { cur = ConstVal{ valid: true, kind: ScalarKind.U32, bval: false, ival: 0i32, uval: a << (b & 31u32) }; }
-                else if (op == BinaryOp.Shr)    { cur = ConstVal{ valid: true, kind: ScalarKind.U32, bval: false, ival: 0i32, uval: a >> (b & 31u32) }; }
-                else if (op == BinaryOp.Eq)     { cur = ConstVal{ valid: true, kind: ScalarKind.Bool, bval: a == b, ival: 0i32, uval: 0u32 }; }
-                else if (op == BinaryOp.Ne)     { cur = ConstVal{ valid: true, kind: ScalarKind.Bool, bval: a != b, ival: 0i32, uval: 0u32 }; }
-                else if (op == BinaryOp.Lt)     { cur = ConstVal{ valid: true, kind: ScalarKind.Bool, bval: a < b,  ival: 0i32, uval: 0u32 }; }
-                else if (op == BinaryOp.Le)     { cur = ConstVal{ valid: true, kind: ScalarKind.Bool, bval: a <= b, ival: 0i32, uval: 0u32 }; }
-                else if (op == BinaryOp.Gt)     { cur = ConstVal{ valid: true, kind: ScalarKind.Bool, bval: a > b,  ival: 0i32, uval: 0u32 }; }
-                else if (op == BinaryOp.Ge)     { cur = ConstVal{ valid: true, kind: ScalarKind.Bool, bval: a >= b, ival: 0i32, uval: 0u32 }; }
-                else { pass raw invalid_const(); }
-            } else {
-                pass raw invalid_const();
-            }
-            sp = sp -% 1i64;
-            continue;
+            bool:compares = (op == BinaryOp.Eq) || (op == BinaryOp.Ne) || (op == BinaryOp.Lt) || (op == BinaryOp.Le) || (op == BinaryOp.Gt) || (op == BinaryOp.Ge);
+            ShaderType:lt = raw scalar_type(tc, lv.kind);
+            ShaderType:dt = is (compares) : (raw scalar_type(tc, ScalarKind.Bool)) : lt;
+            bool:floats = (lv.kind == ScalarKind.F32);
+            if (!(raw verify_binary_types(op, lt, ct, dt))) { pass raw invalid_const(); }
+            if (((op == BinaryOp.Div) || (op == BinaryOp.Mod)) && (!floats) && (cur.bits == 0i32)) { pass raw invalid_const(); }
+            EvalWords:r = raw eval_binary(is (floats) : EvalMode.Gpu : EvalMode.Integers, op, lt, ct, dt, raw const_words(lv), raw const_words(cur));
+            if (!r.ok) { pass raw invalid_const(); }
+            cur = raw const_val(dt.scalar, r.w[0i64], (lv.rounds || cur.rounds || floats));
+        } else if (ex.kind == AstExprKind.Unary) {
+            if (!(raw verify_unary_types(ex.unary_op, ct, ct))) { pass raw invalid_const(); }
+            if (cur.kind == ScalarKind.F32) { cur.bits = cur.bits ^ (-2147483647i32 -% 1i32); }                          // the sign
+            else { EvalWords:r = raw eval_unary(EvalMode.Integers, ex.unary_op, ct, raw const_words(cur)); cur.bits = r.w[0i64]; }
+        } else {
+            ShaderType:dt = tc.ir.types.types[(raw conversion_type(tc, m, ex)).id => int64];
+            bool:floats = (cur.kind == ScalarKind.F32) || (dt.scalar == ScalarKind.F32);
+            EvalWords:r = raw eval_cast(is (floats) : EvalMode.Gpu : EvalMode.Integers, ct, dt, raw const_words(cur));
+            if (!r.ok) { pass raw invalid_const(); }
+            cur = raw const_val(dt.scalar, r.w[0i64], (cur.rounds || (floats && (cur.kind != dt.scalar))));
         }
-        pass raw invalid_const();
+        sp = sp -% 1i64;
     }
     pass is (has_val) : cur : (raw invalid_const());
 };
@@ -659,8 +682,8 @@ func:eval_const_expr = ConstVal(
 func:eval_const_i64 = int64(TypeChecker->:tc, AstModule->:m, AstExprId:eid, int64:fallback) never fails {
     ConstVal:cv = raw eval_const_expr(tc, m, eid);
     if (!cv.valid) { pass fallback; }
-    if (cv.kind == ScalarKind.I32) { pass cv.ival => int64; }
-    if (cv.kind == ScalarKind.U32) { pass cv.uval => int64; }
+    if (cv.kind == ScalarKind.I32) { pass cv.bits => int64; }
+    if (cv.kind == ScalarKind.U32) { pass (cv.bits =>! uint32) => int64; }
     pass fallback;
 };
 
@@ -750,7 +773,7 @@ func:resolve_ast_type = ShaderTypeId(
         } else if (at.kind == AstTypeKind.FixedArray) {
             int64:alen = raw eval_const_i64(tc, m, at.len_expr, -1i64);
             if ((alen <= 0i64) || (alen > tc.lim.max_array_len)) {
-                drop tc_err(tc, diags, DiagCode.EShdLimit, at.span, "fixed array length must be a constant in 1..65536");
+                drop const_err(tc, m, at.len_expr, diags, DiagCode.EShdLimit, at.span, "fixed array length must be a constant in 1..65536");
                 pass NO_TYPE;
             }
             Result<ShaderTypeId>:ra = type_intern_fixed_array(@tc.ir.types, cur, alen =>! int32, tc.lim);
@@ -812,22 +835,54 @@ func:emit_splat_if_needed = IrInstId(
 func:emit_const_val = IrInstId(TypeChecker->:tc, ConstVal:cv, SourceSpan:sp) {
     if (cv.kind == ScalarKind.Bool) {
         IrInst:i = raw ir_blank_inst(IrOp.ConstBool, TY_BOOL, sp);
-        i.imm_i32 = is (cv.bval) : 1i32 : 0i32;
+        i.imm_i32 = is (cv.bits != 0i32) : 1i32 : 0i32;
         pass relay emit_inst(tc, i);
     }
     if (cv.kind == ScalarKind.I32) {
         IrInst:i = raw ir_blank_inst(IrOp.ConstI32, TY_I32, sp);
-        i.imm_i32 = cv.ival;
+        i.imm_i32 = cv.bits;
         pass relay emit_inst(tc, i);
     }
     if (cv.kind == ScalarKind.U32) {
         IrInst:i = raw ir_blank_inst(IrOp.ConstU32, TY_U32, sp);
-        i.imm_u32 = cv.uval;
+        i.imm_u32 = cv.bits =>! uint32;
         pass relay emit_inst(tc, i);
     }
     IrInst:i = raw ir_blank_inst(IrOp.ConstF32, TY_F32, sp);
-    i.imm_u32 = cv.uval;
+    i.imm_u32 = cv.bits =>! uint32;
     pass relay emit_inst(tc, i);
+};
+
+// Writes a constant of the module where it is used.
+func:emit_const_sym = IrInstId(TypeChecker->:tc, int64:ci, SourceSpan:sp) {
+    ConstVal:cv = tc.const_syms[ci].val;
+    if (cv.valid && (!cv.rounds)) { pass relay emit_const_val(tc, cv, sp); }
+    int64:start = tc.const_syms[ci].code_start;
+    int64:n = tc.const_syms[ci].code_count;
+    int32:at = tc.const_syms[ci].code_result;
+    List<IrInstId>:now = raw list_init::<IrInstId>(n +% 1i64);
+    List<IrInstId>:args = raw list_init::<IrInstId>(8i64);
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) {
+        IrInst:i = tc.const_code[start +% k];
+        i.span = sp;
+        if (i.op0.id >= 0i32) { i.op0 = now[i.op0.id => int64]; }
+        if (i.op1.id >= 0i32) { i.op1 = now[i.op1.id => int64]; }
+        if (i.op2.id >= 0i32) { i.op2 = now[i.op2.id => int64]; }
+        if (i.extra_count > 0i32) {
+            drop list_truncate(@args, 0i64);
+            int64:a = 0i64;
+            while (a < (i.extra_count => int64)) decreases ((i.extra_count => int64) - a) {
+                drop list_push(@args, now[tc.const_args[(i.extra_start => int64) +% a].id => int64]);
+                a = a +% 1i64;
+            }
+            i.extra_start = relay ir_append_args(@tc.ir, args[0i64...args.count], tc.lim);
+        }
+        IrInstId:id = relay emit_inst(tc, i);
+        drop list_push(@now, id);
+        k = k +% 1i64;
+    }
+    pass now[at => int64];
 };
 
 func:find_struct_field_idx = int32(
@@ -1597,7 +1652,7 @@ func:lower_expr = IrInstId(
                         IrInst:ld = raw ir_blank_inst(IrOp.LocalLoad, tc.locals[li].ty, ex.span);
                         ld.imm_i32 = tc.locals[li].loc_id.id;
                         cur_val = relay emit_inst(tc, ld);
-                    } else if (tc.locals[li].is_const && tc.locals[li].cval.valid) {
+                    } else if (tc.locals[li].is_const && tc.locals[li].cval.valid && (!tc.locals[li].cval.rounds)) {
                         cur_val = relay emit_const_val(tc, tc.locals[li].cval, ex.span);
                     } else {
                         cur_val = tc.locals[li].ssa_id;
@@ -1606,7 +1661,7 @@ func:lower_expr = IrInstId(
                 }
                 int64:ci = raw find_const_sym(tc, nm);
                 if (ci >= 0i64) {
-                    cur_val = relay emit_const_val(tc, tc.const_syms[ci].val, ex.span);
+                    cur_val = relay emit_const_sym(tc, ci, ex.span);
                     have_val = true; continue;
                 }
                 int64:gi = raw find_global_sym(tc, nm);
@@ -2607,8 +2662,8 @@ func:lower_one_stmt = NIL(
 
     if (st.kind == AstStmtKind.ConstAssert) {
         ConstVal:cv = raw eval_const_expr(tc, m, st.expr);
-        if ((!cv.valid) || (cv.kind != ScalarKind.Bool) || (!cv.bval)) {
-            drop tc_err(tc, diags, DiagCode.EShdType, st.span, "const_assert condition is false or not a constant bool");
+        if ((!cv.valid) || (cv.kind != ScalarKind.Bool) || (cv.bits == 0i32)) {
+            drop const_err(tc, m, st.expr, diags, DiagCode.EShdType, st.span, "const_assert condition is false or not a constant bool");
         }
         pass NIL;
     }
@@ -2624,12 +2679,15 @@ func:lower_one_stmt = NIL(
         drop check_local_name(tc, raw ast_name(m, st.name_ident_idx), st.span, diags);
         if (!(raw check_value_type(tc, vty, st.span, diags))) { pass NIL; }
         if ((decl_ty.id >= 0i32) && (decl_ty.id != vty.id)) {
-            drop tc_err(tc, diags, DiagCode.EShdType, st.span, "let/const initializer type does not match annotation");
+            drop tc_err(tc, diags, DiagCode.EShdType, raw expr_span(m, st.expr, st.span), "let/const initializer type does not match annotation");
             pass NIL;
         }
-        if ((st.kind == AstStmtKind.ConstDecl) && (!(raw is_from_constants(tc, iv)))) {
-            drop tc_err(tc, diags, DiagCode.EShdType, st.span, "const must be a compile-time constant; use let");
-            pass NIL;
+        if (st.kind == AstStmtKind.ConstDecl) {
+            AstExprId:varies = raw first_not_constant(tc, m, st.expr);
+            if (varies.id >= 0i32) {
+                drop tc_err(tc, diags, DiagCode.EShdType, raw expr_span(m, varies, st.span), "const must be a compile-time constant; use let");
+                pass NIL;
+            }
         }
         ConstVal:cv = raw invalid_const();
         if (st.kind == AstStmtKind.ConstDecl) { cv = raw eval_const_expr(tc, m, st.expr); }
@@ -2654,7 +2712,7 @@ func:lower_one_stmt = NIL(
             if (iv.id < 0i32) { pass NIL; }
             ShaderTypeId:ity = tc.ir.insts[iv.id => int64].ty;
             if ((decl_ty.id >= 0i32) && (decl_ty.id != ity.id)) {
-                drop tc_err(tc, diags, DiagCode.EShdType, st.span, "var initializer type does not match annotation (no implicit cast)");
+                drop tc_err(tc, diags, DiagCode.EShdType, raw expr_span(m, st.expr, st.span), "var initializer type does not match annotation (no implicit cast)");
                 pass NIL;
             }
             vty = ity;
@@ -2752,7 +2810,7 @@ func:lower_one_stmt = NIL(
         IrInstId:rv = relay lower_expr(tc, m, st.expr, diags);
         if (rv.id < 0i32) { pass NIL; }
         if (tc.ir.insts[rv.id => int64].ty.id != tc.cur_ret_ty.id) {
-            drop tc_err(tc, diags, DiagCode.EShdType, st.span, "return value type does not match function return type");
+            drop tc_err(tc, diags, DiagCode.EShdType, raw expr_span(m, st.expr, st.span), "return value type does not match function return type");
             pass NIL;
         }
         relay ir_set_term_return(@tc.ir, tc.cur_blk, rv, st.span);
@@ -2828,6 +2886,16 @@ func:check_continue_block = NIL(TypeChecker->:tc, IrBlockId:cb, DiagList->:diags
 };
 
 // Lowers an entire function body `root_blk_stmt` iteratively using an explicit `CfFrame` stack.
+// The condition of an `if` or a loop. A wrong one is one message, and what depends on it is checked as if it were right.
+func:lower_condition = IrInstId(TypeChecker->:tc, AstModule->:m, AstExprId:e, SourceSpan:sp, string:msg, DiagList->:diags) {
+    IrInstId:c = relay lower_expr(tc, m, e, diags);
+    if (c.id >= 0i32) {
+        if (tc.ir.insts[c.id => int64].ty.id == TY_BOOL.id) { pass c; }
+        drop tc_err(tc, diags, DiagCode.EShdType, raw expr_span(m, e, sp), msg);
+    }
+    pass relay emit_const_val(tc, raw const_val(ScalarKind.Bool, -1i32, false), sp);
+};
+
 func:lower_func_body = NIL(
     TypeChecker->:tc, AstModule->:m, AstStmtId:root_blk_stmt, DiagList->:diags
 ) {
@@ -2879,12 +2947,7 @@ func:lower_func_body = NIL(
 
             // `if cond { then } [else { else_s }]`
             if (st.kind == AstStmtKind.If) {
-                IrInstId:cond = relay lower_expr(tc, m, st.expr, diags);
-                if (cond.id < 0i32) { continue; }
-                if (tc.ir.insts[cond.id => int64].ty.id != TY_BOOL.id) {
-                    drop tc_err(tc, diags, DiagCode.EShdType, st.span, "if condition must have type bool");
-                    continue;
-                }
+                IrInstId:cond = relay lower_condition(tc, m, st.expr, st.span, "if condition must have type bool", diags);
                 IrBlockId:b_then  = relay ir_func_add_block(@tc.ir, tc.cur_fn, tc.lim);
                 IrBlockId:b_else  = relay ir_func_add_block(@tc.ir, tc.cur_fn, tc.lim);
                 IrBlockId:b_merge = relay ir_func_add_block(@tc.ir, tc.cur_fn, tc.lim);
@@ -2911,13 +2974,13 @@ func:lower_func_body = NIL(
             // `switch sel { case ... default ... }`
             if (st.kind == AstStmtKind.Switch) {
                 IrInstId:sel = relay lower_expr(tc, m, st.expr, diags);
-                if (sel.id < 0i32) { continue; }
-                ShaderTypeId:sel_ty = tc.ir.insts[sel.id => int64].ty;
-                ShaderType:st_sel = tc.ir.types.types[sel_ty.id => int64];
-                if (!(raw is_int_scalar_ty(st_sel))) {
-                    drop tc_err(tc, diags, DiagCode.EShdType, st.span, "switch selector must be i32 or u32");
-                    continue;
+                bool:sel_ok = (sel.id >= 0i32);
+                if (sel_ok) {
+                    sel_ok = raw is_int_scalar_ty(tc.ir.types.types[tc.ir.insts[sel.id => int64].ty.id => int64]);
+                    if (!sel_ok) { drop tc_err(tc, diags, DiagCode.EShdType, raw expr_span(m, st.expr, st.span), "switch selector must be i32 or u32"); }
                 }
+                if (!sel_ok) { sel = relay emit_const_val(tc, raw const_val(ScalarKind.I32, 0i32, false), st.span); }
+                ShaderType:st_sel = tc.ir.types.types[tc.ir.insts[sel.id => int64].ty.id => int64];
                 int64:cs = st.cases_start => int64;
                 int64:cc = st.cases_count => int64;
                 int64:blk_base = sw_blks.count;
@@ -2939,10 +3002,11 @@ func:lower_func_body = NIL(
                     int64:si = 0i64;
                     while (si < sc) decreases (sc - si) {
                         ConstVal:cv = raw eval_const_expr(tc, m, m.expr_args[ss +% si]);
+                        if (cv.valid && (!sel_ok)) { si = si +% 1i64; continue; }
                         if ((!cv.valid) || (cv.kind != st_sel.scalar)) {
-                            drop tc_err(tc, diags, DiagCode.EShdType, asc.span, "switch case selector must be a constant matching selector type");
+                            drop const_err(tc, m, m.expr_args[ss +% si], diags, DiagCode.EShdType, raw expr_span(m, m.expr_args[ss +% si], asc.span), "switch case selector must be a constant matching selector type");
                         } else {
-                            int32:bits = is (cv.kind == ScalarKind.I32) : cv.ival : (cv.uval =>! int32);
+                            int32:bits = cv.bits;
                             int64:dk = 0i64;
                             while (dk < ir_cases.count) decreases (ir_cases.count - dk) {
                                 if (ir_cases[dk].val_bits == bits) {
@@ -2992,7 +3056,7 @@ func:lower_func_body = NIL(
                     int64:mv = raw eval_const_i64(tc, m, st.max_trips_expr, -1i64);
                     int64:cap = is (tc.cur_stage == ShaderStage.GuiFragment) : tc.lim.max_gui_loop_trips : tc.lim.max_loop_trips;
                     if ((mv <= 0i64) || (mv > cap)) {
-                        drop tc_err(tc, diags, DiagCode.EShdLoopBound, st.span, "@max_trips bound out of stage range");
+                        drop const_err(tc, m, st.max_trips_expr, diags, DiagCode.EShdLoopBound, st.span, "@max_trips bound out of stage range");
                         has_mt = false;
                     } else {
                         mt_val = mv =>! int32;
@@ -3011,17 +3075,10 @@ func:lower_func_body = NIL(
                     b_cond = relay ir_func_add_block(@tc.ir, tc.cur_fn, tc.lim);
                     relay ir_set_term_loop(@tc.ir, b_hdr, b_cond, b_cont, b_merge, has_mt, mt_val, false, st.span);
                     tc.cur_blk = b_cond; tc.cur_blk_term = false;
-                    IrInstId:lc = relay lower_expr(tc, m, st.expr, diags);
-                    if (lc.id < 0i32) {
-                        relay ir_set_term_branch(@tc.ir, b_cond, b_merge, st.span);
-                    } else if (tc.ir.insts[lc.id => int64].ty.id != TY_BOOL.id) {
-                        drop tc_err(tc, diags, DiagCode.EShdType, st.span, "loop condition must have type bool");
-                        relay ir_set_term_branch(@tc.ir, b_cond, b_merge, st.span);
-                    } else {
-                        // Structured condition: `b_body` is unique merge dominated by `b_cond`
-                        // (exact canonical-loop shape expected by `verify_ir_module` AND Pass S2!).
-                        relay ir_set_term_cond(@tc.ir, b_cond, lc, b_body, b_merge, b_body, st.span);
-                    }
+                    IrInstId:lc = relay lower_condition(tc, m, st.expr, st.span, "loop condition must have type bool", diags);
+                    // Structured condition: `b_body` is unique merge dominated by `b_cond`
+                    // (exact canonical-loop shape expected by `verify_ir_module` AND Pass S2!).
+                    relay ir_set_term_cond(@tc.ir, b_cond, lc, b_body, b_merge, b_body, st.span);
                 } else {
                     relay ir_set_term_loop(@tc.ir, b_hdr, b_body, b_cont, b_merge, has_mt, mt_val, false, st.span);
                 }
@@ -3081,28 +3138,24 @@ func:lower_func_body = NIL(
             } else if (es.kind == AstStmtKind.If) {
                 // `else if (...) { ... }` lowered inside `b_else` via a synthetic 1-stmt step:
                 // emit the inner `if` right now!
-                IrInstId:econd = relay lower_expr(tc, m, es.expr, diags);
-                if ((econd.id >= 0i32) && (tc.ir.insts[econd.id => int64].ty.id == TY_BOOL.id)) {
-                    IrBlockId:et = relay ir_func_add_block(@tc.ir, tc.cur_fn, tc.lim);
-                    IrBlockId:ee = relay ir_func_add_block(@tc.ir, tc.cur_fn, tc.lim);
-                    IrBlockId:em = relay ir_func_add_block(@tc.ir, tc.cur_fn, tc.lim);
-                    relay ir_set_term_cond(@tc.ir, tc.cur_blk, econd, et, ee, em, es.span);
-                    CfFrame:af2 = raw make_cf_frame(CfFrameKind.IfAfterThen, if_st.else_stmt, tc.scope_depth, es.span);
-                    af2.b_else = ee; af2.b_merge = em;
-                    if (sp < stk.count) { stk[sp] = af2; } else { drop list_push(@stk, af2); }
-                    sp = sp +% 1i64;
-                    tc.cur_blk = et; tc.cur_blk_term = false;
-                    AstStmt:tb2 = m.stmts[es.body.id => int64];
-                    int32:prev_sc = tc.scope_depth;
-                    tc.scope_depth = prev_sc +% 1i32;
-                    CfFrame:bf2 = raw make_cf_frame(CfFrameKind.BlockList, es.body, prev_sc, tb2.span);
-                    bf2.next_idx = tb2.stmts_start => int64;
-                    bf2.end_idx  = (tb2.stmts_start => int64) +% (tb2.stmts_count => int64);
-                    if (sp < stk.count) { stk[sp] = bf2; } else { drop list_push(@stk, bf2); }
-                    sp = sp +% 1i64;
-                } else {
-                    drop tc_err(tc, diags, DiagCode.EShdType, es.span, "else-if condition must be bool");
-                }
+                IrInstId:econd = relay lower_condition(tc, m, es.expr, es.span, "else-if condition must be bool", diags);
+                IrBlockId:et = relay ir_func_add_block(@tc.ir, tc.cur_fn, tc.lim);
+                IrBlockId:ee = relay ir_func_add_block(@tc.ir, tc.cur_fn, tc.lim);
+                IrBlockId:em = relay ir_func_add_block(@tc.ir, tc.cur_fn, tc.lim);
+                relay ir_set_term_cond(@tc.ir, tc.cur_blk, econd, et, ee, em, es.span);
+                CfFrame:af2 = raw make_cf_frame(CfFrameKind.IfAfterThen, if_st.else_stmt, tc.scope_depth, es.span);
+                af2.b_else = ee; af2.b_merge = em;
+                if (sp < stk.count) { stk[sp] = af2; } else { drop list_push(@stk, af2); }
+                sp = sp +% 1i64;
+                tc.cur_blk = et; tc.cur_blk_term = false;
+                AstStmt:tb2 = m.stmts[es.body.id => int64];
+                int32:prev_sc = tc.scope_depth;
+                tc.scope_depth = prev_sc +% 1i32;
+                CfFrame:bf2 = raw make_cf_frame(CfFrameKind.BlockList, es.body, prev_sc, tb2.span);
+                bf2.next_idx = tb2.stmts_start => int64;
+                bf2.end_idx  = (tb2.stmts_start => int64) +% (tb2.stmts_count => int64);
+                if (sp < stk.count) { stk[sp] = bf2; } else { drop list_push(@stk, bf2); }
+                sp = sp +% 1i64;
             }
             continue;
         }
@@ -3185,13 +3238,8 @@ func:lower_func_body = NIL(
                     }
                 }
                 if (lst.break_if_expr.id >= 0i32) {
-                    IrInstId:bc = relay lower_expr(tc, m, lst.break_if_expr, diags);
-                    if ((bc.id >= 0i32) && (tc.ir.insts[bc.id => int64].ty.id == TY_BOOL.id)) {
-                        relay ir_set_term_cond(@tc.ir, tc.cur_blk, bc, top.b_merge, top.b_hdr, NO_IR_BLOCK, top.span);
-                    } else {
-                        drop tc_err(tc, diags, DiagCode.EShdType, top.span, "break if condition must have type bool");
-                        relay ir_set_term_branch(@tc.ir, tc.cur_blk, top.b_hdr, top.span);
-                    }
+                    IrInstId:bc = relay lower_condition(tc, m, lst.break_if_expr, top.span, "break if condition must have type bool", diags);
+                    relay ir_set_term_cond(@tc.ir, tc.cur_blk, bc, top.b_merge, top.b_hdr, NO_IR_BLOCK, top.span);
                 } else {
                     relay ir_set_term_branch(@tc.ir, tc.cur_blk, top.b_hdr, top.span);
                 }
@@ -3423,6 +3471,68 @@ func:check_entry_result = NIL(TypeChecker->:tc, AstDecl:d, ShaderTypeId:rty, Dia
     pass NIL;
 };
 
+// A constant of the module, with its value or the instructions that compute it. For these it takes a function that is
+// there only as long as they are written; what the module has afterwards is as before.
+func:register_const = NIL(TypeChecker->:tc, AstModule->:m, AstDecl:d, string:nm, ShaderTypeId:decl_ty, DiagList->:diags) {
+    SourceSpan:sp = raw expr_span(m, d.expr, d.span);
+    AstExprId:varies = raw first_not_constant(tc, m, d.expr);
+    if (varies.id >= 0i32) {
+        drop tc_err(tc, diags, DiagCode.EShdType, raw expr_span(m, varies, d.span), "module-scope const must be a compile-time constant");
+        pass NIL;
+    }
+    ConstVal:cv = raw eval_const_expr(tc, m, d.expr);
+    ShaderTypeId:ty = raw type_scalar_id(cv.kind);
+    int64:code = tc.const_code.count;
+    int32:at = -1i32;
+    if ((!cv.valid) || cv.rounds) {
+        int64:insts = tc.ir.insts.count;
+        int64:args = tc.ir.arg_vals.count;
+        int64:kept_args = tc.const_args.count;
+        IrFuncId:fid = relay ir_add_func(@tc.ir, -1i32, TY_VOID, d.span, tc.lim);
+        tc.cur_blk = relay ir_func_add_block(@tc.ir, fid, tc.lim);
+        IrInstId:v = relay lower_expr(tc, m, d.expr, diags);
+        if (v.id >= 0i32) {
+            at = v.id -% (insts =>! int32);
+            ty = tc.ir.insts[v.id => int64].ty;
+            int32:base = insts =>! int32;
+            int64:k = insts;
+            while (k < tc.ir.insts.count) decreases (tc.ir.insts.count - k) {
+                IrInst:i = tc.ir.insts[k];
+                if (i.op0.id >= 0i32) { i.op0 = IrInstId{ id: i.op0.id -% base }; }
+                if (i.op1.id >= 0i32) { i.op1 = IrInstId{ id: i.op1.id -% base }; }
+                if (i.op2.id >= 0i32) { i.op2 = IrInstId{ id: i.op2.id -% base }; }
+                if (i.extra_count > 0i32) { i.extra_start = (((i.extra_start => int64) -% args) +% kept_args) =>! int32; }
+                drop list_push(@tc.const_code, i);
+                k = k +% 1i64;
+            }
+            k = args;
+            while (k < tc.ir.arg_vals.count) decreases (tc.ir.arg_vals.count - k) {
+                drop list_push(@tc.const_args, IrInstId{ id: tc.ir.arg_vals[k].id -% base });
+                k = k +% 1i64;
+            }
+        }
+        drop list_truncate(@tc.ir.insts, insts);
+        drop list_truncate(@tc.ir.arg_vals, args);
+        drop list_truncate(@tc.ir.blocks, tc.ir.blocks.count -% 1i64);
+        drop list_truncate(@tc.ir.funcs, tc.ir.funcs.count -% 1i64);
+        tc.cur_blk = NO_IR_BLOCK;
+        if (v.id < 0i32) { pass NIL; }
+        if (tc.const_code.count > tc.lim.max_ir_nodes) {
+            drop tc_err(tc, diags, DiagCode.EShdLimit, sp, "the constants of the module are too long");
+            pass NIL;
+        }
+        if (!(raw check_value_type(tc, ty, sp, diags))) { pass NIL; }
+    }
+    if ((decl_ty.id >= 0i32) && (decl_ty.id != ty.id)) {
+        drop tc_err(tc, diags, DiagCode.EShdType, sp, "const initializer type mismatch (no implicit cast)");
+        pass NIL;
+    }
+    drop list_push(@tc.const_syms, ConstSym{
+        name: string_concat(nm, ""), ty: ty, val: cv, code_start: code, code_count: tc.const_code.count -% code, code_result: at
+    });
+    pass NIL;
+};
+
 func:register_module_decls = NIL(
     TypeChecker->:tc, AstModule->:m, int32:mod_slot, DiagList->:diags
 ) {
@@ -3435,25 +3545,15 @@ func:register_module_decls = NIL(
 
         if (d.kind == AstDeclKind.ConstAssert) {
             ConstVal:cv = raw eval_const_expr(tc, m, d.expr);
-            if ((!cv.valid) || (cv.kind != ScalarKind.Bool) || (!cv.bval)) {
-                drop tc_err(tc, diags, DiagCode.EShdType, d.span, "const_assert evaluated to false or non-constant");
+            if ((!cv.valid) || (cv.kind != ScalarKind.Bool) || (cv.bits == 0i32)) {
+                drop const_err(tc, m, d.expr, diags, DiagCode.EShdType, d.span, "const_assert evaluated to false or non-constant");
             }
         } else if (d.kind == AstDeclKind.Const) {
             string:nm = raw ast_name(m, d.name_ident_idx);
             drop check_module_name(tc, nm, d.span, false, diags);
             ShaderTypeId:decl_ty = NO_TYPE;
             if (d.ty.id >= 0i32) { decl_ty = relay resolve_ast_type(tc, m, d.ty, diags); }
-            ConstVal:cv = raw eval_const_expr(tc, m, d.expr);
-            if (!cv.valid) {
-                drop tc_err(tc, diags, DiagCode.EShdType, d.span, "module-scope const must be a compile-time constant");
-            } else {
-                ShaderTypeId:cty = raw type_scalar_id(cv.kind);
-                if ((decl_ty.id >= 0i32) && (decl_ty.id != cty.id)) {
-                    drop tc_err(tc, diags, DiagCode.EShdType, d.span, "const initializer type mismatch (no implicit cast)");
-                } else {
-                    drop list_push(@tc.const_syms, ConstSym{ name: move(nm), ty: cty, val: cv });
-                }
-            }
+            relay register_const(tc, m, d, nm, decl_ty, diags);
         } else if (d.kind == AstDeclKind.Alias) {
             string:nm = raw ast_name(m, d.name_ident_idx);
             drop check_module_name(tc, nm, d.span, false, diags);
@@ -3485,8 +3585,8 @@ func:register_module_decls = NIL(
                             }
                             same = same +% 1i64;
                         }
-                        int32:loc_v = is (af.attrs.has_location) : ((raw eval_const_i64(tc, m, af.attrs.location_expr, 0i64)) =>! int32) : 0i32;
-                        int32:bsrc = is (af.attrs.has_blend_src) : ((raw eval_const_i64(tc, m, af.attrs.blend_src_expr, 0i64)) =>! int32) : 0i32;
+                        int32:loc_v = is (af.attrs.has_location) : ((raw eval_const_i64(tc, m, af.attrs.location_expr, -1i64)) =>! int32) : 0i32;
+                        int32:bsrc = is (af.attrs.has_blend_src) : ((raw eval_const_i64(tc, m, af.attrs.blend_src_expr, -1i64)) =>! int32) : 0i32;
                         uint32:rlo = 0u32;
                         uint32:rhi = 0u32;
                         if (af.attrs.has_range) {
@@ -3495,7 +3595,7 @@ func:register_module_decls = NIL(
                             if ((!clo.valid) || (!chi.valid) || (clo.kind != ScalarKind.F32) || (chi.kind != ScalarKind.F32)) {
                                 drop tc_err(tc, diags, DiagCode.EShdType, af.span, "@range(lo, hi) requires constant f32 bounds");
                             } else {
-                                rlo = clo.uval; rhi = chi.uval;
+                                rlo = clo.bits =>! uint32; rhi = chi.bits =>! uint32;
                                 if ((raw f32_order(rlo)) > (raw f32_order(rhi))) {
                                     drop tc_err(tc, diags, DiagCode.EShdType, af.span, "@range needs a numeric member and lo <= hi");
                                 }
@@ -3563,7 +3663,7 @@ func:register_module_decls = NIL(
             int32:ir_fnm = raw ir_intern_name(@tc.ir, string_concat(fnm, ""));
             IrFuncId:fid = relay ir_add_func(@tc.ir, ir_fnm, rty, d.span, tc.lim);
             if (d.ret_attrs.has_location) {
-                int32:rloc = (raw eval_const_i64(tc, m, d.ret_attrs.location_expr, 0i64)) =>! int32;
+                int32:rloc = (raw eval_const_i64(tc, m, d.ret_attrs.location_expr, -1i64)) =>! int32;
                 tc.ir.funcs[fid.id => int64].ret_has_location = true;
                 tc.ir.funcs[fid.id => int64].ret_location = rloc;
             }
@@ -3598,8 +3698,8 @@ func:register_module_decls = NIL(
                     pj = pj +% 1i64;
                 }
                 int32:pnm = raw ir_intern_name(@tc.ir, raw ast_name(m, ap.name_ident_idx));
-                int32:loc_v = is (ap.attrs.has_location) : ((raw eval_const_i64(tc, m, ap.attrs.location_expr, 0i64)) =>! int32) : 0i32;
-                int32:bsrc = is (ap.attrs.has_blend_src) : ((raw eval_const_i64(tc, m, ap.attrs.blend_src_expr, 0i64)) =>! int32) : 0i32;
+                int32:loc_v = is (ap.attrs.has_location) : ((raw eval_const_i64(tc, m, ap.attrs.location_expr, -1i64)) =>! int32) : 0i32;
+                int32:bsrc = is (ap.attrs.has_blend_src) : ((raw eval_const_i64(tc, m, ap.attrs.blend_src_expr, -1i64)) =>! int32) : 0i32;
                 InterpMode:imode = is (ap.attrs.has_interp) : ap.attrs.interp : InterpMode.Perspective;
 
                 // Section 2.1: `@interpolate(flat)` is required on integer fragment `@location` inputs!

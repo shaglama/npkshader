@@ -232,7 +232,7 @@ def main() -> None:
         o0, o2 = Path(f"{prefix}.O0"), Path(f"{prefix}.O2")
         assert run(o0) == 0 and run(o2) == 0
         ll = Path(f"{prefix}.ll")
-        nikos = pool.submit(emitter.check_nikos, kernels.without_unused_runtime(ll, work / "nikos"), "npk.wp24_const_fold.nikos_symbolic_fold_harness")
+        nikos = pool.submit(emitter.check_nikos, ll, "npk.wp24_const_fold.nikos_symbolic_fold_harness")
         for level in ("o0", "o2"):
             (work / level).mkdir()
         slow = pool.submit(check_all, o0, driver, work / "o0")
