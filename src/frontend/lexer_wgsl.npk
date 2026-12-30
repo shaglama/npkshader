@@ -1,0 +1,1452 @@
+// PORT-SHD-03 (WP-SHD-04, AT-SHD-04): Zero-preprocessor, UTF-8-validated NpkSL/WGSL
+// tokenizer with exact line:col spans, typed numeric suffixes (i/u/f), exact integer-only
+// decimal-to-IEEE-754 f32 (round-to-nearest, ties-to-even), attribute tokens (@vertex,
+// @fragment, @compute, @gui_fragment, @group, @binding, @push_constant, @max_trips,
+// @range, @blend_src, @location, @builtin, @interpolate, @workgroup_size, @if),
+// and complete W3C WGSL keyword & reserved-word rejection.
+//
+// Zero C/C++ dependencies, zero floating-point instructions, zero recursion, zero wildx.
+mod:lexer_wgsl;
+
+pub use "../contracts/ast_types.npk".*;
+
+// --- Token Contracts -------------------------------------------------------
+
+#[derive(Copy)]
+pub enum:TokenKind = {
+    Eof;
+    Invalid;
+    Ident;
+    Underscore;
+    IntLit;
+    UintLit;
+    FloatLit;
+
+    // Active NpkSL / WGSL keywords
+    KwAlias;
+    KwBreak;
+    KwCase;
+    KwConst;
+    KwConstAssert;
+    KwContinue;
+    KwContinuing;
+    KwDefault;
+    KwDiscard;
+    KwElse;
+    KwFalse;
+    KwFn;
+    KwFor;
+    KwIf;
+    KwImport;
+    KwLet;
+    KwLoop;
+    KwReturn;
+    KwStruct;
+    KwSwitch;
+    KwTrue;
+    KwVar;
+    KwWhile;
+    KwUnsupported;      // WGSL-only keywords forbidden in NpkSL v1 (diagnostic/enable/override/requires)
+
+    // Attribute tokens (@name)
+    AttrVertex;
+    AttrFragment;
+    AttrCompute;
+    AttrGuiFragment;
+    AttrGroup;
+    AttrBinding;
+    AttrPushConstant;
+    AttrMaxTrips;
+    AttrRange;
+    AttrBlendSrc;
+    AttrLocation;
+    AttrBuiltin;
+    AttrInterpolate;
+    AttrWorkgroupSize;
+    AttrIf;
+
+    // Delimiters & punctuation
+    LParen;
+    RParen;
+    LBrace;
+    RBrace;
+    LBracket;
+    RBracket;
+    Comma;
+    Dot;
+    Colon;
+    ColonColon;
+    Semi;
+    Arrow;
+
+    // Operators
+    Plus;
+    PlusPlus;
+    PlusEq;
+    Minus;
+    MinusMinus;
+    MinusEq;
+    Star;
+    StarEq;
+    Slash;
+    SlashEq;
+    Percent;
+    PercentEq;
+    Amp;
+    AmpAmp;
+    AmpEq;
+    Pipe;
+    PipePipe;
+    PipeEq;
+    Caret;
+    CaretEq;
+    Tilde;
+    Bang;
+    BangEq;
+    Eq;
+    EqEq;
+    Lt;
+    LtEq;
+    Shl;
+    ShlEq;
+    Gt;
+    GtEq;
+    Shr;
+    ShrEq;
+};
+
+#[derive(Copy)]
+pub struct:Token = {
+    TokenKind:kind;
+    SourceSpan:span;
+    int32:ident_idx;      // index into TokenStream.idents for Ident, else -1
+    uint32:val_u32;       // IntLit / UintLit value or FloatLit IEEE-754 f32 bits
+    bool:is_i32_min_mag;  // true iff IntLit magnitude == 2147483648 (valid only after unary '-')
+    bool:has_suffix;      // true if literal had explicit 'i', 'u', or 'f' suffix
+};
+
+pub struct:TokenStream = {
+    List<Token>:tokens;
+    List<string>:idents;
+    int32:error_count;
+};
+
+// --- Pure RFC 3629 UTF-8 & ASCII Predicates (NIKOS-Provable) ---------------
+
+// Validates one UTF-8 codepoint starting at b0 (with up to 3 lookahead bytes and `rem`
+// remaining bytes in the buffer). Returns 1..4 on valid UTF-8 (excluding NUL 0x00),
+// 0 on NUL byte, or -1 on any invalid/overlong/surrogate/truncated UTF-8 byte sequence.
+pub func:utf8_step_len = int32(
+    uint8:b0, uint8:b1, uint8:b2, uint8:b3, int64:rem
+) pure never fails {
+    if (rem <= 0i64) { pass -1i32; }
+    if (b0 == 0u8) { pass 0i32; }
+    if (b0 <= 127u8) { pass 1i32; }
+    // 2-byte sequence: C2..DF, 80..BF
+    if ((b0 >= 194u8) && (b0 <= 223u8)) {
+        if (rem < 2i64) { pass -1i32; }
+        if ((b1 >= 128u8) && (b1 <= 191u8)) { pass 2i32; }
+        pass -1i32;
+    }
+    // 3-byte sequence: E0 A0..BF, E1..EC 80..BF, ED 80..9F (no surrogates), EE..EF 80..BF
+    if ((b0 >= 224u8) && (b0 <= 239u8)) {
+        if (rem < 3i64) { pass -1i32; }
+        if ((b2 < 128u8) || (b2 > 191u8)) { pass -1i32; }
+        if (b0 == 224u8) {
+            pass is ((b1 >= 160u8) && (b1 <= 191u8)) : 3i32 : -1i32;
+        }
+        if (b0 == 237u8) {
+            pass is ((b1 >= 128u8) && (b1 <= 159u8)) : 3i32 : -1i32;
+        }
+        pass is ((b1 >= 128u8) && (b1 <= 191u8)) : 3i32 : -1i32;
+    }
+    // 4-byte sequence: F0 90..BF, F1..F3 80..BF, F4 80..8F (<= U+10FFFF)
+    if ((b0 >= 240u8) && (b0 <= 244u8)) {
+        if (rem < 4i64) { pass -1i32; }
+        if ((b2 < 128u8) || (b2 > 191u8) || (b3 < 128u8) || (b3 > 191u8)) { pass -1i32; }
+        if (b0 == 240u8) {
+            pass is ((b1 >= 144u8) && (b1 <= 191u8)) : 4i32 : -1i32;
+        }
+        if (b0 == 244u8) {
+            pass is ((b1 >= 128u8) && (b1 <= 143u8)) : 4i32 : -1i32;
+        }
+        pass is ((b1 >= 128u8) && (b1 <= 191u8)) : 4i32 : -1i32;
+    }
+    pass -1i32;
+};
+
+pub func:is_ascii_digit = bool(uint8:b) pure never fails {
+    pass ((b >= 48u8) && (b <= 57u8));
+};
+
+pub func:is_ascii_hex = bool(uint8:b) pure never fails {
+    pass (((b >= 48u8) && (b <= 57u8))
+        || ((b >= 65u8) && (b <= 70u8))
+        || ((b >= 97u8) && (b <= 102u8)));
+};
+
+pub func:hex_val = uint32(uint8:b) pure never fails {
+    if ((b >= 48u8) && (b <= 57u8)) { pass (b -% 48u8) => uint32; }
+    if ((b >= 65u8) && (b <= 70u8)) { pass ((b -% 65u8) => uint32) +% 10u32; }
+    if ((b >= 97u8) && (b <= 102u8)) { pass ((b -% 97u8) => uint32) +% 10u32; }
+    pass 0u32;
+};
+
+pub func:is_ident_start = bool(uint8:b) pure never fails {
+    pass (((b >= 65u8) && (b <= 90u8))
+        || ((b >= 97u8) && (b <= 122u8))
+        || (b == 95u8));
+};
+
+pub func:is_ident_cont = bool(uint8:b) pure never fails {
+    pass (((b >= 65u8) && (b <= 90u8))
+        || ((b >= 97u8) && (b <= 122u8))
+        || ((b >= 48u8) && (b <= 57u8))
+        || (b == 95u8));
+};
+
+// --- Complete W3C WGSL Keyword, Attribute & Reserved-Word Tables -----------
+
+pub func:lookup_wgsl_keyword = TokenKind(string:w) never fails {
+    int64:n = w.len;
+    if (n == 1i64) {
+        if (string_equals(w, "_")) { pass TokenKind.Underscore; }
+        pass TokenKind.Ident;
+    }
+    if (n == 2i64) {
+        if (string_equals(w, "fn")) { pass TokenKind.KwFn; }
+        if (string_equals(w, "if")) { pass TokenKind.KwIf; }
+        pass TokenKind.Ident;
+    }
+    if (n == 3i64) {
+        if (string_equals(w, "for")) { pass TokenKind.KwFor; }
+        if (string_equals(w, "let")) { pass TokenKind.KwLet; }
+        if (string_equals(w, "var")) { pass TokenKind.KwVar; }
+        pass TokenKind.Ident;
+    }
+    if (n == 4i64) {
+        if (string_equals(w, "case")) { pass TokenKind.KwCase; }
+        if (string_equals(w, "else")) { pass TokenKind.KwElse; }
+        if (string_equals(w, "loop")) { pass TokenKind.KwLoop; }
+        if (string_equals(w, "true")) { pass TokenKind.KwTrue; }
+        pass TokenKind.Ident;
+    }
+    if (n == 5i64) {
+        if (string_equals(w, "alias")) { pass TokenKind.KwAlias; }
+        if (string_equals(w, "break")) { pass TokenKind.KwBreak; }
+        if (string_equals(w, "const")) { pass TokenKind.KwConst; }
+        if (string_equals(w, "false")) { pass TokenKind.KwFalse; }
+        if (string_equals(w, "while")) { pass TokenKind.KwWhile; }
+        pass TokenKind.Ident;
+    }
+    if (n == 6i64) {
+        if (string_equals(w, "enable")) { pass TokenKind.KwUnsupported; }
+        if (string_equals(w, "import")) { pass TokenKind.KwImport; }
+        if (string_equals(w, "return")) { pass TokenKind.KwReturn; }
+        if (string_equals(w, "struct")) { pass TokenKind.KwStruct; }
+        if (string_equals(w, "switch")) { pass TokenKind.KwSwitch; }
+        pass TokenKind.Ident;
+    }
+    if (n == 7i64) {
+        if (string_equals(w, "default")) { pass TokenKind.KwDefault; }
+        if (string_equals(w, "discard")) { pass TokenKind.KwDiscard; }
+        pass TokenKind.Ident;
+    }
+    if (n == 8i64) {
+        if (string_equals(w, "continue")) { pass TokenKind.KwContinue; }
+        if (string_equals(w, "override")) { pass TokenKind.KwUnsupported; }
+        if (string_equals(w, "requires")) { pass TokenKind.KwUnsupported; }
+        pass TokenKind.Ident;
+    }
+    if (n == 10i64) {
+        if (string_equals(w, "continuing")) { pass TokenKind.KwContinuing; }
+        if (string_equals(w, "diagnostic")) { pass TokenKind.KwUnsupported; }
+        pass TokenKind.Ident;
+    }
+    if (n == 12i64) {
+        if (string_equals(w, "const_assert")) { pass TokenKind.KwConstAssert; }
+        pass TokenKind.Ident;
+    }
+    pass TokenKind.Ident;
+};
+
+pub func:lookup_npksl_attr = TokenKind(string:w) never fails {
+    int64:n = w.len;
+    if (n == 2i64) {
+        if (string_equals(w, "if")) { pass TokenKind.AttrIf; }
+        pass TokenKind.Invalid;
+    }
+    if (n == 5i64) {
+        if (string_equals(w, "group")) { pass TokenKind.AttrGroup; }
+        if (string_equals(w, "range")) { pass TokenKind.AttrRange; }
+        pass TokenKind.Invalid;
+    }
+    if (n == 6i64) {
+        if (string_equals(w, "vertex")) { pass TokenKind.AttrVertex; }
+        pass TokenKind.Invalid;
+    }
+    if (n == 7i64) {
+        if (string_equals(w, "binding")) { pass TokenKind.AttrBinding; }
+        if (string_equals(w, "builtin")) { pass TokenKind.AttrBuiltin; }
+        if (string_equals(w, "compute")) { pass TokenKind.AttrCompute; }
+        pass TokenKind.Invalid;
+    }
+    if (n == 8i64) {
+        if (string_equals(w, "fragment")) { pass TokenKind.AttrFragment; }
+        if (string_equals(w, "location")) { pass TokenKind.AttrLocation; }
+        pass TokenKind.Invalid;
+    }
+    if (n == 9i64) {
+        if (string_equals(w, "blend_src")) { pass TokenKind.AttrBlendSrc; }
+        if (string_equals(w, "max_trips")) { pass TokenKind.AttrMaxTrips; }
+        pass TokenKind.Invalid;
+    }
+    if (n == 11i64) {
+        if (string_equals(w, "interpolate")) { pass TokenKind.AttrInterpolate; }
+        pass TokenKind.Invalid;
+    }
+    if (n == 12i64) {
+        if (string_equals(w, "gui_fragment")) { pass TokenKind.AttrGuiFragment; }
+        pass TokenKind.Invalid;
+    }
+    if (n == 13i64) {
+        if (string_equals(w, "push_constant")) { pass TokenKind.AttrPushConstant; }
+        pass TokenKind.Invalid;
+    }
+    if (n == 14i64) {
+        if (string_equals(w, "workgroup_size")) { pass TokenKind.AttrWorkgroupSize; }
+        pass TokenKind.Invalid;
+    }
+    pass TokenKind.Invalid;
+};
+
+// Complete W3C WGSL §14.2 Reserved Words table (excluding `import`, which is active
+// in NpkSL/WESL as KwImport). Refused as identifiers so every NpkSL source stays valid WGSL.
+pub func:is_wgsl_reserved_word = bool(string:w) never fails {
+    int64:n = w.len;
+    if (n == 2i64) {
+        pass (string_equals(w, "as") || string_equals(w, "do") || string_equals(w, "of"));
+    }
+    if (n == 3i64) {
+        pass (string_equals(w, "asm") || string_equals(w, "get") || string_equals(w, "mod")
+            || string_equals(w, "mut") || string_equals(w, "new") || string_equals(w, "nil")
+            || string_equals(w, "pub") || string_equals(w, "ref") || string_equals(w, "set")
+            || string_equals(w, "std") || string_equals(w, "try") || string_equals(w, "use"));
+    }
+    if (n == 4i64) {
+        pass (string_equals(w, "NULL") || string_equals(w, "Self") || string_equals(w, "auto")
+            || string_equals(w, "cast") || string_equals(w, "enum") || string_equals(w, "from")
+            || string_equals(w, "goto") || string_equals(w, "impl") || string_equals(w, "lowp")
+            || string_equals(w, "meta") || string_equals(w, "move") || string_equals(w, "null")
+            || string_equals(w, "pass") || string_equals(w, "priv") || string_equals(w, "self")
+            || string_equals(w, "this") || string_equals(w, "type") || string_equals(w, "wgsl")
+            || string_equals(w, "with"));
+    }
+    if (n == 5i64) {
+        pass (string_equals(w, "async") || string_equals(w, "await") || string_equals(w, "catch")
+            || string_equals(w, "class") || string_equals(w, "crate") || string_equals(w, "final")
+            || string_equals(w, "highp") || string_equals(w, "macro") || string_equals(w, "match")
+            || string_equals(w, "patch") || string_equals(w, "snorm") || string_equals(w, "super")
+            || string_equals(w, "throw") || string_equals(w, "trait") || string_equals(w, "union")
+            || string_equals(w, "unorm") || string_equals(w, "using") || string_equals(w, "where")
+            || string_equals(w, "yield"));
+    }
+    if (n == 6i64) {
+        pass (string_equals(w, "active") || string_equals(w, "become") || string_equals(w, "common")
+            || string_equals(w, "delete") || string_equals(w, "demote") || string_equals(w, "export")
+            || string_equals(w, "extern") || string_equals(w, "filter") || string_equals(w, "friend")
+            || string_equals(w, "inline") || string_equals(w, "layout") || string_equals(w, "module")
+            || string_equals(w, "public") || string_equals(w, "shared") || string_equals(w, "sizeof")
+            || string_equals(w, "smooth") || string_equals(w, "static") || string_equals(w, "target")
+            || string_equals(w, "typeid") || string_equals(w, "typeof") || string_equals(w, "unless")
+            || string_equals(w, "unsafe"));
+    }
+    if (n == 7i64) {
+        pass (string_equals(w, "alignas") || string_equals(w, "alignof") || string_equals(w, "compile")
+            || string_equals(w, "concept") || string_equals(w, "extends") || string_equals(w, "finally")
+            || string_equals(w, "fxgroup") || string_equals(w, "mediump") || string_equals(w, "mutable")
+            || string_equals(w, "nullptr") || string_equals(w, "package") || string_equals(w, "precise")
+            || string_equals(w, "require") || string_equals(w, "typedef")
+            || string_equals(w, "unsized") || string_equals(w, "varying") || string_equals(w, "virtual"));
+    }
+    if (n == 8i64) {
+        pass (string_equals(w, "abstract") || string_equals(w, "co_await") || string_equals(w, "co_yield")
+            || string_equals(w, "coherent") || string_equals(w, "debugger") || string_equals(w, "decltype")
+            || string_equals(w, "explicit") || string_equals(w, "external") || string_equals(w, "noexcept")
+            || string_equals(w, "noinline") || string_equals(w, "operator") || string_equals(w, "premerge")
+            || string_equals(w, "readonly") || string_equals(w, "register") || string_equals(w, "resource")
+            || string_equals(w, "restrict") || string_equals(w, "template") || string_equals(w, "typename")
+            || string_equals(w, "volatile"));
+    }
+    if (n == 9i64) {
+        pass (string_equals(w, "attribute") || string_equals(w, "co_return") || string_equals(w, "consteval")
+            || string_equals(w, "constexpr") || string_equals(w, "constinit") || string_equals(w, "interface")
+            || string_equals(w, "namespace") || string_equals(w, "partition") || string_equals(w, "precision")
+            || string_equals(w, "protected") || string_equals(w, "writeonly"));
+    }
+    if (n == 10i64) {
+        pass (string_equals(w, "const_cast") || string_equals(w, "implements") || string_equals(w, "instanceof")
+            || string_equals(w, "packoffset") || string_equals(w, "regardless") || string_equals(w, "subroutine"));
+    }
+    if (n == 11i64) {
+        pass (string_equals(w, "fallthrough") || string_equals(w, "groupshared")
+            || string_equals(w, "macro_rules") || string_equals(w, "static_cast"));
+    }
+    if (n == 12i64) {
+        pass (string_equals(w, "asm_fragment") || string_equals(w, "column_major")
+            || string_equals(w, "dynamic_cast") || string_equals(w, "thread_local"));
+    }
+    if (n == 13i64) {
+        pass (string_equals(w, "binding_array") || string_equals(w, "noperspective")
+            || string_equals(w, "pixelfragment") || string_equals(w, "static_assert"));
+    }
+    if (n == 15i64) {
+        pass (string_equals(w, "nointerpolation"));
+    }
+    if (n == 16i64) {
+        pass (string_equals(w, "compile_fragment") || string_equals(w, "demote_to_helper")
+            || string_equals(w, "reinterpret_cast"));
+    }
+    pass false;
+};
+
+// --- Exact Pure-Integer 384-Bit Arithmetic for Decimal -> IEEE-754 f32 -----
+
+#[derive(Copy)]
+struct:BigU384 = {
+    uint32[12]:w;
+};
+
+func:big_zero = BigU384() pure never fails {
+    pass BigU384{ w: [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32] };
+};
+
+func:big_from_u32 = BigU384(uint32:v) pure never fails {
+    pass BigU384{ w: [v, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32] };
+};
+
+func:big_mul_add_u32 = BigU384(BigU384:a, uint32:mul, uint32:add) pure never fails {
+    BigU384:out = raw big_zero();
+    uint64:carry = add => uint64;
+    uint64:m = mul => uint64;
+    int64:i = 0i64;
+    while (i < 12i64) decreases (12i64 - i) {
+        uint64:prod = ((a.w[i] => uint64) *% m) +% carry;
+        out.w[i] = (prod & 4294967295u64) =>! uint32;
+        carry = prod >> 32u64;
+        i = i +% 1i64;
+    }
+    pass out;
+};
+
+func:big_shl = BigU384(BigU384:a, int32:shift) pure never fails {
+    if (shift <= 0i32) { pass a; }
+    if (shift >= 384i32) { pass raw big_zero(); }
+    int64:word_sh = (shift => int64) >> 5i64;
+    uint32:bit_sh = (shift =>! uint32) & 31u32;
+    BigU384:out = raw big_zero();
+    int64:i = 0i64;
+    while (i < 12i64) decreases (12i64 - i) {
+        int64:src = i -% word_sh;
+        if ((src >= 0i64) && (src < 12i64)) {
+            if (bit_sh == 0u32) {
+                out.w[i] = a.w[src];
+            } else {
+                uint32:lo = a.w[src] << bit_sh;
+                uint32:hi = 0u32;
+                if (src > 0i64) {
+                    hi = a.w[src -% 1i64] >> (32u32 -% bit_sh);
+                }
+                out.w[i] = lo | hi;
+            }
+        }
+        i = i +% 1i64;
+    }
+    pass out;
+};
+
+func:u32_bitlen = int32(uint32:v) pure never fails {
+    if (v == 0u32) { pass 0i32; }
+    uint32:x = v;
+    int32:b = 1i32;
+    if (x >= 65536u32) { x = x >> 16u32; b = b +% 16i32; }
+    if (x >= 256u32)   { x = x >> 8u32;  b = b +% 8i32;  }
+    if (x >= 16u32)    { x = x >> 4u32;  b = b +% 4i32;  }
+    if (x >= 4u32)     { x = x >> 2u32;  b = b +% 2i32;  }
+    if (x >= 2u32)     { b = b +% 1i32; }
+    pass b;
+};
+
+func:big_bitlen = int32(BigU384:a) pure never fails {
+    int64:i = 11i64;
+    while (i >= 0i64) decreases (i +% 1i64) {
+        if (a.w[i] != 0u32) {
+            pass (((i =>! int32) *% 32i32) +% (raw u32_bitlen(a.w[i])));
+        }
+        i = i -% 1i64;
+    }
+    pass 0i32;
+};
+
+func:big_cmp = int32(BigU384:a, BigU384:b) pure never fails {
+    int64:i = 11i64;
+    while (i >= 0i64) decreases (i +% 1i64) {
+        if (a.w[i] < b.w[i]) { pass -1i32; }
+        if (a.w[i] > b.w[i]) { pass 1i32; }
+        i = i -% 1i64;
+    }
+    pass 0i32;
+};
+
+func:big_sub = BigU384(BigU384:a, BigU384:b) pure never fails {
+    BigU384:out = raw big_zero();
+    uint64:borrow = 0u64;
+    int64:i = 0i64;
+    while (i < 12i64) decreases (12i64 - i) {
+        uint64:av = a.w[i] => uint64;
+        uint64:bv = (b.w[i] => uint64) +% borrow;
+        if (av >= bv) {
+            out.w[i] = (av -% bv) =>! uint32;
+            borrow = 0u64;
+        } else {
+            out.w[i] = ((av +% 4294967296u64) -% bv) =>! uint32;
+            borrow = 1u64;
+        }
+        i = i +% 1i64;
+    }
+    pass out;
+};
+
+// Pure loop-free IEEE-754 f32 bit packer (exported for direct NIKOS proof).
+pub func:pack_f32_rounded = uint32(
+    int32:b_shift, uint32:q_in, int32:rem_cmp_half
+) {
+    uint32:q = q_in;
+    if ((rem_cmp_half > 0i32) || ((rem_cmp_half == 0i32) && ((q & 1u32) != 0u32))) {
+        q = q +% 1u32;
+    }
+    if (b_shift < -126i32) {
+        // Subnormal (0..0x007FFFFF) or exact carry to min normal (0x00800000).
+        if (q > 8388608u32) { fail EShdLex; }
+        pass q;
+    }
+    int32:biased = b_shift +% 127i32;
+    if (q >= 16777216u32) {
+        q = 8388608u32;
+        biased = biased +% 1i32;
+    }
+    if ((biased <= 0i32) || (biased >= 255i32)) { fail EShdLex; }
+    pass (((biased =>! uint32) << 23u32) | (q & 8388607u32));
+};
+
+// Converts a decimal float literal slice (optional trailing 'f'; no sign) to its exact
+// nearest IEEE-754 binary32 bit pattern (ties to even) using 100% exact integer arithmetic.
+// Section 2.1 limits: at most 40 significant decimal digits, decimal exponent in -60..60.
+pub func:parse_decimal_f32_bytes = uint32(fixed uint8[]:raw_b) {
+    int64:n = raw_b.len;
+    if ((n <= 0i64) || (n > 256i64)) { fail EShdLex; }
+
+    // Strip optional trailing 'f' (reject 'h' as EShdUnsupported).
+    int64:lim_n = n;
+    uint8:last_b = raw_b[n -% 1i64];
+    if (last_b == 104u8) { fail EShdUnsupported; }   // 'h' (f16)
+    bool:has_f = false;
+    if (last_b == 102u8) {                           // 'f'
+        has_f = true;
+        lim_n = n -% 1i64;
+        if (lim_n <= 0i64) { fail EShdLex; }
+    }
+
+    // Parse mantissa digits, decimal point, and optional exponent.
+    uint8[40]:sig_buf = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8
+    ];
+    int64:sig_count = 0i64;
+    int64:pending_zeros = 0i64;
+    bool:seen_nonzero = false;
+    bool:seen_dot = false;
+    bool:seen_exp = false;
+    int64:total_digits = 0i64;
+    int64:int_digits_after_first_nz = 0i64;
+    int64:leading_frac_zeros = 0i64;
+
+    int64:pos = 0i64;
+    while (pos < lim_n) decreases (lim_n - pos) {
+        uint8:c = raw_b[pos];
+        if (raw is_ascii_digit(c)) {
+            total_digits = total_digits +% 1i64;
+            uint8:d = c -% 48u8;
+            if (d == 0u8) {
+                if (seen_nonzero) {
+                    pending_zeros = pending_zeros +% 1i64;
+                    if (!seen_dot) {
+                        int_digits_after_first_nz = int_digits_after_first_nz +% 1i64;
+                    }
+                } else if (seen_dot) {
+                    leading_frac_zeros = leading_frac_zeros +% 1i64;
+                }
+            } else {
+                if (!seen_nonzero) {
+                    seen_nonzero = true;
+                    if (!seen_dot) {
+                        int_digits_after_first_nz = 1i64;
+                    }
+                } else {
+                    if (!seen_dot) {
+                        int_digits_after_first_nz = int_digits_after_first_nz +% 1i64;
+                    }
+                }
+                // Flush pending internal zeros into sig_buf (they are significant!).
+                if ((sig_count +% pending_zeros +% 1i64) > 40i64) { fail EShdLex; }
+                while (pending_zeros > 0i64) decreases pending_zeros {
+                    sig_buf[sig_count] = 0u8;
+                    sig_count = sig_count +% 1i64;
+                    pending_zeros = pending_zeros -% 1i64;
+                }
+                sig_buf[sig_count] = d;
+                sig_count = sig_count +% 1i64;
+            }
+            pos = pos +% 1i64;
+        } else if (c == 46u8) {                      // '.'
+            if (seen_dot) { fail EShdLex; }
+            seen_dot = true;
+            pos = pos +% 1i64;
+        } else if ((c == 101u8) || (c == 69u8)) {    // 'e' or 'E'
+            seen_exp = true;
+            pos = pos +% 1i64;
+            break;
+        } else {
+            fail EShdLex;
+        }
+    }
+
+    if (total_digits <= 0i64) { fail EShdLex; }
+    if ((!seen_dot) && (!seen_exp) && (!has_f)) { fail EShdLex; }
+    if ((!seen_dot) && (!seen_exp) && has_f && (lim_n > 1i64) && (raw_b[0i64] == 48u8)) { fail EShdLex; }
+
+    // Parse optional explicit decimal exponent (must be in -60..60).
+    int64:exp_val = 0i64;
+    if (seen_exp) {
+        if (pos >= lim_n) { fail EShdLex; }
+        bool:exp_neg = false;
+        if (raw_b[pos] == 45u8) {                    // '-'
+            exp_neg = true;
+            pos = pos +% 1i64;
+        } else if (raw_b[pos] == 43u8) {             // '+'
+            pos = pos +% 1i64;
+        }
+        if (pos >= lim_n) { fail EShdLex; }
+        int64:exp_digits = 0i64;
+        while (pos < lim_n) decreases (lim_n - pos) {
+            uint8:c = raw_b[pos];
+            if (!(raw is_ascii_digit(c))) { fail EShdLex; }
+            exp_digits = exp_digits +% 1i64;
+            if (exp_val <= 1000i64) {
+                exp_val = (exp_val *% 10i64) +% ((c -% 48u8) => int64);
+            }
+            pos = pos +% 1i64;
+        }
+        if (exp_digits <= 0i64) { fail EShdLex; }
+        if (exp_neg) { exp_val = 0i64 -% exp_val; }
+        if ((exp_val < -60i64) || (exp_val > 60i64)) { fail EShdLex; }
+    }
+    if (pos != lim_n) { fail EShdLex; }
+
+    // Exact zero (all mantissa digits were 0).
+    if (!seen_nonzero) { pass 0u32; }
+
+    // Compute exact scientific exponent `sci_exp` so V = d_0.d_1... * 10^sci_exp.
+    int64:sci_exp = 0i64;
+    if (int_digits_after_first_nz > 0i64) {
+        sci_exp = (int_digits_after_first_nz -% 1i64) +% exp_val;
+    } else {
+        sci_exp = (0i64 -% (leading_frac_zeros +% 1i64)) +% exp_val;
+    }
+    if ((sci_exp < -60i64) || (sci_exp > 60i64)) { fail EShdLex; }
+
+    // Fast exact bounds: < 10^-46 always rounds to +0.0f; >= 10^39 always overflows f32.
+    if (sci_exp <= -47i64) { pass 0u32; }
+    if (sci_exp >= 39i64) { fail EShdLex; }
+
+    // Build exact rational V = num / den where D = int(sig_buf[0..sig_count]) and
+    // p10 = sci_exp - (sig_count - 1) is guaranteed in [-85, 38].
+    BigU384:num = raw big_zero();
+    int64:k = 0i64;
+    while (k < sig_count) decreases (sig_count - k) {
+        num = raw big_mul_add_u32(num, 10u32, sig_buf[k] => uint32);
+        k = k +% 1i64;
+    }
+    BigU384:den = raw big_from_u32(1u32);
+    int64:p10 = sci_exp -% (sig_count -% 1i64);
+    if (p10 > 0i64) {
+        int64:p = p10;
+        while (p > 0i64) decreases p {
+            num = raw big_mul_add_u32(num, 10u32, 0u32);
+            p = p -% 1i64;
+        }
+    } else if (p10 < 0i64) {
+        int64:p = 0i64 -% p10;
+        while (p > 0i64) decreases p {
+            den = raw big_mul_add_u32(den, 10u32, 0u32);
+            p = p -% 1i64;
+        }
+    }
+
+    // Exact b_shift = floor(log2(num / den)).
+    int32:bn = raw big_bitlen(num);
+    int32:bm = raw big_bitlen(den);
+    int32:est = bn -% bm;
+    int32:b_shift = est;
+    if (est >= 0i32) {
+        if ((raw big_cmp(num, raw big_shl(den, est))) < 0i32) {
+            b_shift = est -% 1i32;
+        }
+    } else {
+        if ((raw big_cmp(raw big_shl(num, 0i32 -% est), den)) < 0i32) {
+            b_shift = est -% 1i32;
+        }
+    }
+
+    // Scale to V / 2^shift_k where shift_k = max(b_shift - 23, -149).
+    int32:shift_k = is (b_shift >= -126i32) : (b_shift -% 23i32) : -149i32;
+    BigU384:s_num = num;
+    BigU384:s_den = den;
+    if (shift_k > 0i32) {
+        s_den = raw big_shl(den, shift_k);
+    } else if (shift_k < 0i32) {
+        s_num = raw big_shl(num, 0i32 -% shift_k);
+    }
+
+    // Exact 24-bit binary long division: q = floor(s_num / s_den), rem = s_num mod s_den.
+    uint32:q = 0u32;
+    BigU384:rem = s_num;
+    int32:bit = 23i32;
+    while (bit >= 0i32) decreases (bit +% 1i32) {
+        BigU384:sd = raw big_shl(s_den, bit);
+        if ((raw big_cmp(rem, sd)) >= 0i32) {
+            rem = raw big_sub(rem, sd);
+            q = q | (1u32 << (bit =>! uint32));
+        }
+        bit = bit -% 1i32;
+    }
+
+    int32:rcmp = raw big_cmp(raw big_shl(rem, 1i32), s_den);
+    pass relay pack_f32_rounded(b_shift, q, rcmp);
+};
+
+pub func:parse_decimal_f32_exact = uint32(string:text) {
+    pass relay parse_decimal_f32_bytes(string_bytes(text));
+};
+
+// --- Token Stream Helpers (O(1) Amortized FNV-1a Identifier Interning) -----
+
+struct:IdentHt = {
+    List<int32>:slots;
+};
+
+func:fnv1a_bytes = uint32(fixed uint8[]:bs) pure never fails {
+    uint32:h = 2166136261u32;
+    int64:n = bs.len;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        h = (h ^ (bs[i] => uint32)) *% 16777619u32;
+        i = i +% 1i64;
+    }
+    pass h;
+};
+
+func:ht_init_empty = List<int32>(int64:cap) never fails {
+    List<int32>:ht = raw list_init::<int32>(cap);
+    while (ht.count < cap) decreases (cap - ht.count) { drop list_push(@ht, -1i32); }
+    pass ht;
+};
+
+func:ht_grow = NIL(TokenStream->:ts, IdentHt->:ht) never fails {
+    int64:new_cap = ht.slots.count *% 2i64;
+    int64:mask = new_cap -% 1i64;
+    List<int32>:nht = raw ht_init_empty(new_cap);
+    int64:id_cnt = ts.idents.count;
+    int64:id = 0i64;
+    while (id < id_cnt) decreases (id_cnt - id) {
+        uint32:h = raw fnv1a_bytes(string_bytes(ts.idents[id]));
+        int64:slot = (h => int64) & mask;
+        int64:probes = new_cap;
+        while ((nht[slot] != -1i32) && (probes > 0i64)) decreases probes {
+            slot = (slot +% 1i64) & mask;
+            probes = probes -% 1i64;
+        }
+        nht[slot] = id =>! int32;
+        id = id +% 1i64;
+    }
+    ht.slots = move(nht);
+    pass NIL;
+};
+
+func:intern_ident = int32(
+    TokenStream->:ts, IdentHt->:ht, fixed uint8[]:wb, string:view
+) never fails {
+    if ((ts.idents.count *% 2i64) >= ht.slots.count) {
+        drop ht_grow(ts, ht);
+    }
+    int64:cap = ht.slots.count;
+    int64:mask = cap -% 1i64;
+    int64:slot = ((raw fnv1a_bytes(wb)) => int64) & mask;
+    int64:probes = cap;
+    while (probes > 0i64) decreases probes {
+        int32:cur = ht.slots[slot];
+        if (cur < 0i32) {
+            int32:nid = ts.idents.count =>! int32;
+            drop list_push(@ts.idents, string_concat(view, ""));
+            ht.slots[slot] = nid;
+            pass nid;
+        }
+        if (string_equals(ts.idents[cur => int64], view)) {
+            pass cur;
+        }
+        slot = (slot +% 1i64) & mask;
+        probes = probes -% 1i64;
+    }
+    int32:fallback = ts.idents.count =>! int32;
+    drop list_push(@ts.idents, string_concat(view, ""));
+    pass fallback;
+};
+
+func:push_tok = NIL(
+    TokenStream->:ts, TokenKind:kind, SourceSpan:span,
+    int32:ident_idx, uint32:val_u32, bool:is_min_mag, bool:has_sfx
+) never fails {
+    drop list_push(@ts.tokens, Token{
+        kind: kind,
+        span: span,
+        ident_idx: ident_idx,
+        val_u32: val_u32,
+        is_i32_min_mag: is_min_mag,
+        has_suffix: has_sfx
+    });
+    pass NIL;
+};
+
+func:lex_err = NIL(
+    TokenStream->:ts, DiagList->:diags, DiagCode:code, SourceSpan:span, string:msg
+) never fails {
+    ts.error_count = ts.error_count +% 1i32;
+    drop diag_push(diags, DiagSeverity.Error, code, span, msg);
+    pass NIL;
+};
+
+func:byte_at = uint8(fixed uint8[]:src, int64:idx) pure never fails {
+    if ((idx < 0i64) || (idx >= src.len)) { pass 0u8; }
+    pass src[idx];
+};
+
+// --- Main Preprocessor-Free UTF-8 NpkSL/WGSL Tokenizer ---------------------
+
+pub func:tokenize_npksl_bytes = TokenStream(
+    fixed uint8[]:src, int32:module_idx, ShaderLimits:lim, DiagList->:diags
+) {
+    if (!(raw shader_limits_valid(lim))) { fail EShdLimit; }
+
+    TokenStream:ts = TokenStream{
+        tokens: raw list_init::<Token>(64i64),
+        idents: raw list_init::<string>(32i64),
+        error_count: 0i32
+    };
+    IdentHt:ident_ht = IdentHt{ slots: raw ht_init_empty(128i64) };
+
+    int64:n = src.len;
+    if (n > lim.max_source_bytes) {
+        SourceSpan:ov_span = SourceSpan{
+            module_idx: module_idx,
+            byte_off: lim.max_source_bytes =>! int32,
+            byte_len: 0i32,
+            line: 1i32,
+            col: 1i32
+        };
+        drop lex_err(@ts, diags, DiagCode.EShdLex, ov_span, "source exceeds max_source_bytes limit (1 MiB)");
+        drop push_tok(@ts, TokenKind.Eof, ov_span, -1i32, 0u32, false, false);
+        pass ts;
+    }
+
+    int64:pos = 0i64;
+    int32:line = 1i32;
+    int32:col = 1i32;
+
+    while (pos < n) decreases (n - pos) {
+        uint8:b = src[pos];
+
+        // 1. NUL byte rejection anywhere in source.
+        if (b == 0u8) {
+            SourceSpan:sp = SourceSpan{
+                module_idx: module_idx, byte_off: pos =>! int32, byte_len: 1i32, line: line, col: col
+            };
+            drop lex_err(@ts, diags, DiagCode.EShdLex, sp, "NUL byte (0x00) is forbidden in NpkSL source");
+            pos = pos +% 1i64;
+            col = col +% 1i32;
+            continue;
+        }
+
+        // 2. Whitespace & newlines (CRLF counts as one line break).
+        if ((b == 32u8) || (b == 9u8) || (b == 11u8) || (b == 12u8)) {
+            pos = pos +% 1i64;
+            col = col +% 1i32;
+            continue;
+        }
+        if (b == 10u8) {
+            pos = pos +% 1i64;
+            line = line +% 1i32;
+            col = 1i32;
+            continue;
+        }
+        if (b == 13u8) {
+            if (((pos +% 1i64) < n) && (src[pos +% 1i64] == 10u8)) {
+                pos = pos +% 2i64;
+            } else {
+                pos = pos +% 1i64;
+            }
+            line = line +% 1i32;
+            col = 1i32;
+            continue;
+        }
+
+        // 3. Non-ASCII bytes outside comments: validate UTF-8 first, then reject cleanly.
+        if (b >= 128u8) {
+            int32:ulen = raw utf8_step_len(
+                b, raw byte_at(src, pos +% 1i64), raw byte_at(src, pos +% 2i64), raw byte_at(src, pos +% 3i64), n -% pos
+            );
+            if (ulen <= 0i32) {
+                SourceSpan:sp = SourceSpan{
+                    module_idx: module_idx, byte_off: pos =>! int32, byte_len: 1i32, line: line, col: col
+                };
+                drop lex_err(@ts, diags, DiagCode.EShdLex, sp, "invalid UTF-8 byte sequence");
+                pos = pos +% 1i64;
+                col = col +% 1i32;
+            } else {
+                SourceSpan:sp = SourceSpan{
+                    module_idx: module_idx, byte_off: pos =>! int32, byte_len: ulen, line: line, col: col
+                };
+                drop lex_err(@ts, diags, DiagCode.EShdLex, sp, "non-ASCII character outside comment is not allowed in NpkSL");
+                pos = pos +% (ulen => int64);
+                col = col +% 1i32;
+            }
+            continue;
+        }
+
+        // 4. Line comments `// ...` (UTF-8 validated, NUL rejected).
+        if ((b == 47u8) && ((pos +% 1i64) < n) && (src[pos +% 1i64] == 47u8)) {
+            pos = pos +% 2i64;
+            col = col +% 2i32;
+            while (pos < n) decreases (n - pos) {
+                uint8:cb = src[pos];
+                if ((cb == 10u8) || (cb == 13u8)) { break; }
+                if (cb == 0u8) {
+                    SourceSpan:sp = SourceSpan{
+                        module_idx: module_idx, byte_off: pos =>! int32, byte_len: 1i32, line: line, col: col
+                    };
+                    drop lex_err(@ts, diags, DiagCode.EShdLex, sp, "NUL byte (0x00) inside comment is forbidden");
+                    pos = pos +% 1i64;
+                    col = col +% 1i32;
+                } else if (cb >= 128u8) {
+                    int32:ul = raw utf8_step_len(
+                        cb, raw byte_at(src, pos +% 1i64), raw byte_at(src, pos +% 2i64), raw byte_at(src, pos +% 3i64), n -% pos
+                    );
+                    if (ul <= 0i32) {
+                        SourceSpan:sp = SourceSpan{
+                            module_idx: module_idx, byte_off: pos =>! int32, byte_len: 1i32, line: line, col: col
+                        };
+                        drop lex_err(@ts, diags, DiagCode.EShdLex, sp, "invalid UTF-8 byte sequence inside comment");
+                        pos = pos +% 1i64;
+                        col = col +% 1i32;
+                    } else {
+                        pos = pos +% (ul => int64);
+                        col = col +% 1i32;
+                    }
+                } else {
+                    pos = pos +% 1i64;
+                    col = col +% 1i32;
+                }
+            }
+            continue;
+        }
+
+        // 5. Nested WGSL block comments `/* ... */` (UTF-8 validated, NUL rejected, depth capped).
+        if ((b == 47u8) && ((pos +% 1i64) < n) && (src[pos +% 1i64] == 42u8)) {
+            SourceSpan:open_sp = SourceSpan{
+                module_idx: module_idx, byte_off: pos =>! int32, byte_len: 2i32, line: line, col: col
+            };
+            pos = pos +% 2i64;
+            col = col +% 2i32;
+            int32:cdepth = 1i32;
+            bool:depth_err = false;
+            while ((pos < n) && (cdepth > 0i32)) decreases (n - pos) {
+                uint8:cb = src[pos];
+                if ((cb == 47u8) && ((pos +% 1i64) < n) && (src[pos +% 1i64] == 42u8)) {
+                    cdepth = cdepth +% 1i32;
+                    if ((cdepth > 64i32) && (!depth_err)) {
+                        SourceSpan:dsp = SourceSpan{
+                            module_idx: module_idx, byte_off: pos =>! int32, byte_len: 2i32, line: line, col: col
+                        };
+                        drop lex_err(@ts, diags, DiagCode.EShdLimit, dsp, "nested block comment exceeds depth 64");
+                        depth_err = true;
+                    }
+                    pos = pos +% 2i64;
+                    col = col +% 2i32;
+                } else if ((cb == 42u8) && ((pos +% 1i64) < n) && (src[pos +% 1i64] == 47u8)) {
+                    cdepth = cdepth -% 1i32;
+                    pos = pos +% 2i64;
+                    col = col +% 2i32;
+                } else if (cb == 10u8) {
+                    pos = pos +% 1i64;
+                    line = line +% 1i32;
+                    col = 1i32;
+                } else if (cb == 13u8) {
+                    if (((pos +% 1i64) < n) && (src[pos +% 1i64] == 10u8)) {
+                        pos = pos +% 2i64;
+                    } else {
+                        pos = pos +% 1i64;
+                    }
+                    line = line +% 1i32;
+                    col = 1i32;
+                } else if (cb == 0u8) {
+                    SourceSpan:sp = SourceSpan{
+                        module_idx: module_idx, byte_off: pos =>! int32, byte_len: 1i32, line: line, col: col
+                    };
+                    drop lex_err(@ts, diags, DiagCode.EShdLex, sp, "NUL byte (0x00) inside block comment is forbidden");
+                    pos = pos +% 1i64;
+                    col = col +% 1i32;
+                } else if (cb >= 128u8) {
+                    int32:ul = raw utf8_step_len(
+                        cb, raw byte_at(src, pos +% 1i64), raw byte_at(src, pos +% 2i64), raw byte_at(src, pos +% 3i64), n -% pos
+                    );
+                    if (ul <= 0i32) {
+                        SourceSpan:sp = SourceSpan{
+                            module_idx: module_idx, byte_off: pos =>! int32, byte_len: 1i32, line: line, col: col
+                        };
+                        drop lex_err(@ts, diags, DiagCode.EShdLex, sp, "invalid UTF-8 byte sequence inside block comment");
+                        pos = pos +% 1i64;
+                        col = col +% 1i32;
+                    } else {
+                        pos = pos +% (ul => int64);
+                        col = col +% 1i32;
+                    }
+                } else {
+                    pos = pos +% 1i64;
+                    col = col +% 1i32;
+                }
+            }
+            if (cdepth > 0i32) {
+                drop lex_err(@ts, diags, DiagCode.EShdLex, open_sp, "unterminated block comment");
+            }
+            continue;
+        }
+
+        // 6. Zero preprocessor: `#define`, `#include`, `#if`, etc. -> EShdLex at exact line:col,
+        //    then skip to end-of-line (still validating UTF-8 / NUL) so multi-error recovery continues!
+        if (b == 35u8) {
+            int64:st = pos;
+            int32:sc = col;
+            pos = pos +% 1i64;
+            col = col +% 1i32;
+            while ((pos < n) && (raw is_ident_cont(src[pos]))) decreases (n - pos) {
+                pos = pos +% 1i64;
+                col = col +% 1i32;
+            }
+            SourceSpan:sp = SourceSpan{
+                module_idx: module_idx, byte_off: st =>! int32, byte_len: (pos -% st) =>! int32, line: line, col: sc
+            };
+            drop lex_err(@ts, diags, DiagCode.EShdLex, sp, "preprocessor directives ('#') are forbidden in NpkSL");
+            while (pos < n) decreases (n - pos) {
+                uint8:cb = src[pos];
+                if ((cb == 10u8) || (cb == 13u8)) { break; }
+                if (cb == 0u8) {
+                    SourceSpan:nsp = SourceSpan{
+                        module_idx: module_idx, byte_off: pos =>! int32, byte_len: 1i32, line: line, col: col
+                    };
+                    drop lex_err(@ts, diags, DiagCode.EShdLex, nsp, "NUL byte (0x00) is forbidden in NpkSL source");
+                    pos = pos +% 1i64;
+                    col = col +% 1i32;
+                } else if (cb >= 128u8) {
+                    int32:ul = raw utf8_step_len(
+                        cb, raw byte_at(src, pos +% 1i64), raw byte_at(src, pos +% 2i64), raw byte_at(src, pos +% 3i64), n -% pos
+                    );
+                    if (ul <= 0i32) {
+                        SourceSpan:usp = SourceSpan{
+                            module_idx: module_idx, byte_off: pos =>! int32, byte_len: 1i32, line: line, col: col
+                        };
+                        drop lex_err(@ts, diags, DiagCode.EShdLex, usp, "invalid UTF-8 byte sequence");
+                        pos = pos +% 1i64;
+                        col = col +% 1i32;
+                    } else {
+                        pos = pos +% (ul => int64);
+                        col = col +% 1i32;
+                    }
+                } else {
+                    pos = pos +% 1i64;
+                    col = col +% 1i32;
+                }
+            }
+            continue;
+        }
+
+        // 7. Attribute tokens `@<name>`.
+        if (b == 64u8) {
+            int64:st = pos;
+            int32:sc = col;
+            pos = pos +% 1i64;
+            col = col +% 1i32;
+            while ((pos < n) && ((src[pos] == 32u8) || (src[pos] == 9u8))) decreases (n - pos) {
+                pos = pos +% 1i64;
+                col = col +% 1i32;
+            }
+            if ((pos >= n) || (!(raw is_ident_start(src[pos])))) {
+                SourceSpan:sp = SourceSpan{
+                    module_idx: module_idx, byte_off: st =>! int32, byte_len: (pos -% st) =>! int32, line: line, col: sc
+                };
+                drop lex_err(@ts, diags, DiagCode.EShdLex, sp, "expected attribute name after '@'");
+                continue;
+            }
+            int64:nm_st = pos;
+            while ((pos < n) && (raw is_ident_cont(src[pos]))) decreases (n - pos) {
+                pos = pos +% 1i64;
+                col = col +% 1i32;
+            }
+            fixed uint8[]:nm_b = src[nm_st...pos];
+            string:nm_view = string_from_bytes(nm_b.ptr, nm_b.len);
+            SourceSpan:sp = SourceSpan{
+                module_idx: module_idx, byte_off: st =>! int32, byte_len: (pos -% st) =>! int32, line: line, col: sc
+            };
+            TokenKind:ak = raw lookup_npksl_attr(nm_view);
+            if (ak == TokenKind.Invalid) {
+                drop lex_err(@ts, diags, DiagCode.EShdUnsupported, sp, "unsupported or unknown attribute in NpkSL v1");
+                drop push_tok(@ts, TokenKind.Invalid, sp, -1i32, 0u32, false, false);
+            } else {
+                drop push_tok(@ts, ak, sp, -1i32, 0u32, false, false);
+            }
+            continue;
+        }
+
+        // 8. Identifiers, WGSL keywords, and WGSL reserved words.
+        if (raw is_ident_start(b)) {
+            int64:st = pos;
+            int32:sc = col;
+            while ((pos < n) && (raw is_ident_cont(src[pos]))) decreases (n - pos) {
+                pos = pos +% 1i64;
+                col = col +% 1i32;
+            }
+            int64:tok_len = pos -% st;
+            fixed uint8[]:wb = src[st...pos];
+            string:view = string_from_bytes(wb.ptr, wb.len);
+            SourceSpan:sp = SourceSpan{
+                module_idx: module_idx, byte_off: st =>! int32, byte_len: tok_len =>! int32, line: line, col: sc
+            };
+            // WGSL forbids identifiers starting with two underscores `__`.
+            if ((tok_len >= 2i64) && (src[st] == 95u8) && (src[st +% 1i64] == 95u8)) {
+                drop lex_err(@ts, diags, DiagCode.EShdLex, sp, "identifiers starting with '__' are reserved in WGSL");
+                drop push_tok(@ts, TokenKind.Invalid, sp, -1i32, 0u32, false, false);
+                continue;
+            }
+            TokenKind:kw = raw lookup_wgsl_keyword(view);
+            if (kw == TokenKind.KwUnsupported) {
+                drop lex_err(@ts, diags, DiagCode.EShdUnsupported, sp, "WGSL keyword is not supported in NpkSL v1");
+                drop push_tok(@ts, TokenKind.KwUnsupported, sp, -1i32, 0u32, false, false);
+                continue;
+            }
+            if (kw != TokenKind.Ident) {
+                drop push_tok(@ts, kw, sp, -1i32, 0u32, false, false);
+                continue;
+            }
+            if (raw is_wgsl_reserved_word(view)) {
+                drop lex_err(@ts, diags, DiagCode.EShdLex, sp, "WGSL reserved word cannot be used as an identifier");
+                drop push_tok(@ts, TokenKind.Invalid, sp, -1i32, 0u32, false, false);
+                continue;
+            }
+            int32:iid = raw intern_ident(@ts, @ident_ht, wb, view);
+            drop push_tok(@ts, TokenKind.Ident, sp, iid, 0u32, false, false);
+            continue;
+        }
+
+        // 9. Numeric literals (decimal/hex i32/u32 integers, exact decimal f32 floats).
+        bool:starts_dot_float = (b == 46u8) && ((pos +% 1i64) < n) && (raw is_ascii_digit(src[pos +% 1i64]));
+        if ((raw is_ascii_digit(b)) || starts_dot_float) {
+            int64:st = pos;
+            int32:sc = col;
+
+            // 9a. Hexadecimal integer literal: `0x...` / `0X...` (no hex floats!).
+            if ((b == 48u8) && ((pos +% 1i64) < n) && ((src[pos +% 1i64] == 120u8) || (src[pos +% 1i64] == 88u8))) {
+                pos = pos +% 2i64;
+                col = col +% 2i32;
+                int64:hex_digits = 0i64;
+                uint64:acc = 0u64;
+                bool:overflow = false;
+                while ((pos < n) && (raw is_ascii_hex(src[pos]))) decreases (n - pos) {
+                    uint32:hv = raw hex_val(src[pos]);
+                    if (!overflow) {
+                        uint64:nxt = (acc << 4u64) | (hv => uint64);
+                        if (nxt > 4294967295u64) { overflow = true; }
+                        else { acc = nxt; }
+                    }
+                    hex_digits = hex_digits +% 1i64;
+                    pos = pos +% 1i64;
+                    col = col +% 1i32;
+                }
+                // Detect hex float (`0x1.0p0` or `0x1p0`) and reject as EShdUnsupported.
+                if ((pos < n) && ((src[pos] == 46u8) || (src[pos] == 112u8) || (src[pos] == 80u8))) {
+                    while ((pos < n) && ((raw is_ident_cont(src[pos])) || (src[pos] == 46u8)
+                        || (((src[pos] == 43u8) || (src[pos] == 45u8)) && (pos > st)
+                            && ((src[pos -% 1i64] == 112u8) || (src[pos -% 1i64] == 80u8))))) decreases (n - pos) {
+                        pos = pos +% 1i64;
+                        col = col +% 1i32;
+                    }
+                    SourceSpan:sp = SourceSpan{
+                        module_idx: module_idx, byte_off: st =>! int32, byte_len: (pos -% st) =>! int32, line: line, col: sc
+                    };
+                    drop lex_err(@ts, diags, DiagCode.EShdUnsupported, sp, "hexadecimal float literals are not supported in NpkSL");
+                    drop push_tok(@ts, TokenKind.Invalid, sp, -1i32, 0u32, false, false);
+                    continue;
+                }
+                // Optional 'i' or 'u' suffix.
+                uint8:sfx = 0u8;
+                bool:bad_sfx = false;
+                if ((pos < n) && (raw is_ident_cont(src[pos]))) {
+                    sfx = src[pos];
+                    pos = pos +% 1i64;
+                    col = col +% 1i32;
+                    if ((pos < n) && (raw is_ident_cont(src[pos]))) {
+                        bad_sfx = true;
+                        while ((pos < n) && (raw is_ident_cont(src[pos]))) decreases (n - pos) {
+                            pos = pos +% 1i64;
+                            col = col +% 1i32;
+                        }
+                    }
+                }
+                SourceSpan:sp = SourceSpan{
+                    module_idx: module_idx, byte_off: st =>! int32, byte_len: (pos -% st) =>! int32, line: line, col: sc
+                };
+                if ((hex_digits == 0i64) || bad_sfx || ((sfx != 0u8) && (sfx != 105u8) && (sfx != 117u8))) {
+                    drop lex_err(@ts, diags, DiagCode.EShdLex, sp, "malformed hexadecimal integer literal");
+                    drop push_tok(@ts, TokenKind.Invalid, sp, -1i32, 0u32, false, false);
+                    continue;
+                }
+                if (sfx == 117u8) {   // 'u'
+                    if (overflow) {
+                        drop lex_err(@ts, diags, DiagCode.EShdLex, sp, "u32 hex literal exceeds 0xFFFFFFFF");
+                        drop push_tok(@ts, TokenKind.Invalid, sp, -1i32, 0u32, false, false);
+                    } else {
+                        drop push_tok(@ts, TokenKind.UintLit, sp, -1i32, acc =>! uint32, false, true);
+                    }
+                } else {
+                    if (overflow || (acc > 2147483648u64)) {
+                        drop lex_err(@ts, diags, DiagCode.EShdLex, sp, "i32 hex literal out of range (use 'u' suffix for u32)");
+                        drop push_tok(@ts, TokenKind.Invalid, sp, -1i32, 0u32, false, false);
+                    } else {
+                        bool:min_mag = (acc == 2147483648u64);
+                        drop push_tok(@ts, TokenKind.IntLit, sp, -1i32, acc =>! uint32, min_mag, (sfx == 105u8));
+                    }
+                }
+                continue;
+            }
+
+            // 9b. Decimal integer or decimal float literal.
+            bool:is_float = false;
+            if (starts_dot_float) {
+                is_float = true;
+                pos = pos +% 1i64;
+                col = col +% 1i32;
+            }
+            while ((pos < n) && (raw is_ascii_digit(src[pos]))) decreases (n - pos) {
+                pos = pos +% 1i64;
+                col = col +% 1i32;
+            }
+            if ((!is_float) && (pos < n) && (src[pos] == 46u8)) {
+                is_float = true;
+                pos = pos +% 1i64;
+                col = col +% 1i32;
+                while ((pos < n) && (raw is_ascii_digit(src[pos]))) decreases (n - pos) {
+                    pos = pos +% 1i64;
+                    col = col +% 1i32;
+                }
+            }
+            if ((pos < n) && ((src[pos] == 101u8) || (src[pos] == 69u8))) {
+                is_float = true;
+                pos = pos +% 1i64;
+                col = col +% 1i32;
+                if ((pos < n) && ((src[pos] == 43u8) || (src[pos] == 45u8))) {
+                    pos = pos +% 1i64;
+                    col = col +% 1i32;
+                }
+                while ((pos < n) && (raw is_ascii_digit(src[pos]))) decreases (n - pos) {
+                    pos = pos +% 1i64;
+                    col = col +% 1i32;
+                }
+            }
+            // Consume any trailing suffix / attached ident chars so errors have clean spans.
+            int64:sfx_st = pos;
+            while ((pos < n) && (raw is_ident_cont(src[pos]))) decreases (n - pos) {
+                pos = pos +% 1i64;
+                col = col +% 1i32;
+            }
+            int64:sfx_len = pos -% sfx_st;
+            uint8:sfx_ch = is (sfx_len == 1i64) : src[sfx_st] : 0u8;
+            SourceSpan:sp = SourceSpan{
+                module_idx: module_idx, byte_off: st =>! int32, byte_len: (pos -% st) =>! int32, line: line, col: sc
+            };
+
+            if ((sfx_len == 1i64) && (sfx_ch == 104u8)) {    // 'h' -> f16 unsupported
+                drop lex_err(@ts, diags, DiagCode.EShdUnsupported, sp, "f16 ('h' suffix) is not supported in NpkSL");
+                drop push_tok(@ts, TokenKind.Invalid, sp, -1i32, 0u32, false, false);
+                continue;
+            }
+            if (is_float || ((sfx_len == 1i64) && (sfx_ch == 102u8))) {
+                if ((sfx_len > 1i64) || ((sfx_len == 1i64) && (sfx_ch != 102u8))) {
+                    drop lex_err(@ts, diags, DiagCode.EShdLex, sp, "invalid suffix on decimal float literal");
+                    drop push_tok(@ts, TokenKind.Invalid, sp, -1i32, 0u32, false, false);
+                    continue;
+                }
+                Result<uint32>:fr = parse_decimal_f32_bytes(src[st...pos]);
+                if (fr.is_error) {
+                    drop lex_err(@ts, diags, DiagCode.EShdLex, sp, "invalid or out-of-range decimal f32 literal");
+                    drop push_tok(@ts, TokenKind.Invalid, sp, -1i32, 0u32, false, false);
+                } else {
+                    drop push_tok(@ts, TokenKind.FloatLit, sp, -1i32, fr.value, false, (sfx_len == 1i64));
+                }
+                continue;
+            }
+
+            // Decimal integer literal (`i32` unsuffixed or `i`, `u32` with `u`).
+            if ((sfx_len > 1i64) || ((sfx_len == 1i64) && (sfx_ch != 105u8) && (sfx_ch != 117u8))) {
+                drop lex_err(@ts, diags, DiagCode.EShdLex, sp, "invalid suffix on decimal integer literal");
+                drop push_tok(@ts, TokenKind.Invalid, sp, -1i32, 0u32, false, false);
+                continue;
+            }
+            int64:dig_len = sfx_st -% st;
+            if ((dig_len > 1i64) && (src[st] == 48u8)) {
+                drop lex_err(@ts, diags, DiagCode.EShdLex, sp, "leading zeros are not allowed in decimal integer literals");
+                drop push_tok(@ts, TokenKind.Invalid, sp, -1i32, 0u32, false, false);
+                continue;
+            }
+            uint64:acc = 0u64;
+            bool:overflow = false;
+            int64:di = st;
+            while (di < sfx_st) decreases (sfx_st - di) {
+                uint64:dv = (src[di] -% 48u8) => uint64;
+                if (!overflow) {
+                    uint64:nxt = (acc *% 10u64) +% dv;
+                    if (nxt > 4294967295u64) { overflow = true; }
+                    else { acc = nxt; }
+                }
+                di = di +% 1i64;
+            }
+            if (sfx_ch == 117u8) {   // 'u'
+                if (overflow) {
+                    drop lex_err(@ts, diags, DiagCode.EShdLex, sp, "u32 literal exceeds 4294967295");
+                    drop push_tok(@ts, TokenKind.Invalid, sp, -1i32, 0u32, false, false);
+                } else {
+                    drop push_tok(@ts, TokenKind.UintLit, sp, -1i32, acc =>! uint32, false, true);
+                }
+            } else {
+                if (overflow || (acc > 2147483648u64)) {
+                    drop lex_err(@ts, diags, DiagCode.EShdLex, sp, "i32 literal out of range");
+                    drop push_tok(@ts, TokenKind.Invalid, sp, -1i32, 0u32, false, false);
+                } else {
+                    bool:min_mag = (acc == 2147483648u64);
+                    drop push_tok(@ts, TokenKind.IntLit, sp, -1i32, acc =>! uint32, min_mag, (sfx_ch == 105u8));
+                }
+            }
+            continue;
+        }
+
+        // 10. Punctuation & operators (maximal munch).
+        int64:st = pos;
+        int32:sc = col;
+        uint8:b1 = raw byte_at(src, pos +% 1i64);
+        uint8:b2 = raw byte_at(src, pos +% 2i64);
+        TokenKind:opk = TokenKind.Invalid;
+        int64:adv = 1i64;
+
+        if (b == 40u8)       { opk = TokenKind.LParen; }
+        else if (b == 41u8)  { opk = TokenKind.RParen; }
+        else if (b == 123u8) { opk = TokenKind.LBrace; }
+        else if (b == 125u8) { opk = TokenKind.RBrace; }
+        else if (b == 91u8)  { opk = TokenKind.LBracket; }
+        else if (b == 93u8)  { opk = TokenKind.RBracket; }
+        else if (b == 44u8)  { opk = TokenKind.Comma; }
+        else if (b == 46u8)  { opk = TokenKind.Dot; }
+        else if (b == 59u8)  { opk = TokenKind.Semi; }
+        else if (b == 126u8) { opk = TokenKind.Tilde; }
+        else if (b == 58u8)  {
+            if (b1 == 58u8) { opk = TokenKind.ColonColon; adv = 2i64; }
+            else { opk = TokenKind.Colon; }
+        } else if (b == 43u8) {
+            if (b1 == 43u8)      { opk = TokenKind.PlusPlus; adv = 2i64; }
+            else if (b1 == 61u8) { opk = TokenKind.PlusEq;   adv = 2i64; }
+            else                 { opk = TokenKind.Plus; }
+        } else if (b == 45u8) {
+            if (b1 == 62u8)      { opk = TokenKind.Arrow;      adv = 2i64; }
+            else if (b1 == 45u8) { opk = TokenKind.MinusMinus; adv = 2i64; }
+            else if (b1 == 61u8) { opk = TokenKind.MinusEq;    adv = 2i64; }
+            else                 { opk = TokenKind.Minus; }
+        } else if (b == 42u8) {
+            if (b1 == 61u8) { opk = TokenKind.StarEq; adv = 2i64; }
+            else            { opk = TokenKind.Star; }
+        } else if (b == 47u8) {
+            if (b1 == 61u8) { opk = TokenKind.SlashEq; adv = 2i64; }
+            else            { opk = TokenKind.Slash; }
+        } else if (b == 37u8) {
+            if (b1 == 61u8) { opk = TokenKind.PercentEq; adv = 2i64; }
+            else            { opk = TokenKind.Percent; }
+        } else if (b == 38u8) {
+            if (b1 == 38u8)      { opk = TokenKind.AmpAmp; adv = 2i64; }
+            else if (b1 == 61u8) { opk = TokenKind.AmpEq;  adv = 2i64; }
+            else                 { opk = TokenKind.Amp; }
+        } else if (b == 124u8) {
+            if (b1 == 124u8)     { opk = TokenKind.PipePipe; adv = 2i64; }
+            else if (b1 == 61u8) { opk = TokenKind.PipeEq;   adv = 2i64; }
+            else                 { opk = TokenKind.Pipe; }
+        } else if (b == 94u8) {
+            if (b1 == 61u8) { opk = TokenKind.CaretEq; adv = 2i64; }
+            else            { opk = TokenKind.Caret; }
+        } else if (b == 33u8) {
+            if (b1 == 61u8) { opk = TokenKind.BangEq; adv = 2i64; }
+            else            { opk = TokenKind.Bang; }
+        } else if (b == 61u8) {
+            if (b1 == 61u8) { opk = TokenKind.EqEq; adv = 2i64; }
+            else            { opk = TokenKind.Eq; }
+        } else if (b == 60u8) {
+            if ((b1 == 60u8) && (b2 == 61u8)) { opk = TokenKind.ShlEq; adv = 3i64; }
+            else if (b1 == 60u8)              { opk = TokenKind.Shl;   adv = 2i64; }
+            else if (b1 == 61u8)              { opk = TokenKind.LtEq;  adv = 2i64; }
+            else                              { opk = TokenKind.Lt; }
+        } else if (b == 62u8) {
+            if ((b1 == 62u8) && (b2 == 61u8)) { opk = TokenKind.ShrEq; adv = 3i64; }
+            else if (b1 == 62u8)              { opk = TokenKind.Shr;   adv = 2i64; }
+            else if (b1 == 61u8)              { opk = TokenKind.GtEq;  adv = 2i64; }
+            else                              { opk = TokenKind.Gt; }
+        }
+
+        SourceSpan:sp = SourceSpan{
+            module_idx: module_idx, byte_off: st =>! int32, byte_len: adv =>! int32, line: line, col: sc
+        };
+        if (opk == TokenKind.Invalid) {
+            drop lex_err(@ts, diags, DiagCode.EShdLex, sp, "unexpected character in NpkSL source");
+            drop push_tok(@ts, TokenKind.Invalid, sp, -1i32, 0u32, false, false);
+        } else {
+            drop push_tok(@ts, opk, sp, -1i32, 0u32, false, false);
+        }
+        pos = pos +% adv;
+        col = col +% (adv =>! int32);
+    }
+
+    SourceSpan:eof_sp = SourceSpan{
+        module_idx: module_idx, byte_off: n =>! int32, byte_len: 0i32, line: line, col: col
+    };
+    drop push_tok(@ts, TokenKind.Eof, eof_sp, -1i32, 0u32, false, false);
+    pass ts;
+};
+
+pub func:tokenize_npksl = TokenStream(
+    string:src, int32:module_idx, ShaderLimits:lim, DiagList->:diags
+) {
+    pass relay tokenize_npksl_bytes(string_bytes(src), module_idx, lim, diags);
+};

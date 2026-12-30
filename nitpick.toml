@@ -48,6 +48,11 @@ name  = "wp02"
 stage = "program"
 path  = "tests/wp02_shader_ir"
 
+[[test]]
+name  = "wp04"
+stage = "program"
+path  = "tests/wp04_lexer_wgsl"
+
 # Same solver build and deterministic profile as the Nitpick toolchain.
 [verify]
 z3         = true

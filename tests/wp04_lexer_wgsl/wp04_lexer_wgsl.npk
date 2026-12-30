@@ -1,0 +1,445 @@
+// WP-SHD-04 (PORT-SHD-03, AT-SHD-04): Preprocessor-free UTF-8 NpkSL/WGSL lexer test suite:
+//   - Loop-free NIKOS proof harness over RFC 3629 UTF-8 validator, ASCII predicates, and
+//     IEEE-754 f32 bit packer;
+//   - All 15 NpkSL attributes, all active keywords, all operators, nested block comments,
+//     UTF-8 comments, CRLF/LF exact line:col spans;
+//   - 85 exact decimal-to-IEEE-754 f32 reference bit patterns (including double-rounding
+//     traps, ties-to-even, FLT_MAX, FLT_MIN, subnormals) + invalid float rejections;
+//   - Integer literals (decimal/hex i32/u32, i32_min_mag, overflow, leading-zero rejection);
+//   - #define/#include rejection, 3-error recovery, WGSL reserved words, unsupported WGSL
+//     keywords/attributes, invalid UTF-8, NUL bytes (code + comments), >max_source_bytes.
+mod:wp04_lexer_wgsl;
+
+use "../../src/frontend/lexer_wgsl.npk".*;
+
+// Loop-free NIKOS proof harness over pure lexer primitives.
+pub func:nikos_proof_harness = int32() never fails {
+    // RFC 3629 UTF-8 state machine
+    if ((raw utf8_step_len(0u8, 0u8, 0u8, 0u8, 4i64)) != 0i32) { pass 1i32; }
+    if ((raw utf8_step_len(65u8, 0u8, 0u8, 0u8, 1i64)) != 1i32) { pass 2i32; }
+    if ((raw utf8_step_len(194u8, 128u8, 0u8, 0u8, 2i64)) != 2i32) { pass 3i32; }
+    if ((raw utf8_step_len(192u8, 175u8, 0u8, 0u8, 2i64)) != -1i32) { pass 4i32; }      // overlong 2B
+    if ((raw utf8_step_len(224u8, 160u8, 128u8, 0u8, 3i64)) != 3i32) { pass 5i32; }
+    if ((raw utf8_step_len(224u8, 159u8, 191u8, 0u8, 3i64)) != -1i32) { pass 6i32; }    // overlong 3B
+    if ((raw utf8_step_len(237u8, 160u8, 128u8, 0u8, 3i64)) != -1i32) { pass 7i32; }    // surrogate U+D800
+    if ((raw utf8_step_len(237u8, 159u8, 191u8, 0u8, 3i64)) != 3i32) { pass 8i32; }     // U+D7FF valid
+    if ((raw utf8_step_len(240u8, 144u8, 128u8, 128u8, 4i64)) != 4i32) { pass 9i32; }   // U+10000 valid
+    if ((raw utf8_step_len(240u8, 143u8, 191u8, 191u8, 4i64)) != -1i32) { pass 10i32; } // overlong 4B
+    if ((raw utf8_step_len(244u8, 143u8, 191u8, 191u8, 4i64)) != 4i32) { pass 11i32; }  // U+10FFFF valid
+    if ((raw utf8_step_len(244u8, 144u8, 128u8, 128u8, 4i64)) != -1i32) { pass 12i32; } // > U+10FFFF
+    if ((raw utf8_step_len(226u8, 130u8, 172u8, 0u8, 2i64)) != -1i32) { pass 13i32; }   // truncated
+    if ((raw utf8_step_len(128u8, 0u8, 0u8, 0u8, 1i64)) != -1i32) { pass 14i32; }       // stray cont
+
+    // ASCII helpers
+    if (!(raw is_ascii_digit(48u8)) || (raw is_ascii_digit(58u8))) { pass 15i32; }
+    if (!(raw is_ascii_hex(102u8)) || (raw is_ascii_hex(103u8))) { pass 16i32; }
+    if (((raw hex_val(65u8)) != 10u32) || ((raw hex_val(102u8)) != 15u32)) { pass 17i32; }
+    if (!(raw is_ident_start(95u8)) || (raw is_ident_start(48u8))) { pass 18i32; }
+    if (!(raw is_ident_cont(48u8)) || (raw is_ident_cont(45u8))) { pass 19i32; }
+
+    // Exact IEEE-754 f32 bit packer (ties-to-even, subnormal->normal carry, FLT_MAX overflow)
+    Result<uint32>:p0 = pack_f32_rounded(0i32, 8388608u32, 0i32);   // 1.0 + exact tie, even -> 1.0
+    if (p0.is_error) { pass 20i32; }
+    if (p0.value != 1065353216u32) { pass 20i32; }
+    Result<uint32>:p1 = pack_f32_rounded(0i32, 8388609u32, 0i32);   // odd + exact tie -> round up to even
+    if (p1.is_error) { pass 21i32; }
+    if (p1.value != 1065353218u32) { pass 21i32; }
+    Result<uint32>:p2 = pack_f32_rounded(-127i32, 8388607u32, 1i32); // max subnormal -> min normal 0x00800000
+    if (p2.is_error) { pass 22i32; }
+    if (p2.value != 8388608u32) { pass 22i32; }
+    Result<uint32>:p3 = pack_f32_rounded(127i32, 16777215u32, 0i32); // FLT_MAX + exact tie -> overflow!
+    if (!p3.is_error) { pass 23i32; }
+    pass 0i32;
+};
+
+func:chk_f32 = bool(string:lit, uint32:expected) never fails {
+    Result<uint32>:r = parse_decimal_f32_exact(lit);
+    if (r.is_error) { pass false; }
+    pass (r.value == expected);
+};
+
+func:chk_f32_err = bool(string:lit) never fails {
+    Result<uint32>:r = parse_decimal_f32_exact(lit);
+    pass r.is_error;
+};
+
+// Test 1: Full NpkSL shader with all 15 attributes, all keywords, all operators,
+// nested block comments with UTF-8, CRLF & LF, and exact line:col spans.
+func:test_full_tokens_and_spans = int32() {
+    ShaderLimits:lim = SHADER_DEFAULT_LIMITS;
+    DiagList:dl = raw diag_list_new(64i64);
+
+    string:src = "import math::sdf;\r\n// UTF-8 line comment: café 日本語 αβγ\n/* outer /* inner \n   nested UTF-8: π ≈ 3.14 */ done */\n@if(USE_AA)\n@group(0) @binding(1) @push_constant\n@vertex @fragment @compute @gui_fragment @workgroup_size(16, 16, 1)\n@location(0) @builtin(position) @interpolate(flat) @blend_src(1) @range(0.0, 1.0) @max_trips(64)\nalias F = f32; const K: i32 = 1; const_assert true;\nstruct S { x: f32 }\nfn main() -> void { let a = false; var b = 0u; if (a) {} else {} for (;;) { break; continue; } while (false) {} loop { continuing {} } switch (0) { case 0: {} default: {} } discard; return; _ = b; }\n:: -> ++ -- += -= *= /= %= && &= || |= ^= ~ != == <= << <<= >= >> >>= ( ) { } [ ] , . : ; + - * / % & | ^ ! = < >\n";
+
+    TokenStream:ts = relay tokenize_npksl(src, 3i32, lim, @dl);
+    if ((ts.error_count != 0i32) || (raw diag_has_errors(@dl))) { pass 30i32; }
+
+    // Line 1: import math :: sdf ;
+    if ((ts.tokens[0i64].kind != TokenKind.KwImport) || (ts.tokens[0i64].span.line != 1i32)
+        || (ts.tokens[0i64].span.col != 1i32) || (ts.tokens[0i64].span.module_idx != 3i32)) { pass 31i32; }
+    if ((ts.tokens[1i64].kind != TokenKind.Ident) || (ts.tokens[1i64].span.col != 8i32)
+        || (!string_equals(ts.idents[ts.tokens[1i64].ident_idx => int64], "math"))) { pass 32i32; }
+    if ((ts.tokens[2i64].kind != TokenKind.ColonColon) || (ts.tokens[2i64].span.col != 12i32)) { pass 33i32; }
+    if ((ts.tokens[3i64].kind != TokenKind.Ident) || (ts.tokens[3i64].span.col != 14i32)) { pass 34i32; }
+    if (ts.tokens[4i64].kind != TokenKind.Semi) { pass 35i32; }
+
+    // Line 5 (after line comment on line 2 & 2-line nested block comment on lines 3-4): @if(USE_AA)
+    if ((ts.tokens[5i64].kind != TokenKind.AttrIf) || (ts.tokens[5i64].span.line != 5i32)
+        || (ts.tokens[5i64].span.col != 1i32) || (ts.tokens[5i64].span.byte_len != 3i32)) { pass 36i32; }
+
+    // Scan entire token stream confirming all 15 Attr* tokens and all compound/shift ops appear.
+    bool:seen_vtx = false;
+    bool:seen_frg = false;
+    bool:seen_cmp = false;
+    bool:seen_gui = false;
+    bool:seen_grp = false;
+    bool:seen_bnd = false;
+    bool:seen_pc  = false;
+    bool:seen_mt  = false;
+    bool:seen_rng = false;
+    bool:seen_bs  = false;
+    bool:seen_loc = false;
+    bool:seen_bi  = false;
+    bool:seen_int = false;
+    bool:seen_wg  = false;
+    bool:seen_if  = false;
+    bool:seen_shleq = false;
+    bool:seen_shreq = false;
+    bool:seen_arrow = false;
+    bool:seen_under = false;
+
+    int64:i = 0i64;
+    int64:tn = ts.tokens.count;
+    while (i < tn) decreases (tn - i) {
+        TokenKind:k = ts.tokens[i].kind;
+        if (k == TokenKind.AttrVertex)        { seen_vtx = true; }
+        if (k == TokenKind.AttrFragment)      { seen_frg = true; }
+        if (k == TokenKind.AttrCompute)       { seen_cmp = true; }
+        if (k == TokenKind.AttrGuiFragment)   { seen_gui = true; }
+        if (k == TokenKind.AttrGroup)         { seen_grp = true; }
+        if (k == TokenKind.AttrBinding)       { seen_bnd = true; }
+        if (k == TokenKind.AttrPushConstant)  { seen_pc  = true; }
+        if (k == TokenKind.AttrMaxTrips)      { seen_mt  = true; }
+        if (k == TokenKind.AttrRange)         { seen_rng = true; }
+        if (k == TokenKind.AttrBlendSrc)      { seen_bs  = true; }
+        if (k == TokenKind.AttrLocation)      { seen_loc = true; }
+        if (k == TokenKind.AttrBuiltin)       { seen_bi  = true; }
+        if (k == TokenKind.AttrInterpolate)   { seen_int = true; }
+        if (k == TokenKind.AttrWorkgroupSize) { seen_wg  = true; }
+        if (k == TokenKind.AttrIf)            { seen_if  = true; }
+        if (k == TokenKind.ShlEq)             { seen_shleq = true; }
+        if (k == TokenKind.ShrEq)             { seen_shreq = true; }
+        if (k == TokenKind.Arrow)             { seen_arrow = true; }
+        if (k == TokenKind.Underscore)        { seen_under = true; }
+        i = i +% 1i64;
+    }
+    if ((!seen_vtx) || (!seen_frg) || (!seen_cmp) || (!seen_gui) || (!seen_grp)
+        || (!seen_bnd) || (!seen_pc) || (!seen_mt) || (!seen_rng) || (!seen_bs)
+        || (!seen_loc) || (!seen_bi) || (!seen_int) || (!seen_wg) || (!seen_if)
+        || (!seen_shleq) || (!seen_shreq) || (!seen_arrow) || (!seen_under)) {
+        pass 37i32;
+    }
+    if (ts.tokens[tn -% 1i64].kind != TokenKind.Eof) { pass 38i32; }
+    pass 0i32;
+};
+
+// Test 2: 85 exact decimal -> IEEE-754 f32 reference bit patterns (generated from
+// exact rational arithmetic, including 3 double-rounding traps, ties-to-even, FLT_MAX,
+// FLT_MIN, and subnormals) + rejected float forms.
+func:test_f32_reference_vectors = int32() never fails {
+    if (!(raw chk_f32("0.0", 0u32))) { pass 40i32; }
+    if (!(raw chk_f32("0.0f", 0u32))) { pass 40i32; }
+    if (!(raw chk_f32("0.", 0u32))) { pass 40i32; }
+    if (!(raw chk_f32(".0", 0u32))) { pass 40i32; }
+    if (!(raw chk_f32("0f", 0u32))) { pass 40i32; }
+    if (!(raw chk_f32("0e0", 0u32))) { pass 40i32; }
+    if (!(raw chk_f32("0.000000e-60", 0u32))) { pass 40i32; }
+    if (!(raw chk_f32("0e+60", 0u32))) { pass 40i32; }
+    if (!(raw chk_f32("1.0", 1065353216u32))) { pass 41i32; }
+    if (!(raw chk_f32("1f", 1065353216u32))) { pass 41i32; }
+    if (!(raw chk_f32("1.", 1065353216u32))) { pass 41i32; }
+    if (!(raw chk_f32("2.0", 1073741824u32))) { pass 41i32; }
+    if (!(raw chk_f32("0.5", 1056964608u32))) { pass 41i32; }
+    if (!(raw chk_f32(".5", 1056964608u32))) { pass 41i32; }
+    if (!(raw chk_f32("0.25", 1048576000u32))) { pass 41i32; }
+    if (!(raw chk_f32("0.125", 1040187392u32))) { pass 41i32; }
+    if (!(raw chk_f32("8388608.0", 1258291200u32))) { pass 42i32; }
+    if (!(raw chk_f32("16777216.0", 1266679808u32))) { pass 42i32; }
+    if (!(raw chk_f32("16777217.0", 1266679808u32))) { pass 43i32; }             // exact tie -> even (down)
+    if (!(raw chk_f32("16777218.0", 1266679809u32))) { pass 43i32; }
+    if (!(raw chk_f32("16777219.0", 1266679810u32))) { pass 44i32; }             // exact tie -> even (up)
+    if (!(raw chk_f32("16777217.000000001", 1266679809u32))) { pass 45i32; }     // beats f64 double-rounding!
+    if (!(raw chk_f32("33554432.0", 1275068416u32))) { pass 45i32; }
+    if (!(raw chk_f32("0.1", 1036831949u32))) { pass 46i32; }
+    if (!(raw chk_f32("0.2", 1045220557u32))) { pass 46i32; }
+    if (!(raw chk_f32("0.3", 1050253722u32))) { pass 46i32; }
+    if (!(raw chk_f32("0.7", 1060320051u32))) { pass 46i32; }
+    if (!(raw chk_f32("0.9", 1063675494u32))) { pass 46i32; }
+    if (!(raw chk_f32("0.01", 1008981770u32))) { pass 46i32; }
+    if (!(raw chk_f32("0.001", 981668463u32))) { pass 46i32; }
+    if (!(raw chk_f32("1.1", 1066192077u32))) { pass 47i32; }
+    if (!(raw chk_f32("1.3", 1067869798u32))) { pass 47i32; }
+    if (!(raw chk_f32("2.718281828459045", 1076754516u32))) { pass 47i32; }
+    if (!(raw chk_f32("3.14159265358979323846", 1078530011u32))) { pass 47i32; }
+    if (!(raw chk_f32("6.283185307179586", 1086918619u32))) { pass 47i32; }
+    if (!(raw chk_f32("1.4142135623730951", 1068827891u32))) { pass 47i32; }
+    if (!(raw chk_f32("0.6931471805599453", 1060205080u32))) { pass 47i32; }
+    if (!(raw chk_f32("43758.5453", 1193995916u32))) { pass 47i32; }
+    if (!(raw chk_f32("1.000000059604644775390625", 1065353216u32))) { pass 48i32; } // 1 + 2^-24 tie down
+    if (!(raw chk_f32("1.000000059604644775390626", 1065353217u32))) { pass 49i32; } // beats f64 double-rounding!
+    if (!(raw chk_f32("1.000000178813934326171875", 1065353218u32))) { pass 50i32; } // 1 + 3*2^-24 tie up
+    if (!(raw chk_f32("0.5000000298023223876953125", 1056964608u32))) { pass 50i32; }
+    if (!(raw chk_f32("0.5000000894069671630859375", 1056964610u32))) { pass 50i32; }
+    if (!(raw chk_f32("3.40282346638528859811704183484516925440e38", 2139095039u32))) { pass 51i32; } // FLT_MAX
+    if (!(raw chk_f32("3.4028235e38", 2139095039u32))) { pass 51i32; }
+    if (!(raw chk_f32("1.175494350822287507968736537222245677819e-38", 8388608u32))) { pass 52i32; }  // FLT_MIN
+    if (!(raw chk_f32("1.175494210692441075487029444849287348827e-38", 8388607u32))) { pass 52i32; }  // max subnorm
+    if (!(raw chk_f32("1.175494280757364291727882991035766513323e-38", 8388608u32))) { pass 53i32; }  // subnorm->norm
+    if (!(raw chk_f32("1e-40", 71362u32))) { pass 54i32; }
+    if (!(raw chk_f32("1e-42", 714u32))) { pass 54i32; }
+    if (!(raw chk_f32("1e-44", 7u32))) { pass 54i32; }
+    if (!(raw chk_f32("5e-45", 4u32))) { pass 54i32; }
+    if (!(raw chk_f32("2.802596928649634141847459166579832262560e-45", 2u32))) { pass 55i32; }
+    if (!(raw chk_f32("1.401298464324817070923729583289916131280e-45", 1u32))) { pass 55i32; }       // min subnorm
+    if (!(raw chk_f32("7.006492321624086e-46", 1u32))) { pass 56i32; }                                // beats f64 double-rounding!
+    if (!(raw chk_f32("7.006492321624085e-46", 0u32))) { pass 56i32; }
+    if (!(raw chk_f32("1e-46", 0u32))) { pass 56i32; }
+    if (!(raw chk_f32("1e-50", 0u32))) { pass 56i32; }
+    if (!(raw chk_f32("1e-60", 0u32))) { pass 56i32; }
+    if (!(raw chk_f32("1e10", 1343554297u32))) { pass 57i32; }
+    if (!(raw chk_f32("1e20", 1621981420u32))) { pass 57i32; }
+    if (!(raw chk_f32("1e30", 1900671690u32))) { pass 57i32; }
+    if (!(raw chk_f32("1e38", 2123789977u32))) { pass 57i32; }
+    if (!(raw chk_f32("1e-10", 786163455u32))) { pass 57i32; }
+    if (!(raw chk_f32("1e-20", 507307272u32))) { pass 57i32; }
+    if (!(raw chk_f32("1e-30", 228737632u32))) { pass 57i32; }
+    if (!(raw chk_f32("1e-37", 34086122u32))) { pass 57i32; }
+    if (!(raw chk_f32("9.999999999999999999999999999999999999999e0", 1092616192u32))) { pass 58i32; } // 40 sig digits
+    if (!(raw chk_f32("1.000000000000000000000000000000000000001", 1065353216u32))) { pass 58i32; }   // 40 sig digits
+    if (!(raw chk_f32("255.0", 1132396544u32))) { pass 59i32; }
+    if (!(raw chk_f32("65536.0", 1199570944u32))) { pass 59i32; }
+    if (!(raw chk_f32("0.003921568859368563", 998277249u32))) { pass 59i32; }
+    if (!(raw chk_f32("0.0000152587890625", 931135488u32))) { pass 59i32; }
+    if (!(raw chk_f32("32768.0", 1191182336u32))) { pass 59i32; }
+    if (!(raw chk_f32("4096.0", 1166016512u32))) { pass 59i32; }
+    if (!(raw chk_f32("0.000244140625", 964689920u32))) { pass 59i32; }
+    if (!(raw chk_f32("123456.789", 1206984805u32))) { pass 59i32; }
+    if (!(raw chk_f32("9876543.21", 1259779135u32))) { pass 59i32; }
+    if (!(raw chk_f32("0.123456789", 1039980266u32))) { pass 59i32; }
+    if (!(raw chk_f32("2.5e-1", 1048576000u32))) { pass 59i32; }
+    if (!(raw chk_f32("3.75e+2f", 1136361472u32))) { pass 59i32; }
+    if (!(raw chk_f32("7.5e-4f", 977574822u32))) { pass 59i32; }
+    if (!(raw chk_f32("42.5", 1110048768u32))) { pass 59i32; }
+    if (!(raw chk_f32("100.0", 1120403456u32))) { pass 59i32; }
+    if (!(raw chk_f32("0.0625", 1031798784u32))) { pass 59i32; }
+
+    // Rejected float literals (overflow, exp > 60 / < -60, > 40 sig digits, f16 'h', malformed)
+    if (!(raw chk_f32_err("3.40282356779733661637539395458142568448e38"))) { pass 60i32; } // exact overflow tie
+    if (!(raw chk_f32_err("3.5e38"))) { pass 60i32; }
+    if (!(raw chk_f32_err("1e39"))) { pass 60i32; }
+    if (!(raw chk_f32_err("1e60"))) { pass 60i32; }
+    if (!(raw chk_f32_err("1e61"))) { pass 61i32; }
+    if (!(raw chk_f32_err("1e-61"))) { pass 61i32; }
+    if (!(raw chk_f32_err("0e61"))) { pass 61i32; }
+    if (!(raw chk_f32_err("0e-61"))) { pass 61i32; }
+    if (!(raw chk_f32_err("1.0000000000000000000000000000000000000001"))) { pass 62i32; } // 41 sig digits
+    if (!(raw chk_f32_err("1.0h"))) { pass 63i32; }
+    if (!(raw chk_f32_err("01f"))) { pass 63i32; }
+    if (!(raw chk_f32_err("1e"))) { pass 63i32; }
+    if (!(raw chk_f32_err("1e+"))) { pass 63i32; }
+    if (!(raw chk_f32_err("1.2.3"))) { pass 63i32; }
+    pass 0i32;
+};
+
+// Test 3: Integer literals (decimal/hex i32/u32, i32_min_mag, suffixes, rejections).
+func:test_integer_literals = int32() {
+    ShaderLimits:lim = SHADER_DEFAULT_LIMITS;
+    {
+        DiagList:dl = raw diag_list_new(64i64);
+        TokenStream:ts = relay tokenize_npksl(
+            "0 42 2147483647 2147483647i 2147483648 0x7FFFFFFF 0x80000000i 0u 4294967295u 0xFFFFFFFFu 0xDEADBEEFu",
+            0i32, lim, @dl
+        );
+        if ((ts.error_count != 0i32) || (ts.tokens.count != 12i64)) { pass 70i32; }
+        if ((ts.tokens[0i64].kind != TokenKind.IntLit) || (ts.tokens[0i64].val_u32 != 0u32)) { pass 71i32; }
+        if ((ts.tokens[1i64].kind != TokenKind.IntLit) || (ts.tokens[1i64].val_u32 != 42u32)) { pass 71i32; }
+        if ((ts.tokens[2i64].kind != TokenKind.IntLit) || (ts.tokens[2i64].val_u32 != 2147483647u32) || ts.tokens[2i64].has_suffix) { pass 71i32; }
+        if ((ts.tokens[3i64].kind != TokenKind.IntLit) || (ts.tokens[3i64].val_u32 != 2147483647u32) || (!ts.tokens[3i64].has_suffix)) { pass 71i32; }
+        if ((ts.tokens[4i64].kind != TokenKind.IntLit) || (!ts.tokens[4i64].is_i32_min_mag)) { pass 72i32; }
+        if ((ts.tokens[5i64].kind != TokenKind.IntLit) || (ts.tokens[5i64].val_u32 != 2147483647u32)) { pass 72i32; }
+        if ((ts.tokens[6i64].kind != TokenKind.IntLit) || (!ts.tokens[6i64].is_i32_min_mag) || (!ts.tokens[6i64].has_suffix)) { pass 72i32; }
+        if ((ts.tokens[7i64].kind != TokenKind.UintLit) || (ts.tokens[7i64].val_u32 != 0u32)) { pass 73i32; }
+        if ((ts.tokens[8i64].kind != TokenKind.UintLit) || (ts.tokens[8i64].val_u32 != 4294967295u32)) { pass 73i32; }
+        if ((ts.tokens[9i64].kind != TokenKind.UintLit) || (ts.tokens[9i64].val_u32 != 4294967295u32)) { pass 73i32; }
+        if ((ts.tokens[10i64].kind != TokenKind.UintLit) || (ts.tokens[10i64].val_u32 != 3735928559u32)) { pass 73i32; }
+    }
+
+    // Bad integer / hex-float / f16 literals: every one must produce an error.
+    {
+        DiagList:dl = raw diag_list_new(64i64);
+        TokenStream:ts = relay tokenize_npksl(
+            "01 00 2147483649 4294967296u 0x100000000u 0x80000001 0x 123abc 1i32 0x1.0p0 0x1p2 1.0h",
+            0i32, lim, @dl
+        );
+        if ((ts.error_count != 12i32) || (dl.items.count != 12i64)) { pass 74i32; }
+        // Last 3 (0x1.0p0, 0x1p2, 1.0h) must be EShdUnsupported
+        if (dl.items[9i64].code != DiagCode.EShdUnsupported) { pass 75i32; }
+        if (dl.items[10i64].code != DiagCode.EShdUnsupported) { pass 75i32; }
+        if (dl.items[11i64].code != DiagCode.EShdUnsupported) { pass 75i32; }
+    }
+    pass 0i32;
+};
+
+// Test 4: Preprocessor rejection, 3-error multi-diagnostic reporting, WGSL reserved words,
+// unsupported keywords/attributes, UTF-8 / NUL rejection at exact offsets, >max_source_bytes.
+func:test_errors_utf8_nul_limits = int32() {
+    ShaderLimits:lim = SHADER_DEFAULT_LIMITS;
+
+    // 4a. Three independent errors in one source -> reports all 3 at exact line:col!
+    {
+        DiagList:dl = raw diag_list_new(64i64);
+        string:s3 = "#define FOO 1\nlet class: i32 = 1;\nlet x: f32 = 1e61;\n";
+        TokenStream:ts = relay tokenize_npksl(s3, 0i32, lim, @dl);
+        if ((ts.error_count != 3i32) || (dl.items.count != 3i64)) { pass 80i32; }
+        if ((dl.items[0i64].code != DiagCode.EShdLex) || (dl.items[0i64].line != 1i32) || (dl.items[0i64].col != 1i32)) { pass 81i32; }
+        if ((dl.items[1i64].code != DiagCode.EShdLex) || (dl.items[1i64].line != 2i32) || (dl.items[1i64].col != 5i32)) { pass 82i32; }
+        if ((dl.items[2i64].code != DiagCode.EShdLex) || (dl.items[2i64].line != 3i32) || (dl.items[2i64].col != 14i32)) { pass 83i32; }
+    }
+
+    // 4b. #include, unsupported WGSL keywords (override/enable/requires/diagnostic),
+    //     unsupported attributes (@align/@size), __ident, and WGSL reserved words.
+    {
+        DiagList:dl = raw diag_list_new(64i64);
+        string:bad = "#include \"a.h\"\noverride enable requires diagnostic\n@align(16) @size(32)\n__internal NULL Self as binding_array class enum export goto impl match mut null nullptr pub ref self static this trait typedef union unsafe use volatile where yield\n";
+        TokenStream:ts = relay tokenize_npksl(bad, 0i32, lim, @dl);
+        // 1 (#include) + 4 (unsupported kw) + 2 (unsupported attr) + 1 (__internal) + 26 (reserved words) = 34
+        if ((ts.error_count != 34i32) || (dl.items.count != 34i64)) { pass 84i32; }
+        if (dl.items[0i64].code != DiagCode.EShdLex) { pass 85i32; }
+        if ((dl.items[1i64].code != DiagCode.EShdUnsupported) || (dl.items[4i64].code != DiagCode.EShdUnsupported)) { pass 85i32; }
+        if ((dl.items[5i64].code != DiagCode.EShdUnsupported) || (dl.items[6i64].code != DiagCode.EShdUnsupported)) { pass 85i32; }
+    }
+
+    // 4c. Valid contextual WGSL identifiers MUST NOT be rejected as reserved words.
+    {
+        DiagList:dl = raw diag_list_new(64i64);
+        TokenStream:ts = relay tokenize_npksl(
+            "private uniform storage workgroup function read read_write write group binding location builtin position in_uv rect_px _ok a_1",
+            0i32, lim, @dl
+        );
+        if ((ts.error_count != 0i32) || (ts.tokens.count != 18i64)) { pass 86i32; }
+    }
+
+    // 4d. NUL byte in code and inside comments -> EShdLex at exact byte_off & line:col.
+    {
+        uint8[12]:raw_nul = [
+            108u8, 101u8, 116u8, 32u8, 0u8, 10u8,       // "let \0\n"  (NUL at off=4, line=1, col=5)
+            47u8, 47u8, 32u8, 0u8, 97u8, 10u8           // "// \0a\n"  (NUL at off=9, line=2, col=4)
+        ];
+        DiagList:dl = raw diag_list_new(64i64);
+        TokenStream:ts = relay tokenize_npksl_bytes(raw_nul[0i64...12i64], 0i32, lim, @dl);
+        if ((ts.error_count != 2i32) || (dl.items.count != 2i64)) { pass 87i32; }
+        if ((dl.items[0i64].line != 1i32) || (dl.items[0i64].col != 5i32)) { pass 88i32; }
+        if ((dl.items[1i64].line != 2i32) || (dl.items[1i64].col != 4i32)) { pass 88i32; }
+    }
+
+    // 4e. Invalid UTF-8 sequences (overlong C0 AF, surrogate ED A0 80, >U+10FFFF F4 90 80 80)
+    //     inside a comment -> EShdLex at exact line:col.
+    {
+        uint8[16]:bad_utf8 = [
+            47u8, 47u8, 32u8, 192u8, 175u8, 10u8,               // "// <C0 AF>\n" (line 1 col 4)
+            47u8, 42u8, 237u8, 160u8, 128u8, 42u8, 47u8, 10u8,  // "/*<ED A0 80>*/\n" (line 2 col 3)
+            47u8, 47u8                                          // "//"
+        ];
+        DiagList:dl = raw diag_list_new(64i64);
+        TokenStream:ts = relay tokenize_npksl_bytes(bad_utf8[0i64...16i64], 0i32, lim, @dl);
+        if (ts.error_count < 2i32) { pass 89i32; }
+        if ((dl.items[0i64].code != DiagCode.EShdLex) || (dl.items[0i64].line != 1i32) || (dl.items[0i64].col != 4i32)) { pass 90i32; }
+    }
+
+    // 4f. Unterminated block comments (`/* ...` and `/*/`) -> EShdLex at opening '/*'.
+    {
+        DiagList:dl = raw diag_list_new(64i64);
+        TokenStream:ts = relay tokenize_npksl("let x = 1;\n/* unterminated /* nested */", 0i32, lim, @dl);
+        if ((ts.error_count != 1i32) || (dl.items[0i64].line != 2i32) || (dl.items[0i64].col != 1i32)) { pass 91i32; }
+    }
+    {
+        DiagList:dl = raw diag_list_new(64i64);
+        TokenStream:ts = relay tokenize_npksl("/*/", 0i32, lim, @dl);
+        if ((ts.error_count != 1i32) || (dl.items[0i64].line != 1i32) || (dl.items[0i64].col != 1i32)) { pass 91i32; }
+    }
+
+    // 4g. Source size limit: exact 1 MiB (1,048,576 B) accepted; 1 MiB + 1 rejected at offset 1,048,576!
+    {
+        List<uint8>:big = raw list_init::<uint8>(1048577i64);
+        while (big.count < 1048576i64) decreases (1048576i64 - big.count) {
+            drop list_push(@big, 32u8);
+        }
+        DiagList:dl_ok = raw diag_list_new(64i64);
+        TokenStream:ts_ok = relay tokenize_npksl_bytes(big[0i64...1048576i64], 0i32, lim, @dl_ok);
+        if ((ts_ok.error_count != 0i32) || (ts_ok.tokens.count != 1i64)) { pass 92i32; }
+
+        drop list_push(@big, 32u8);   // 1,048,577 bytes > 1 MiB!
+        DiagList:dl_ov = raw diag_list_new(64i64);
+        TokenStream:ts_ov = relay tokenize_npksl_bytes(big[0i64...1048577i64], 0i32, lim, @dl_ov);
+        if ((ts_ov.error_count != 1i32) || (dl_ov.items[0i64].code != DiagCode.EShdLex)
+            || (ts_ov.tokens[0i64].span.byte_off != 1048576i32)) { pass 93i32; }
+    }
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 0i64) { exit 2i32; }
+    int32:r0 = raw nikos_proof_harness();
+    if (r0 != 0i32) { exit r0; }
+    Result<int32>:r1 = test_full_tokens_and_spans();
+    if (r1.is_error) { exit 101i32; }
+    if (r1.value != 0i32) { exit r1.value; }
+    int32:r2 = raw test_f32_reference_vectors();
+    if (r2 != 0i32) { exit r2; }
+    Result<int32>:r3 = test_integer_literals();
+    if (r3.is_error) { exit 103i32; }
+    if (r3.value != 0i32) { exit r3.value; }
+    Result<int32>:r4 = test_errors_utf8_nul_limits();
+    if (r4.is_error) { exit 104i32; }
+    if (r4.value != 0i32) { exit r4.value; }
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (EShdUnsupported)    { exit 111i32; },
+        (EShdLex)            { exit 112i32; },
+        (EShdParse)          { exit 113i32; },
+        (EShdImport)         { exit 114i32; },
+        (EShdType)           { exit 115i32; },
+        (EShdRecursion)      { exit 116i32; },
+        (EShdPurity)         { exit 117i32; },
+        (EShdUniformity)     { exit 118i32; },
+        (EShdLoopBound)      { exit 119i32; },
+        (EShdLimit)          { exit 120i32; },
+        (EShdLayout)         { exit 121i32; },
+        (EShdIrInvalid)      { exit 122i32; },
+        (EShdModuleTooLarge) { exit 123i32; },
+        (EShdTargetDeferred) { exit 124i32; },
+        (EShdCpuRange)       { exit 125i32; },
+        (EShdKernelSpan)     { exit 126i32; },
+        (EShdBundleCorrupt)  { exit 127i32; },
+        (EShdCheckMismatch)  { exit 128i32; },
+        (OutOfBounds)        { exit 134i32; },
+        (IntOverflow)        { exit 133i32; },
+        (DivByZero)          { exit 137i32; },
+        (DivOverflow)        { exit 138i32; },
+        (ShiftRange)         { exit 145i32; },
+        (LimitViolated)      { exit 139i32; },
+        (DecreasesViolated)  { exit 138i32; },
+        (HeapOom)            { exit 132i32; },
+        (HeapBadRequest)     { exit 131i32; },
+        (StackExhausted)     { exit 136i32; },
+        (MachineFault)       { exit 137i32; },
+        (Unreachable)        { exit 135i32; },
+        (WildLeak)           { exit 136i32; },
+        (DriverLeak)         { exit 143i32; },
+        (*)                  { exit 199i32; }
+    }
+    exit 9i32;
+};
