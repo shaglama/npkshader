@@ -1046,6 +1046,7 @@ func:verify_index_chain = ShaderTypeId(
         IrIndexStep:st = ir.index_steps[ss +% k];
 
         if (st.is_const) {
+            if (st.dyn_idx.id != NO_IR_INST.id) { fail EShdIrInvalid; }      // empty, as unused operands are
             if (ct.kind == ShaderTypeKind.Struct) {
                 int64:si = ct.struct_idx => int64;
                 if ((si < 0i64) || (si >= ir.types.structs.count)) { fail EShdIrInvalid; }
@@ -1740,6 +1741,9 @@ func:verify_one_func = NIL(
                 }
                 if (!cont_ok) { fail EShdIrInvalid; }
                 relay check_succ_and_record(f, rb, blk.target0, @edge_src, @edge_dst);
+                // Pass S2 gives every loop an exit to its merge block, so what follows a loop that is left by `return`
+                // only counts as reachable, and is checked, from the start.
+                relay check_succ_and_record(f, rb, blk.merge_blk, @edge_src, @edge_dst);
             },
             (IrTermKind.TermReturn) { },
             (IrTermKind.TermDiscard) {

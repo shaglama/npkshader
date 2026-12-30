@@ -36,7 +36,7 @@ CASES = ROOT / "tests/wp11_emit_spirv/cases"
 CORPUS = [*sorted((ROOT / "tests/corpus").glob("*.npksl")), *sorted((ROOT / "src/api_cli/stdlib_ui").glob("*.npksl"))]
 GOLDEN = ROOT / "tests/golden/spirv"
 EMITTER = ROOT / "src/backends/emit_spirv_1_6.npk"
-BLOCK_ORDER = ROOT / "src/backends/block_order.npk"
+BLOCK_ORDER = ROOT / "src/contracts/block_order.npk"
 
 FLOAT_RE = re.compile(
     r"\b(?:half|bfloat|float|double|fp128|x86_fp80|ppc_fp128|"

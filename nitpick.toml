@@ -119,6 +119,11 @@ stage = "program"
 path  = "tests/wp24_const_fold"
 
 [[test]]
+name  = "wp25"
+stage = "program"
+path  = "tests/wp25_dead_code"
+
+[[test]]
 name  = "wp33"
 stage = "program"
 path  = "tests/wp33_q16_rt"

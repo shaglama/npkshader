@@ -24,7 +24,7 @@ mod:cpu_range;
 
 pub use "../contracts/ast_types.npk".*;
 pub use "../contracts/shader_ir.npk".*;
-use "./block_order.npk".*;
+use "../contracts/block_order.npk".*;
 use "../contracts/word_layout.npk".*;
 use "./text_out.npk".*;
 use "./emit_npk_reflection.npk".{int_from_f32_bits};

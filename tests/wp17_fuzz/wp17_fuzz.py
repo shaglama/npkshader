@@ -156,8 +156,6 @@ def check_exact(driver: Path, work: Path) -> int:
 # (name, file, target, replacement)
 FAULTS = [
     ("unused_operand_kept", "src/contracts/shader_ir.npk", "((has < 2i32) && (ins.op1.id != NO_IR_INST.id))", "false"),
-    # Bad types make a bad module, which only spirv-val sees; tests/wp02_shader_ir has a test of the rule itself.
-    ("builtins_not_checked", "src/contracts/shader_ir.npk", "if (!(raw verify_builtin_types(ins.builtin_fn, ec,", "if (false && !(raw verify_builtin_types(ins.builtin_fn, ec,"),
     ("latch_marks_loop", "src/sema_safety/uniformity_loops.npk", "if ((cont_to_hdr[rb] >= 0i32) && ((cont_to_hdr[rb] => int64) == t0_rel)) {", "if (false) {"),
     ("break_leaves_loop", "src/sema_safety/typechecker.npk", "cont_blk: NO_IR_BLOCK, merge_blk: b_merge, is_switch: true,",
      "cont_blk: NO_IR_BLOCK, merge_blk: is (tc.loops.count > 0i64) : tc.loops[0i64].merge_blk : b_merge, is_switch: true,"),
@@ -193,7 +191,7 @@ def main() -> None:
     spirv_val = os.environ.get("SPIRV_VAL") or shutil.which("spirv-val")
     with tempfile.TemporaryDirectory(prefix="npkshader-wp17-") as tmp, ThreadPoolExecutor(max_workers=min(6, CORES)) as pool:
         work = Path(tmp)
-        faults = [pool.submit(caught, f, work, spirv_val) for f in FAULTS if spirv_val or f[0] != "builtins_not_checked"]
+        faults = [pool.submit(caught, f, work, spirv_val) for f in FAULTS]
         driver = build_o0(kernels.PROG, work / "driver")
         exact = pool.submit(check_exact, driver, work / "exact")
         o0 = build_o0(PROG, work / "bin", optimized=True)

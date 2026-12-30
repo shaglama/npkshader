@@ -1,0 +1,417 @@
+// WP-SHD-25 (AT-SHD-12): removes what no entry point needs:
+//
+//   - functions no entry point reaches through a call that is needed, with their variables;
+//   - instructions whose value nothing needs, and calls of functions that only compute a value;
+//   - variables that are written but never read, with the stores;
+//   - blocks control never reaches, except those SPIR-V needs as the end of a construct.
+//
+// What it never removes is a declared resource: `ir.globals`, with every type and name, stays as it is. The host's
+// descriptor-set layout comes from it, and must not change because a shader stopped reading a binding. The interface
+// of an `OpEntryPoint` lists the variables that entry point uses, which the SPIR-V emitter finds for itself.
+//
+// The module is built anew, so afterwards every operand has a lower number than its use, and nothing is left over from
+// the passes before.
+//
+// Zero C/C++ dependencies, zero floating-point ops, zero recursion, zero wildx.
+mod:dead_binding_elim;
+
+pub use "../contracts/ast_types.npk".*;
+pub use "../contracts/shader_ir.npk".*;
+use "../contracts/block_order.npk".*;
+
+#[derive(Copy)]
+pub struct:PruneReport = {
+    int32:functions;        // removed, as are the others
+    int32:locals;
+    int32:blocks;
+    int32:instructions;     // in the functions that are left
+};
+
+struct:Pruner = {
+    List<bool>:fn_live;
+    List<bool>:fn_effect;       // it writes memory, synchronizes or discards, itself or through a call
+    List<bool>:local_live;      // something needed reads it
+    List<bool>:inst_live;
+    List<int32>:first_store;    // per local: a store to it, or -1 ...
+    List<int32>:next_store;     // ... and the next one, per instruction
+    List<IrInstId>:work;
+    List<int32>:fn_work;
+};
+
+func:filled_bool = List<bool>(int64:n, bool:v) never fails {
+    List<bool>:out = raw list_init::<bool>(is (n > 0i64) : n : 1i64);
+    while (out.count < n) decreases (n - out.count) { drop list_push(@out, v); }
+    pass out;
+};
+
+func:filled_int = List<int32>(int64:n, int32:v) never fails {
+    List<int32>:out = raw list_init::<int32>(is (n > 0i64) : n : 1i64);
+    while (out.count < n) decreases (n - out.count) { drop list_push(@out, v); }
+    pass out;
+};
+
+// Whether an instruction does more than compute a value or write a local variable. A call is asked about elsewhere.
+func:acts = bool(IrInst:ins) pure never fails {
+    pick (ins.op) {
+        (IrOp.GlobalStore)     { pass true; },
+        (IrOp.GlobalElemStore) { pass true; },
+        (IrOp.AtomicOp)        { pass true; },
+        (IrOp.BuiltinCall)     { pass (ins.ty.id == TY_VOID.id); },        // `textureStore` and the barriers
+        (*)                    { pass false; }
+    }
+};
+
+func:has_arguments = bool(IrOp:op) pure never fails {
+    pass ((op == IrOp.Construct) || (op == IrOp.Call) || (op == IrOp.BuiltinCall));
+};
+
+func:has_steps = bool(IrOp:op) pure never fails {
+    pass ((op == IrOp.LocalElemStore) || (op == IrOp.GlobalElemLoad) || (op == IrOp.GlobalElemStore) || (op == IrOp.AtomicOp));
+};
+
+// Finds the functions with an effect, and links the stores of each local. What stands in a block control never reaches
+// counts for nothing.
+func:look_around = NIL(Pruner->:pr, NpkShaderIR->:ir, List<BlockPlan>->:plans, ShaderLimits:lim) never fails {
+    int64:rounds = lim.max_call_depth +% 2i64;       // an effect moves up at least one call per round
+    bool:changed = true;
+    bool:first = true;
+    while ((rounds > 0i64) && changed) decreases rounds {
+        rounds = rounds -% 1i64;
+        changed = false;
+        int64:nb = ir.blocks.count;
+        int64:b = 0i64;
+        while (b < nb) decreases (nb - b) {
+            IrBlock:blk = ir.blocks[b];
+            b = b +% 1i64;
+            int64:fi = blk.parent_func.id => int64;
+            int64:rel = b -% 1i64 -% (ir.funcs[fi].block_start => int64);
+            if ((<-plans)[fi].reachable[rel] == 0i32) { continue; }
+            bool:effect = pr.fn_effect[fi] || (blk.term_kind == IrTermKind.TermDiscard);
+            IrInstId:cur = blk.inst_head;
+            int64:left = lim.max_ir_nodes +% 1i64;
+            while ((cur.id >= 0i32) && (left > 0i64)) decreases left {
+                left = left -% 1i64;
+                int64:i = cur.id => int64;
+                IrInst:ins = ir.insts[i];
+                if (raw acts(ins)) { effect = true; }
+                if ((ins.op == IrOp.Call) && pr.fn_effect[ins.imm_i32 => int64]) { effect = true; }
+                if (first && ((ins.op == IrOp.LocalStore) || (ins.op == IrOp.LocalElemStore))) {
+                    int32:head = pr.first_store[ins.imm_i32 => int64];
+                    pr.next_store[i] = head;
+                    pr.first_store[ins.imm_i32 => int64] = cur.id;
+                }
+                cur = ins.next_inst;
+            }
+            if (effect && (!pr.fn_effect[fi])) { pr.fn_effect[fi] = true; changed = true; }
+        }
+        first = false;
+    }
+    pass NIL;
+};
+
+func:need = NIL(Pruner->:pr, IrInstId:x) never fails {
+    if (x.id < 0i32) { pass NIL; }
+    if (pr.inst_live[x.id => int64]) { pass NIL; }
+    pr.inst_live[x.id => int64] = true;
+    drop list_push(@pr.work, x);
+    pass NIL;
+};
+
+func:need_function = NIL(Pruner->:pr, int32:fi) never fails {
+    if (pr.fn_live[fi => int64]) { pass NIL; }
+    pr.fn_live[fi => int64] = true;
+    drop list_push(@pr.fn_work, fi);
+    pass NIL;
+};
+
+// Marks what a needed instruction needs.
+func:need_operands = NIL(Pruner->:pr, NpkShaderIR->:ir, IrInstId:x) never fails {
+    IrInst:ins = ir.insts[x.id => int64];
+    drop need(pr, ins.op0);
+    drop need(pr, ins.op1);
+    drop need(pr, ins.op2);
+    int64:es = ins.extra_start => int64;
+    int64:ec = ins.extra_count => int64;
+    int64:k = 0i64;
+    if (raw has_arguments(ins.op)) {
+        while (k < ec) decreases (ec - k) { drop need(pr, ir.arg_vals[es +% k]); k = k +% 1i64; }
+    } else if (raw has_steps(ins.op)) {
+        while (k < ec) decreases (ec - k) { drop need(pr, ir.index_steps[es +% k].dyn_idx); k = k +% 1i64; }
+    }
+    if (ins.op == IrOp.Call) { drop need_function(pr, ins.imm_i32); }
+    if ((ins.op == IrOp.LocalLoad) && (!pr.local_live[ins.imm_i32 => int64])) {
+        pr.local_live[ins.imm_i32 => int64] = true;
+        int32:s = pr.first_store[ins.imm_i32 => int64];
+        int64:left = ir.insts.count +% 1i64;
+        while ((s >= 0i32) && (left > 0i64)) decreases left {
+            left = left -% 1i64;
+            drop need(pr, IrInstId{ id: s });
+            s = pr.next_store[s => int64];
+        }
+    }
+    pass NIL;
+};
+
+// Marks everything the entry points need.
+func:mark = NIL(Pruner->:pr, NpkShaderIR->:ir, List<BlockPlan>->:plans, ShaderLimits:lim) {
+    int64:e = 0i64;
+    while (e < ir.entries.count) decreases (ir.entries.count - e) {
+        drop need_function(pr, ir.entries[e].func_id.id);
+        e = e +% 1i64;
+    }
+    int64:done = 0i64;
+    int64:cap = ir.funcs.count;
+    int64:fuel = ir.funcs.count +% ir.insts.count +% 1i64;
+    while (((done < pr.fn_work.count) || (pr.work.count > 0i64)) && (fuel > 0i64)) decreases fuel {
+        fuel = fuel -% 1i64;
+        if (pr.work.count > 0i64) {
+            IrInstId:x = pr.work[pr.work.count -% 1i64];
+            discard(raw list_pop(@pr.work));
+            drop need_operands(pr, ir, x);
+            continue;
+        }
+        int32:fi = pr.fn_work[done];
+        done = done +% 1i64;
+        if (done > cap) { fail EShdIrInvalid; }
+        IrFunc:f = ir.funcs[fi => int64];
+        int64:bn = f.block_count => int64;
+        int64:rel = 0i64;
+        while (rel < bn) decreases (bn - rel) {
+            int64:here = rel;
+            rel = rel +% 1i64;
+            if ((<-plans)[fi => int64].reachable[here] == 0i32) { continue; }
+            IrBlock:blk = ir.blocks[(f.block_start => int64) +% here];
+            drop need(pr, blk.term_val);
+            IrInstId:cur = blk.inst_head;
+            int64:left = lim.max_ir_nodes +% 1i64;
+            while ((cur.id >= 0i32) && (left > 0i64)) decreases left {
+                left = left -% 1i64;
+                IrInst:ins = ir.insts[cur.id => int64];
+                if ((raw acts(ins)) || ((ins.op == IrOp.Call) && pr.fn_effect[ins.imm_i32 => int64])) { drop need(pr, cur); }
+                cur = ins.next_inst;
+            }
+        }
+    }
+    if ((pr.work.count > 0i64) || (done < pr.fn_work.count)) { fail EShdIrInvalid; }
+    pass NIL;
+};
+
+// Number of each function, local, block and instruction in the new module, or -1.
+struct:Renumbering = {
+    List<int32>:funcs;
+    List<int32>:locals;
+    List<int32>:blocks;
+    List<int32>:insts;
+};
+
+func:moved_block = IrBlockId(Renumbering->:nu, IrBlockId:b) never fails {
+    if (b.id < 0i32) { pass NO_IR_BLOCK; }
+    pass IrBlockId{ id: nu.blocks[b.id => int64] };
+};
+
+func:moved_inst = IrInstId(Renumbering->:nu, IrInstId:x) never fails {
+    if (x.id < 0i32) { pass NO_IR_INST; }
+    pass IrInstId{ id: nu.insts[x.id => int64] };
+};
+
+// Copies the part of the module that is needed, in the order the blocks are visited in.
+func:rebuild = NIL(NpkShaderIR->:ir, Pruner->:pr, List<BlockPlan>->:plans, ShaderLimits:lim) {
+    Renumbering:nu = Renumbering{
+        funcs: raw filled_int(ir.funcs.count, -1i32), locals: raw filled_int(ir.locals.count, -1i32),
+        blocks: raw filled_int(ir.blocks.count, -1i32), insts: raw filled_int(ir.insts.count, -1i32)
+    };
+    List<IrFunc>:funcs = raw list_init::<IrFunc>(4i64);
+    List<IrParam>:params = raw list_init::<IrParam>(16i64);
+    List<IrLocal>:locals = raw list_init::<IrLocal>(16i64);
+    List<IrBlock>:blocks = raw list_init::<IrBlock>(16i64);
+    List<IrInst>:insts = raw list_init::<IrInst>(64i64);
+
+    // 1. Contents with their old operands, and the new numbers.
+    int64:nf = ir.funcs.count;
+    int64:fi = 0i64;
+    while (fi < nf) decreases (nf - fi) {
+        int64:at = fi;
+        fi = fi +% 1i64;
+        if (!pr.fn_live[at]) { continue; }
+        IrFunc:f = ir.funcs[at];
+        IrFunc:g = f;
+        nu.funcs[at] = funcs.count =>! int32;
+        g.param_start = params.count =>! int32;
+        int64:k = 0i64;
+        while (k < (f.param_count => int64)) decreases ((f.param_count => int64) - k) {
+            drop list_push(@params, ir.params[(f.param_start => int64) +% k]);
+            k = k +% 1i64;
+        }
+        g.local_start = locals.count =>! int32;
+        k = 0i64;
+        while (k < (f.local_count => int64)) decreases ((f.local_count => int64) - k) {
+            int64:li = (f.local_start => int64) +% k;
+            if (pr.local_live[li]) {
+                nu.locals[li] = locals.count =>! int32;
+                drop list_push(@locals, ir.locals[li]);
+            }
+            k = k +% 1i64;
+        }
+        g.local_count = (locals.count =>! int32) -% g.local_start;
+        g.block_start = blocks.count =>! int32;
+
+        int64:visits = (<-plans)[at].order.count;
+        int64:oi = 0i64;
+        while (oi < visits) decreases (visits - oi) {
+            int64:rel = (<-plans)[at].order[oi] => int64;
+            oi = oi +% 1i64;
+            int64:bi = (f.block_start => int64) +% rel;
+            IrBlock:blk = ir.blocks[bi];
+            IrBlockId:self = IrBlockId{ id: blocks.count =>! int32 };
+            nu.blocks[bi] = self.id;
+            blk.parent_func = IrFuncId{ id: nu.funcs[at] };
+            IrInstId:cur = blk.inst_head;
+            blk.inst_head = NO_IR_INST;
+            blk.inst_tail = NO_IR_INST;
+            blk.inst_count = 0i32;
+            if ((<-plans)[at].reachable[rel] == 0i32) {
+                // Named by a merge instruction, and never entered: what the emitter would write for it.
+                int32:header = (<-plans)[at].latch_of[rel];
+                blk.term_kind = is (header >= 0i32) : IrTermKind.TermBranch : IrTermKind.TermUnreachable;
+                blk.term_val = NO_IR_INST;
+                blk.target0 = is (header >= 0i32) : IrBlockId{ id: f.block_start +% header } : NO_IR_BLOCK;
+                blk.target1 = NO_IR_BLOCK;
+                blk.merge_blk = NO_IR_BLOCK;
+                blk.case_start = 0i32;
+                blk.case_count = 0i32;
+                drop list_push(@blocks, blk);
+                continue;
+            }
+            int64:left = lim.max_ir_nodes +% 1i64;
+            while ((cur.id >= 0i32) && (left > 0i64)) decreases left {
+                left = left -% 1i64;
+                int64:i = cur.id => int64;
+                IrInst:ins = ir.insts[i];
+                cur = ins.next_inst;
+                if (!pr.inst_live[i]) { continue; }
+                IrInstId:id = IrInstId{ id: insts.count =>! int32 };
+                nu.insts[i] = id.id;
+                ins.parent_block = self;
+                ins.prev_inst = blk.inst_tail;
+                ins.next_inst = NO_IR_INST;
+                if (blk.inst_tail.id >= 0i32) { insts[blk.inst_tail.id => int64].next_inst = id; } else { blk.inst_head = id; }
+                blk.inst_tail = id;
+                blk.inst_count = blk.inst_count +% 1i32;
+                drop list_push(@insts, ins);
+            }
+            drop list_push(@blocks, blk);
+        }
+        g.block_count = (blocks.count =>! int32) -% g.block_start;
+        drop list_push(@funcs, g);
+    }
+
+    // 2. Operands, targets and lists under the new numbers.
+    List<IrInstId>:arg_vals = raw list_init::<IrInstId>(32i64);
+    List<IrIndexStep>:index_steps = raw list_init::<IrIndexStep>(16i64);
+    List<IrSwitchCase>:switch_cases = raw list_init::<IrSwitchCase>(8i64);
+    int64:n = insts.count;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        IrInst:ins = insts[i];
+        ins.op0 = raw moved_inst(@nu, ins.op0);
+        ins.op1 = raw moved_inst(@nu, ins.op1);
+        ins.op2 = raw moved_inst(@nu, ins.op2);
+        if (ins.op == IrOp.Call) { ins.imm_i32 = nu.funcs[ins.imm_i32 => int64]; }
+        if ((ins.op == IrOp.LocalLoad) || (ins.op == IrOp.LocalStore) || (ins.op == IrOp.LocalElemStore)) { ins.imm_i32 = nu.locals[ins.imm_i32 => int64]; }
+        int64:es = ins.extra_start => int64;
+        int64:ec = ins.extra_count => int64;
+        int64:k = 0i64;
+        if (raw has_arguments(ins.op)) {
+            ins.extra_start = arg_vals.count =>! int32;
+            while (k < ec) decreases (ec - k) { drop list_push(@arg_vals, raw moved_inst(@nu, ir.arg_vals[es +% k])); k = k +% 1i64; }
+        } else if (raw has_steps(ins.op)) {
+            ins.extra_start = index_steps.count =>! int32;
+            while (k < ec) decreases (ec - k) {
+                IrIndexStep:st = ir.index_steps[es +% k];
+                st.dyn_idx = raw moved_inst(@nu, st.dyn_idx);
+                drop list_push(@index_steps, st);
+                k = k +% 1i64;
+            }
+        }
+        insts[i] = ins;
+        i = i +% 1i64;
+    }
+    n = blocks.count;
+    i = 0i64;
+    while (i < n) decreases (n - i) {
+        IrBlock:blk = blocks[i];
+        blk.term_val = raw moved_inst(@nu, blk.term_val);
+        blk.target0 = raw moved_block(@nu, blk.target0);
+        blk.target1 = raw moved_block(@nu, blk.target1);
+        blk.merge_blk = raw moved_block(@nu, blk.merge_blk);
+        int64:cs = blk.case_start => int64;
+        int64:cn = is (blk.term_kind == IrTermKind.TermSwitch) : (blk.case_count => int64) : 0i64;
+        blk.case_start = is (cn > 0i64) : (switch_cases.count =>! int32) : 0i32;
+        blk.case_count = cn =>! int32;
+        int64:k = 0i64;
+        while (k < cn) decreases (cn - k) {
+            IrSwitchCase:c = ir.switch_cases[cs +% k];
+            c.target = raw moved_block(@nu, c.target);
+            drop list_push(@switch_cases, c);
+            k = k +% 1i64;
+        }
+        blocks[i] = blk;
+        i = i +% 1i64;
+    }
+    i = 0i64;
+    while (i < ir.entries.count) decreases (ir.entries.count - i) {
+        int32:moved = nu.funcs[ir.entries[i].func_id.id => int64];
+        ir.entries[i].func_id = IrFuncId{ id: moved };
+        i = i +% 1i64;
+    }
+
+    ir.funcs = move(funcs);
+    ir.params = move(params);
+    ir.locals = move(locals);
+    ir.blocks = move(blocks);
+    ir.insts = move(insts);
+    ir.arg_vals = move(arg_vals);
+    ir.index_steps = move(index_steps);
+    ir.switch_cases = move(switch_cases);
+    pass NIL;
+};
+
+// Prunes `ir`, which must have passed `verify_ir_module`, and does so afterwards. It runs after every other pass; a
+// second time it finds nothing.
+pub func:prune_dead_code = PruneReport(NpkShaderIR->:ir, ShaderLimits:lim) {
+    if (!(raw shader_limits_valid(lim))) { fail EShdLimit; }
+    Pruner:pr = Pruner{
+        fn_live: raw filled_bool(ir.funcs.count, false),
+        fn_effect: raw filled_bool(ir.funcs.count, false),
+        local_live: raw filled_bool(ir.locals.count, false),
+        inst_live: raw filled_bool(ir.insts.count, false),
+        first_store: raw filled_int(ir.locals.count, -1i32),
+        next_store: raw filled_int(ir.insts.count, -1i32),
+        work: raw list_init::<IrInstId>(64i64),
+        fn_work: raw list_init::<int32>(8i64)
+    };
+    List<BlockPlan>:plans = raw list_init::<BlockPlan>(4i64);       // per function
+    int64:fi = 0i64;
+    while (fi < ir.funcs.count) decreases (ir.funcs.count - fi) {
+        BlockPlan:bp = relay plan_blocks(ir, ir.funcs[fi]);
+        drop list_push(@plans, move(bp));
+        fi = fi +% 1i64;
+    }
+    int32:funcs = ir.funcs.count =>! int32;
+    int32:locals = ir.locals.count =>! int32;
+    int32:blocks = ir.blocks.count =>! int32;
+
+    drop look_around(@pr, ir, @plans, lim);
+    relay mark(@pr, ir, @plans, lim);
+    int32:in_blocks = 0i32;
+    int64:b = 0i64;
+    while (b < ir.blocks.count) decreases (ir.blocks.count - b) {
+        if (pr.fn_live[ir.blocks[b].parent_func.id => int64]) { in_blocks = in_blocks +% ir.blocks[b].inst_count; }
+        b = b +% 1i64;
+    }
+    relay rebuild(ir, @pr, @plans, lim);
+    pass PruneReport{
+        functions: funcs -% (ir.funcs.count =>! int32), locals: locals -% (ir.locals.count =>! int32),
+        blocks: blocks -% (ir.blocks.count =>! int32), instructions: in_blocks -% (ir.insts.count =>! int32)
+    };
+};

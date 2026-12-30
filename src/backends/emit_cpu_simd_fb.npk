@@ -29,7 +29,7 @@ mod:emit_cpu_simd_fb;
 
 pub use "../contracts/ast_types.npk".*;
 pub use "../contracts/shader_ir.npk".*;
-use "./block_order.npk".*;
+use "../contracts/block_order.npk".*;
 use "../contracts/word_layout.npk".*;
 use "./text_out.npk".*;
 use "./emit_npk_reflection.npk".{pascal_name, host_member_name, is_module_name, is_import_path};

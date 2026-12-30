@@ -45,7 +45,7 @@ pub use "./spirv_ops.npk".{
     spirv_op_shape, spirv_word_count_ok, spirv_op_word
 };
 use "./spirv_ops.npk".*;
-use "./block_order.npk".*;
+use "../contracts/block_order.npk".*;
 
 fixed uint32:F32_BITS_ONE = 1065353216u32;      // 0x3F800000
 fixed uint32:F32_BITS_TWO = 1073741824u32;      // 0x40000000

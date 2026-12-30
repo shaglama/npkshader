@@ -1,0 +1,240 @@
+// WP-SHD-25 (AT-SHD-12): dead-code pruning.
+//
+//   wp25_dead_code                                    unit tests
+//   wp25_dead_code (SRC REFL_MODULE REFL.npk KERNEL_MODULE KERNEL.npk RANGES.txt)...
+//        the arguments of wp15_cpu_kernel and the same files, except that the kernels come from pruned modules
+//   wp25_dead_code spv (SRC.npksl OUT.spv)...         the pruned module as SPIR-V
+// Both fail unless the host module of the pruned shader is that of the shader as it was.
+mod:wp25_dead_code;
+
+use "../../src/sema_safety/typechecker.npk".*;
+use "../../src/sema_safety/uniformity_loops.npk".*;
+use "../../src/sema_safety/bounds_arith_sanitize.npk".*;
+use "../../src/sema_safety/layout_solver.npk".*;
+use "../../src/sema_safety/dead_binding_elim.npk".*;
+use "../../src/backends/emit_spirv_1_6.npk".*;
+use "../../src/backends/emit_npk_reflection.npk".*;
+use "../../src/backends/emit_cpu_simd_fb.npk".*;
+
+func:safe_ir = NpkShaderIR(string:src, ShaderLimits:lim, DiagList->:dl) {
+    AstModule:m = relay parse_npksl_module(src, 0i32, lim, dl);
+    NpkShaderIR:ir = relay lower_single_module(@m, lim, dl);
+    discard(relay verify_uniformity_and_loops(@ir, lim, dl));
+    discard(relay inject_bounds_and_div_sanitizers(@ir, lim));
+    pass ir;
+};
+
+// Prunes, and fails if the module is broken afterwards or a second time still finds something.
+func:prune_checked = PruneReport(NpkShaderIR->:ir, ShaderLimits:lim) {
+    PruneReport:rep = relay prune_dead_code(ir, lim);
+    relay verify_ir_module(ir, lim);
+    PruneReport:again = relay prune_dead_code(ir, lim);
+    relay verify_ir_module(ir, lim);
+    if ((again.functions != 0i32) || (again.locals != 0i32) || (again.blocks != 0i32) || (again.instructions != 0i32)) { fail EShdIrInvalid; }
+    pass rep;
+};
+
+func:host_module = string(NpkShaderIR->:ir, string:name, ShaderLimits:lim, DiagList->:dl) {
+    ModuleLayoutPlan:plan = relay solve_module_layouts(ir, BundleLayout.Scalar, lim, dl);
+    pass relay emit_nitpick_reflection_npk(ir, @plan, name, "./q16_rt.npk", dl);
+};
+
+// What the host sees of a shader does not change with what the shader uses.
+func:pruned_ir = NpkShaderIR(string:src, string:refl_name, ShaderLimits:lim, DiagList->:dl) {
+    NpkShaderIR:ir = relay safe_ir(src, lim, dl);
+    string:before = relay host_module(@ir, refl_name, lim, dl);
+    discard(relay prune_checked(@ir, lim));
+    string:after = relay host_module(@ir, refl_name, lim, dl);
+    if (!(string_equals(before, after))) { fail EShdLayout; }
+    pass ir;
+};
+
+func:text_of = string(cstring:s) never fails {
+    pass string_concat(string_from_bytes(s.ptr, s.len), "");
+};
+
+// Little-endian bytes, as `.spv` files store words.
+func:write_words = NIL(cstring:path, List<uint32>->:words) {
+    List<uint8>:b = raw list_init::<uint8>(words.count * 4i64);
+    int64:i = 0i64;
+    while (i < words.count) decreases (words.count - i) {
+        uint32:w = (<-words)[i];
+        drop list_push(@b, (w & 255u32) =>! uint8);
+        drop list_push(@b, ((w >> 8u32) & 255u32) =>! uint8);
+        drop list_push(@b, ((w >> 16u32) & 255u32) =>! uint8);
+        drop list_push(@b, (w >> 24u32) =>! uint8);
+        i = i +% 1i64;
+    }
+    fixed uint8[]:view = b[0i64...b.count];
+    relay write_file(path, string_from_bytes(view.ptr, view.len));
+    pass NIL;
+};
+
+// --- Unit Tests ------------------------------------------------------------
+
+func:has_op = bool(NpkShaderIR->:ir, IrOp:op) never fails {
+    int64:i = 0i64;
+    while (i < ir.insts.count) decreases (ir.insts.count - i) {
+        if (ir.insts[i].op == op) { pass true; }
+        i = i +% 1i64;
+    }
+    pass false;
+};
+
+// Functions and locals removed, and how many instructions are left; -1: not looked at.
+func:check = bool(string:src, int32:functions, int32:locals, int32:blocks, int32:left) never fails {
+    ShaderLimits:lim = SHADER_DEFAULT_LIMITS;
+    DiagList:dl = raw diag_list_new(64i64);
+    Result<NpkShaderIR>:made = safe_ir(src, lim, @dl);
+    if (made.is_error) { pass false; }
+    NpkShaderIR:ir = move(made.value);
+    Result<PruneReport>:r = prune_checked(@ir, lim);
+    if (r.is_error) { pass false; }
+    PruneReport:rep = r.value;
+    if ((rep.functions != functions) || (rep.locals != locals)) { pass false; }
+    if ((blocks >= 0i32) && (rep.blocks != blocks)) { pass false; }
+    pass ((left < 0i32) || (ir.insts.count == (left => int64)));
+};
+
+func:test_what_goes = int32() never fails {
+    string:cs = "@compute @workgroup_size(1) fn cs() ";
+    string:out = "struct S { a: array<f32, 4>, n: i32, };\n@group(0) @binding(0) var<storage, read_write> o: S;\n";
+
+    // Nothing to remove: a load, a constant index and a store.
+    if (!(raw check(string_concat(out, string_concat(cs, "{ o.n = o.n; }\n")), 0i32, 0i32, 0i32, 2i32))) { pass 10i32; }
+    // A value nobody reads, with all it is computed from.
+    if (!(raw check(string_concat(out, string_concat(cs, "{ let x = sqrt(o.a[1]) * 2.0; o.n = o.n; }\n")), 0i32, 0i32, 0i32, 2i32))) { pass 11i32; }
+    // A variable that is written, also in a loop, but never read; `i` is read.
+    if (!(raw check(string_concat(out, string_concat(cs, "{ var x = 1.0; for (var i = 0; i < 4; i++) { x = o.a[2] + 1.0; } o.n = o.n; }\n")), 0i32, 1i32, 0i32, -1i32))) { pass 12i32; }
+    // One that is read by a value nobody reads, and one that feeds only itself.
+    if (!(raw check(string_concat(out, string_concat(cs, "{ var x = 1.0; let y = x + 1.0; o.n = o.n; }\n")), 0i32, 1i32, 0i32, 2i32))) { pass 13i32; }
+    // Functions nothing calls, or only another such one, or only for a value nobody reads.
+    string:f = "fn f(x: f32) -> f32 { return x * 2.0; }\nfn g(x: f32) -> f32 { return f(x) + 1.0; }\n";
+    if (!(raw check(string_concat(out, string_concat(f, string_concat(cs, "{ o.n = o.n; }\n"))), 2i32, 0i32, -1i32, 2i32)))                  { pass 14i32; }
+    if (!(raw check(string_concat(out, string_concat(f, string_concat(cs, "{ let y = g(o.a[0]); o.n = o.n; }\n"))), 2i32, 0i32, -1i32, 2i32))) { pass 15i32; }
+    if (!(raw check(string_concat(out, string_concat(f, string_concat(cs, "{ o.a[0] = f(1.0); }\n"))), 1i32, 0i32, -1i32, -1i32)))            { pass 16i32; }
+    // A call that writes memory stays, whatever becomes of its value.
+    string:w = "fn put(x: i32) -> i32 { o.n = x; return x; }\nfn twice(x: i32) -> i32 { return put(x) + put(x); }\n";
+    if (!(raw check(string_concat(out, string_concat(w, string_concat(cs, "{ let y = twice(3); }\n"))), 0i32, 0i32, 0i32, -1i32))) { pass 17i32; }
+    // So does one that may discard.
+    string:h = "fn cut(x: f32) -> f32 { if x > 0.5 { discard; } return x; }\n";
+    if (!(raw check(string_concat(h, "@fragment fn fs(@location(0) x: f32) -> @location(0) vec4<f32> { let y = cut(x); return vec4<f32>(1.0); }\n"), 0i32, 0i32, 0i32, -1i32))) { pass 19i32; }
+    // Code after a `return`.
+    if (!(raw check(string_concat(out, string_concat(cs, "{ if o.n > 0 { return; } o.n = 1; return; }\n")), 0i32, 0i32, -1i32, -1i32))) { pass 18i32; }
+    pass 0i32;
+};
+
+// Every binding stays, used or not, and so does what an entry point does to the outside.
+func:test_what_stays = int32() {
+    ShaderLimits:lim = SHADER_DEFAULT_LIMITS;
+    DiagList:dl = raw diag_list_new(64i64);
+    string:head = "struct U { k: f32, };\n@group(0) @binding(0) var<uniform> u: U;\n@group(0) @binding(1) var t: texture_2d<f32>;\n@group(0) @binding(2) var s: sampler;\nvar<push_constant> pc: U;\n";
+    string:body = "@fragment fn fs(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> { let a = u.k; let b = textureSample(t, s, uv); if uv.x > 2.0 { discard; } return vec4<f32>(1.0); }\n";
+    NpkShaderIR:ir = relay pruned_ir(string_concat(head, body), "m_refl", lim, @dl);
+    if (ir.globals.count != 4i64) { pass 30i32; }
+    if ((raw has_op(@ir, IrOp.GlobalElemLoad)) || (raw has_op(@ir, IrOp.GlobalLoad)) || (raw has_op(@ir, IrOp.BuiltinCall))) { pass 31i32; }
+    int64:b = 0i64;
+    bool:discards = false;
+    while (b < ir.blocks.count) decreases (ir.blocks.count - b) {
+        if (ir.blocks[b].term_kind == IrTermKind.TermDiscard) { discards = true; }
+        b = b +% 1i64;
+    }
+    if (!discards) { pass 32i32; }
+
+    string:acts = "struct A { a: array<atomic<u32>, 4>, };\n@group(0) @binding(0) var<storage, read_write> a: A;\n@group(0) @binding(1) var i: texture_storage_2d<rgba8unorm, write>;\n@compute @workgroup_size(1) fn cs() { let old_v = atomicAdd(&a.a[0], 1u); textureStore(i, vec2<i32>(0, 0), vec4<f32>(1.0)); workgroupBarrier(); }\n";
+    NpkShaderIR:c = relay pruned_ir(acts, "m_refl", lim, @dl);
+    if (!(raw has_op(@c, IrOp.AtomicOp))) { pass 33i32; }
+    int64:calls = 0i64;
+    int64:i = 0i64;
+    while (i < c.insts.count) decreases (c.insts.count - i) {
+        if ((c.insts[i].op == IrOp.BuiltinCall) && (c.insts[i].ty.id == TY_VOID.id)) { calls = calls +% 1i64; }
+        i = i +% 1i64;
+    }
+    if (calls != 2i64) { pass 34i32; }
+    pass 0i32;
+};
+
+// --- Files for the Script --------------------------------------------------
+
+func:write_spirv = int32(cstring[]:argv) {
+    ShaderLimits:lim = SHADER_DEFAULT_LIMITS;
+    int64:i = 2i64;
+    while ((i +% 1i64) < argv.len) decreases (argv.len - i) {
+        DiagList:dl = raw diag_list_new(64i64);
+        NpkShaderIR:ir = relay pruned_ir(relay read_file(argv[i]), "m_refl", lim, @dl);
+        ModuleLayoutPlan:plan = relay solve_module_layouts(@ir, BundleLayout.Scalar, lim, @dl);
+        List<uint32>:w = relay emit_spirv_1_6_words(@ir, @plan, lim, @dl);
+        relay write_words(argv[i +% 1i64], @w);
+        i = i +% 2i64;
+    }
+    pass 0i32;
+};
+
+func:write_kernels = int32(cstring[]:argv) {
+    ShaderLimits:lim = SHADER_DEFAULT_LIMITS;
+    int64:i = 1i64;
+    while ((i +% 5i64) < argv.len) decreases (argv.len - i) {
+        int32:status = 100i32 +% (((i -% 1i64) / 6i64) =>! int32);
+        DiagList:dl = raw diag_list_new(64i64);
+        Result<NpkShaderIR>:made = pruned_ir(relay read_file(argv[i]), raw text_of(argv[i +% 1i64]), lim, @dl);
+        if (made.is_error) { pass status; }
+        NpkShaderIR:ir = move(made.value);
+        relay write_file(argv[i +% 2i64], relay host_module(@ir, raw text_of(argv[i +% 1i64]), lim, @dl));
+        string:refl = string_concat("./", string_concat(raw text_of(argv[i +% 1i64]), ".npk"));
+        Result<string>:kernel = emit_nitpick_cpu_simd_tile_npk(@ir, raw text_of(argv[i +% 3i64]), "./q16_rt.npk", refl, lim, @dl);
+        if (kernel.is_error) { pass status; }
+        relay write_file(argv[i +% 4i64], kernel.value);
+        relay write_file(argv[i +% 5i64], "");
+        i = i +% 6i64;
+    }
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    int32:r0 = raw test_what_goes();
+    if (r0 != 0i32) { exit r0; }
+    int32:r1 = test_what_stays() ?! EShdIrInvalid;
+    if (r1 != 0i32) { exit r1; }
+    if (argv.len < 4i64) { exit 0i32; }
+    int32:r = 2i32;
+    if (string_equals(raw text_of(argv[1i64]), "spv")) { r = write_spirv(argv) ?! EShdIrInvalid; }
+    else                                               { r = write_kernels(argv) ?! EShdIrInvalid; }
+    exit r;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (EShdType)           { exit 220i32; },
+        (EShdLimit)          { exit 221i32; },
+        (EShdLayout)         { exit 222i32; },
+        (EShdIrInvalid)      { exit 223i32; },
+        (EShdRecursion)      { exit 224i32; },
+        (EShdPurity)         { exit 225i32; },
+        (EShdLoopBound)      { exit 226i32; },
+        (EShdUniformity)     { exit 227i32; },
+        (EShdImport)         { exit 228i32; },
+        (EShdLex)            { exit 229i32; },
+        (EShdParse)          { exit 230i32; },
+        (EShdUnsupported)    { exit 231i32; },
+        (EShdTargetDeferred) { exit 232i32; },
+        (EShdModuleTooLarge) { exit 233i32; },
+        (EShdCpuRange)       { exit 234i32; },
+        (CastRange)          { exit 90i32; },
+        (*)                  { exit 99i32; }
+    }
+    exit 9i32;
+};

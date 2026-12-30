@@ -1,11 +1,11 @@
-// Shared by the back ends (WP-SHD-11, WP-SHD-15, WP-SHD-34): the order in which they visit the blocks of a
+// Shared by the back ends and the pruner (WP-SHD-11, -15, -25, -34): the order in which they visit the blocks of a
 // function, and what control flow says about each block.
 //
 // Zero C/C++ dependencies, zero floating-point ops, zero recursion, zero wildx.
 mod:block_order;
 
-pub use "../contracts/ast_types.npk".*;
-pub use "../contracts/shader_ir.npk".*;
+pub use "./ast_types.npk".*;
+pub use "./shader_ir.npk".*;
 
 func:filled_i32 = List<int32>(int64:n, int32:v) never fails {
     List<int32>:out = raw list_init::<int32>(is (n > 0i64) : n : 1i64);
