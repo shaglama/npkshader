@@ -54,6 +54,11 @@ stage = "program"
 path  = "tests/wp04_lexer_wgsl"
 
 [[test]]
+name  = "wp05"
+stage = "program"
+path  = "tests/wp05_parser_ast"
+
+[[test]]
 name  = "wp33"
 stage = "program"
 path  = "tests/wp33_q16_rt"

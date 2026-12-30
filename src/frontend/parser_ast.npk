@@ -1,0 +1,3492 @@
+// PORT-SHD-03 (WP-SHD-05, AT-SHD-04 & AT-SHD-05): Non-recursive, depth-bounded (<= 64)
+// NpkSL/WGSL expression, type, statement, and declaration parser with `;`/`}` error
+// resynchronisation (up to 64 diagnostics per module), CVE-2026-40393 struct-field cap
+// (<= 128), WESL-style deterministic `@if(CONST_BOOL)` pruning, and iterative DAG-checked
+// `import` resolver over `ShaderSourceSet` (zero cyclic imports, zero filesystem I/O).
+//
+// Zero C/C++ dependencies, zero floating-point instructions, zero stack recursion, zero wildx.
+mod:parser_ast;
+
+pub use "../contracts/ast_types.npk".*;
+pub use "./lexer_wgsl.npk".*;
+
+// --- Arena-Indexed AST Contracts -------------------------------------------
+
+#[derive(Copy)]
+pub struct:AstTypeId = { int32:id; };
+#[derive(Copy)]
+pub struct:AstExprId = { int32:id; };
+#[derive(Copy)]
+pub struct:AstStmtId = { int32:id; };
+#[derive(Copy)]
+pub struct:AstDeclId = { int32:id; };
+
+pub fixed AstTypeId:NO_AST_TYPE = AstTypeId{ id: -1i32 };
+pub fixed AstExprId:NO_AST_EXPR = AstExprId{ id: -1i32 };
+pub fixed AstStmtId:NO_AST_STMT = AstStmtId{ id: -1i32 };
+pub fixed AstDeclId:NO_AST_DECL = AstDeclId{ id: -1i32 };
+
+#[derive(Copy)]
+pub enum:AstTypeKind = {
+    Invalid;
+    Scalar;           // scalar_kind
+    Vector;           // elem_type, lanes (2..4)
+    Matrix;           // elem_type (f32), cols (2..4), rows (2..4)
+    FixedArray;       // elem_type, len_expr
+    RuntimeArray;     // elem_type
+    Atomic;           // elem_type (i32/u32)
+    Texture2d;        // elem_type (f32/i32/u32)
+    StorageTexture2d; // tex_fmt
+    Sampler;
+    Named;            // mod_ident_idx (-1 if unqualified), name_ident_idx
+};
+
+#[derive(Copy)]
+pub struct:AstType = {
+    AstTypeKind:kind;
+    ScalarKind:scalar_kind;
+    int32:lanes;
+    int32:cols;
+    AstTypeId:elem_type;
+    AstExprId:len_expr;
+    StorageTexFormat:tex_fmt;
+    int32:mod_ident_idx;
+    int32:name_ident_idx;
+    SourceSpan:span;
+};
+
+#[derive(Copy)]
+pub enum:AstExprKind = {
+    Invalid;
+    BoolLit;          // bool_val
+    IntLit;           // u32_val (bit pattern of i32), is_min_mag
+    UintLit;          // u32_val
+    FloatLit;         // u32_val (exact IEEE-754 f32 bits)
+    Ident;            // mod_ident_idx (-1 if unqualified), name_ident_idx
+    Unary;            // unary_op, lhs
+    AddrOf;           // lhs (only permitted inside arrayLength(&s.member))
+    Binary;           // binary_op, lhs, rhs
+    Field;            // lhs, name_ident_idx
+    Index;            // lhs, rhs
+    Call;             // mod_ident_idx, name_ident_idx, args_start, args_count
+    TypeCtor;         // ctor_type, args_start, args_count
+};
+
+#[derive(Copy)]
+pub struct:AstExpr = {
+    AstExprKind:kind;
+    bool:bool_val;
+    uint32:u32_val;
+    bool:is_min_mag;
+    int32:mod_ident_idx;
+    int32:name_ident_idx;
+    UnaryOp:unary_op;
+    BinaryOp:binary_op;
+    AstExprId:lhs;
+    AstExprId:rhs;
+    AstTypeId:ctor_type;
+    int32:args_start;
+    int32:args_count;
+    SourceSpan:span;
+};
+
+#[derive(Copy)]
+pub enum:AstStmtKind = {
+    Invalid;
+    Empty;
+    Block;            // stmts_start, stmts_count
+    LetDecl;          // name_ident_idx, decl_type (or NO_AST_TYPE), expr (init)
+    VarDecl;          // name_ident_idx, decl_type (or NO_AST_TYPE), expr (init or NO_AST_EXPR)
+    ConstDecl;        // name_ident_idx, decl_type (or NO_AST_TYPE), expr (init)
+    ConstAssert;      // expr
+    Assign;           // assign_op, lhs, expr (rhs)
+    PhonyAssign;      // expr (rhs)
+    Inc;              // lhs
+    Dec;              // lhs
+    ExprCall;         // expr (Call)
+    If;               // expr (cond), body (then_blk), else_stmt (Block or If or NO_AST_STMT)
+    Switch;           // expr (selector), cases_start, cases_count, has_default
+    For;              // init_stmt, expr (cond), update_stmt, body, has_max_trips, max_trips_expr
+    While;            // expr (cond), body, has_max_trips, max_trips_expr
+    Loop;             // body, cont_block, break_if_expr, has_max_trips, max_trips_expr
+    Break;
+    Continue;
+    Return;           // expr (or NO_AST_EXPR)
+    Discard;
+};
+
+#[derive(Copy)]
+pub struct:AstStmt = {
+    AstStmtKind:kind;
+    int32:name_ident_idx;
+    AstTypeId:decl_type;
+    AssignOp:assign_op;
+    AstExprId:lhs;
+    AstExprId:expr;
+    AstStmtId:init_stmt;
+    AstStmtId:update_stmt;
+    AstStmtId:body;
+    AstStmtId:else_stmt;
+    AstStmtId:cont_block;
+    AstExprId:break_if_expr;
+    int32:stmts_start;
+    int32:stmts_count;
+    int32:cases_start;
+    int32:cases_count;
+    bool:has_default;
+    bool:has_max_trips;
+    AstExprId:max_trips_expr;
+    bool:has_if_cond;
+    AstExprId:if_cond_expr;
+    bool:pruned;
+    SourceSpan:span;
+};
+
+#[derive(Copy)]
+pub struct:AstSwitchCase = {
+    int32:selectors_start; // index into AstModule.expr_args
+    int32:selectors_count;
+    bool:is_default;
+    AstStmtId:body;
+    SourceSpan:span;
+};
+
+#[derive(Copy)]
+pub struct:AstAttrs = {
+    bool:has_stage;
+    ShaderStage:stage;
+    bool:has_workgroup_size;
+    AstExprId:wg_x;
+    AstExprId:wg_y;
+    AstExprId:wg_z;
+    bool:has_group;
+    AstExprId:group_expr;
+    bool:has_binding;
+    AstExprId:binding_expr;
+    bool:has_push_constant;
+    bool:has_location;
+    AstExprId:location_expr;
+    bool:has_builtin;
+    BuiltinKind:builtin;
+    bool:has_interp;
+    InterpMode:interp;
+    bool:has_blend_src;
+    AstExprId:blend_src_expr;
+    bool:has_range;
+    AstExprId:range_lo_expr;
+    AstExprId:range_hi_expr;
+    bool:has_max_trips;
+    AstExprId:max_trips_expr;
+    bool:has_if_cond;
+    AstExprId:if_cond_expr;
+    SourceSpan:span;
+};
+
+#[derive(Copy)]
+pub struct:AstStructField = {
+    int32:name_ident_idx;
+    AstTypeId:ty;
+    AstAttrs:attrs;
+    bool:pruned;
+    SourceSpan:span;
+};
+
+#[derive(Copy)]
+pub struct:AstFnParam = {
+    int32:name_ident_idx;
+    AstTypeId:ty;
+    AstAttrs:attrs;
+    SourceSpan:span;
+};
+
+#[derive(Copy)]
+pub enum:AstDeclKind = {
+    Import;
+    Const;
+    Alias;
+    ConstAssert;
+    Struct;
+    GlobalVar;
+    Func;
+};
+
+#[derive(Copy)]
+pub struct:AstDecl = {
+    AstDeclKind:kind;
+    int32:name_ident_idx;      // decl name (or -1 for Import / ConstAssert)
+    AstAttrs:attrs;
+    bool:pruned;
+    SourceSpan:span;
+
+    // Import fields (indices into AstModule.import_paths / AstModule.import_items)
+    int32:import_path_idx;     // primary module path (e.g. "math")
+    int32:import_full_idx;     // full path if `import a::b;` (e.g. "a::b"), else -1
+    int32:import_items_start;
+    int32:import_items_count;
+
+    // Const / Alias / GlobalVar fields
+    AstTypeId:ty;
+    AstExprId:expr;
+    AddressSpace:addr_space;
+
+    // Struct fields (slice into AstModule.struct_fields)
+    int32:fields_start;
+    int32:fields_count;
+
+    // Func fields (slice into AstModule.fn_params)
+    int32:params_start;
+    int32:params_count;
+    AstTypeId:ret_type;
+    AstAttrs:ret_attrs;
+    AstStmtId:body;
+};
+
+pub struct:AstModule = {
+    int32:module_idx;
+    List<string>:idents;
+    List<string>:import_paths;
+    List<int32>:import_items;
+    List<AstType>:types;
+    List<AstExpr>:exprs;
+    List<AstExprId>:expr_args;
+    List<AstStmt>:stmts;
+    List<AstStmtId>:stmt_list;
+    List<AstSwitchCase>:switch_cases;
+    List<AstStructField>:struct_fields;
+    List<AstFnParam>:fn_params;
+    List<AstDecl>:decls;
+    int32:error_count;
+};
+
+pub struct:FeatureFlag = {
+    string:name;
+    bool:enabled;
+};
+
+pub struct:ResolvedProgram = {
+    List<AstModule>:modules;
+    List<int32>:topo_order;         // indices into `modules` in dependency-first order
+    List<int32>:src_module_indices; // parallel to `modules`: index in ShaderSourceSet
+    int32:root_idx;                 // index into `modules` (-1 on root error)
+    int32:error_count;
+};
+
+// --- Pure NIKOS-Provable Grammar & Limit Helpers ---------------------------
+
+pub func:ast_depth_exceeded = bool(int32:depth, int64:max_ast_depth) pure never fails {
+    pass ((depth => int64) > max_ast_depth);
+};
+
+pub func:ast_binop_prec = int32(TokenKind:tk) pure never fails {
+    pick (tk) {
+        (TokenKind.PipePipe) { pass 1i32; },
+        (TokenKind.AmpAmp)   { pass 2i32; },
+        (TokenKind.Pipe)     { pass 3i32; },
+        (TokenKind.Caret)    { pass 4i32; },
+        (TokenKind.Amp)      { pass 5i32; },
+        (TokenKind.EqEq)     { pass 6i32; },
+        (TokenKind.BangEq)   { pass 6i32; },
+        (TokenKind.Lt)       { pass 6i32; },
+        (TokenKind.LtEq)     { pass 6i32; },
+        (TokenKind.Gt)       { pass 6i32; },
+        (TokenKind.GtEq)     { pass 6i32; },
+        (TokenKind.Shl)      { pass 7i32; },
+        (TokenKind.Shr)      { pass 7i32; },
+        (TokenKind.Plus)     { pass 8i32; },
+        (TokenKind.Minus)    { pass 8i32; },
+        (TokenKind.Star)     { pass 9i32; },
+        (TokenKind.Slash)    { pass 9i32; },
+        (TokenKind.Percent)  { pass 9i32; },
+        (*)                  { pass 0i32; }
+    }
+};
+
+pub func:ast_tok_to_binop = BinaryOp(TokenKind:tk) pure never fails {
+    pick (tk) {
+        (TokenKind.PipePipe) { pass BinaryOp.LogOr; },
+        (TokenKind.AmpAmp)   { pass BinaryOp.LogAnd; },
+        (TokenKind.Pipe)     { pass BinaryOp.BitOr; },
+        (TokenKind.Caret)    { pass BinaryOp.BitXor; },
+        (TokenKind.Amp)      { pass BinaryOp.BitAnd; },
+        (TokenKind.EqEq)     { pass BinaryOp.Eq; },
+        (TokenKind.BangEq)   { pass BinaryOp.Ne; },
+        (TokenKind.Lt)       { pass BinaryOp.Lt; },
+        (TokenKind.LtEq)     { pass BinaryOp.Le; },
+        (TokenKind.Gt)       { pass BinaryOp.Gt; },
+        (TokenKind.GtEq)     { pass BinaryOp.Ge; },
+        (TokenKind.Shl)      { pass BinaryOp.Shl; },
+        (TokenKind.Shr)      { pass BinaryOp.Shr; },
+        (TokenKind.Plus)     { pass BinaryOp.Add; },
+        (TokenKind.Minus)    { pass BinaryOp.Sub; },
+        (TokenKind.Star)     { pass BinaryOp.Mul; },
+        (TokenKind.Slash)    { pass BinaryOp.Div; },
+        (TokenKind.Percent)  { pass BinaryOp.Mod; },
+        (*)                  { pass BinaryOp.Add; }
+    }
+};
+
+pub func:ast_is_cmp_binop = bool(BinaryOp:op) pure never fails {
+    pick (op) {
+        (BinaryOp.Eq) { pass true; },
+        (BinaryOp.Ne) { pass true; },
+        (BinaryOp.Lt) { pass true; },
+        (BinaryOp.Le) { pass true; },
+        (BinaryOp.Gt) { pass true; },
+        (BinaryOp.Ge) { pass true; },
+        (*)           { pass false; }
+    }
+};
+
+pub func:ast_tok_is_assign = bool(TokenKind:tk) pure never fails {
+    pick (tk) {
+        (TokenKind.Eq)        { pass true; },
+        (TokenKind.PlusEq)    { pass true; },
+        (TokenKind.MinusEq)   { pass true; },
+        (TokenKind.StarEq)    { pass true; },
+        (TokenKind.SlashEq)   { pass true; },
+        (TokenKind.PercentEq) { pass true; },
+        (TokenKind.AmpEq)     { pass true; },
+        (TokenKind.PipeEq)    { pass true; },
+        (TokenKind.CaretEq)   { pass true; },
+        (TokenKind.ShlEq)     { pass true; },
+        (TokenKind.ShrEq)     { pass true; },
+        (*)                   { pass false; }
+    }
+};
+
+pub func:ast_tok_to_assign_op = AssignOp(TokenKind:tk) pure never fails {
+    pick (tk) {
+        (TokenKind.Eq)        { pass AssignOp.Assign; },
+        (TokenKind.PlusEq)    { pass AssignOp.AddAssign; },
+        (TokenKind.MinusEq)   { pass AssignOp.SubAssign; },
+        (TokenKind.StarEq)    { pass AssignOp.MulAssign; },
+        (TokenKind.SlashEq)   { pass AssignOp.DivAssign; },
+        (TokenKind.PercentEq) { pass AssignOp.ModAssign; },
+        (TokenKind.AmpEq)     { pass AssignOp.AndAssign; },
+        (TokenKind.PipeEq)    { pass AssignOp.OrAssign; },
+        (TokenKind.CaretEq)   { pass AssignOp.XorAssign; },
+        (TokenKind.ShlEq)     { pass AssignOp.ShlAssign; },
+        (TokenKind.ShrEq)     { pass AssignOp.ShrAssign; },
+        (*)                   { pass AssignOp.Assign; }
+    }
+};
+
+pub func:ast_ident_text = string(AstModule->:m, int32:idx) never fails {
+    int64:i = idx => int64;
+    if ((i < 0i64) || (i >= m.idents.count)) { pass ""; }
+    pass string_concat(m.idents[i], "");
+};
+
+func:empty_attrs = AstAttrs(SourceSpan:sp) pure never fails {
+    pass AstAttrs{
+        has_stage: false, stage: ShaderStage.Vertex,
+        has_workgroup_size: false, wg_x: NO_AST_EXPR, wg_y: NO_AST_EXPR, wg_z: NO_AST_EXPR,
+        has_group: false, group_expr: NO_AST_EXPR,
+        has_binding: false, binding_expr: NO_AST_EXPR,
+        has_push_constant: false,
+        has_location: false, location_expr: NO_AST_EXPR,
+        has_builtin: false, builtin: BuiltinKind.None,
+        has_interp: false, interp: InterpMode.Perspective,
+        has_blend_src: false, blend_src_expr: NO_AST_EXPR,
+        has_range: false, range_lo_expr: NO_AST_EXPR, range_hi_expr: NO_AST_EXPR,
+        has_max_trips: false, max_trips_expr: NO_AST_EXPR,
+        has_if_cond: false, if_cond_expr: NO_AST_EXPR,
+        span: sp
+    };
+};
+
+// --- Keyword/Name Classifiers for Types, Builtins & Unsupported Constructs -
+
+func:lookup_builtin_kind = BuiltinKind(string:nm) never fails {
+    if (string_equals(nm, "position"))               { pass BuiltinKind.Position; }
+    if (string_equals(nm, "vertex_index"))           { pass BuiltinKind.VertexIndex; }
+    if (string_equals(nm, "instance_index"))         { pass BuiltinKind.InstanceIndex; }
+    if (string_equals(nm, "front_facing"))           { pass BuiltinKind.FrontFacing; }
+    if (string_equals(nm, "frag_depth"))             { pass BuiltinKind.FragDepth; }
+    if (string_equals(nm, "global_invocation_id"))   { pass BuiltinKind.GlobalInvocationId; }
+    if (string_equals(nm, "local_invocation_id"))    { pass BuiltinKind.LocalInvocationId; }
+    if (string_equals(nm, "local_invocation_index")) { pass BuiltinKind.LocalInvocationIndex; }
+    if (string_equals(nm, "workgroup_id"))           { pass BuiltinKind.WorkgroupId; }
+    if (string_equals(nm, "num_workgroups"))         { pass BuiltinKind.NumWorkgroups; }
+    pass BuiltinKind.None;
+};
+
+func:is_unsupported_type_ident = bool(string:nm) never fails {
+    if (string_equals(nm, "f16") || string_equals(nm, "ptr")
+        || string_equals(nm, "vec2h") || string_equals(nm, "vec3h") || string_equals(nm, "vec4h")
+        || string_equals(nm, "mat2x2h") || string_equals(nm, "mat2x3h") || string_equals(nm, "mat2x4h")
+        || string_equals(nm, "mat3x2h") || string_equals(nm, "mat3x3h") || string_equals(nm, "mat3x4h")
+        || string_equals(nm, "mat4x2h") || string_equals(nm, "mat4x3h") || string_equals(nm, "mat4x4h")
+        || string_equals(nm, "sampler_comparison") || string_equals(nm, "binding_array")
+        || string_equals(nm, "texture_1d") || string_equals(nm, "texture_3d")
+        || string_equals(nm, "texture_cube") || string_equals(nm, "texture_2d_array")
+        || string_equals(nm, "texture_cube_array") || string_equals(nm, "texture_multisampled_2d")
+        || string_equals(nm, "texture_depth_2d") || string_equals(nm, "texture_depth_2d_array")
+        || string_equals(nm, "texture_depth_cube") || string_equals(nm, "texture_depth_cube_array")
+        || string_equals(nm, "texture_depth_multisampled_2d") || string_equals(nm, "texture_external")
+        || string_equals(nm, "texture_storage_1d") || string_equals(nm, "texture_storage_2d_array")
+        || string_equals(nm, "texture_storage_3d")) {
+        pass true;
+    }
+    pass false;
+};
+
+// Returns matrix dim code = cols*10 + rows (22..44) for matCxR, else 0.
+func:mat_template_dims = int32(string:nm) never fails {
+    if (nm.len != 6i64) { pass 0i32; }
+    if (string_equals(nm, "mat2x2")) { pass 22i32; }
+    if (string_equals(nm, "mat2x3")) { pass 23i32; }
+    if (string_equals(nm, "mat2x4")) { pass 24i32; }
+    if (string_equals(nm, "mat3x2")) { pass 32i32; }
+    if (string_equals(nm, "mat3x3")) { pass 33i32; }
+    if (string_equals(nm, "mat3x4")) { pass 34i32; }
+    if (string_equals(nm, "mat4x2")) { pass 42i32; }
+    if (string_equals(nm, "mat4x3")) { pass 43i32; }
+    if (string_equals(nm, "mat4x4")) { pass 44i32; }
+    pass 0i32;
+};
+
+// Returns matrix dim code = cols*10 + rows for WGSL matCxRf shorthand, else 0.
+func:mat_short_f32_dims = int32(string:nm) never fails {
+    if (nm.len != 7i64) { pass 0i32; }
+    if (string_equals(nm, "mat2x2f")) { pass 22i32; }
+    if (string_equals(nm, "mat2x3f")) { pass 23i32; }
+    if (string_equals(nm, "mat2x4f")) { pass 24i32; }
+    if (string_equals(nm, "mat3x2f")) { pass 32i32; }
+    if (string_equals(nm, "mat3x3f")) { pass 33i32; }
+    if (string_equals(nm, "mat3x4f")) { pass 34i32; }
+    if (string_equals(nm, "mat4x2f")) { pass 42i32; }
+    if (string_equals(nm, "mat4x3f")) { pass 43i32; }
+    if (string_equals(nm, "mat4x4f")) { pass 44i32; }
+    pass 0i32;
+};
+
+func:vec_template_lanes = int32(string:nm) never fails {
+    if (string_equals(nm, "vec2")) { pass 2i32; }
+    if (string_equals(nm, "vec3")) { pass 3i32; }
+    if (string_equals(nm, "vec4")) { pass 4i32; }
+    pass 0i32;
+};
+
+// Returns true iff identifier can begin a `<...>` type-constructor in expression position.
+func:is_expr_template_ctor_name = bool(string:nm) never fails {
+    if ((raw vec_template_lanes(nm)) > 0i32) { pass true; }
+    if ((raw mat_template_dims(nm)) > 0i32)  { pass true; }
+    if (string_equals(nm, "array"))          { pass true; }
+    pass false;
+};
+
+func:lookup_storage_tex_fmt = int32(string:nm) never fails {
+    if (string_equals(nm, "rgba8unorm"))  { pass 1i32; }
+    if (string_equals(nm, "rgba16float")) { pass 2i32; }
+    if (string_equals(nm, "r32float"))    { pass 3i32; }
+    if (string_equals(nm, "r32uint"))     { pass 4i32; }
+    pass 0i32;
+};
+
+func:storage_tex_fmt_from_code = StorageTexFormat(int32:code) pure never fails {
+    if (code == 1i32) { pass StorageTexFormat.Rgba8Unorm; }
+    if (code == 2i32) { pass StorageTexFormat.Rgba16Float; }
+    if (code == 3i32) { pass StorageTexFormat.R32Float; }
+    pass StorageTexFormat.R32Uint;
+};
+
+// --- Parser Cursor & Arena Mutators ----------------------------------------
+
+struct:Parser = {
+    int64:pos;
+    int32:pending_gt;       // >0 when a `>>` token was split to close nested `<...>`
+    int32:module_idx;
+    ShaderLimits:lim;
+    bool:seen_push_const;
+    bool:node_cap_reported;
+    AstModule:ast;
+};
+
+func:tok_at = Token(TokenStream->:ts, int64:idx) never fails {
+    int64:n = ts.tokens.count;
+    if (n <= 0i64) {
+        pass Token{
+            kind: TokenKind.Eof, span: NO_SPAN, ident_idx: -1i32,
+            val_u32: 0u32, is_i32_min_mag: false, has_suffix: false
+        };
+    }
+    if (idx < 0i64) { pass ts.tokens[0i64]; }
+    if (idx >= n)   { pass ts.tokens[n -% 1i64]; }
+    pass ts.tokens[idx];
+};
+
+func:cur_tok = Token(Parser->:ps, TokenStream->:ts) never fails {
+    Token:t = raw tok_at(ts, ps.pos);
+    if (ps.pending_gt > 0i32) {
+        pass Token{
+            kind: TokenKind.Gt, span: t.span, ident_idx: -1i32,
+            val_u32: 0u32, is_i32_min_mag: false, has_suffix: false
+        };
+    }
+    pass t;
+};
+
+func:peek_kind = TokenKind(Parser->:ps, TokenStream->:ts) never fails {
+    if (ps.pending_gt > 0i32) { pass TokenKind.Gt; }
+    pass (raw tok_at(ts, ps.pos)).kind;
+};
+
+func:peek_next_kind = TokenKind(Parser->:ps, TokenStream->:ts) never fails {
+    if (ps.pending_gt > 1i32) { pass TokenKind.Gt; }
+    if (ps.pending_gt == 1i32) { pass (raw tok_at(ts, ps.pos)).kind; }
+    pass (raw tok_at(ts, ps.pos +% 1i64)).kind;
+};
+
+func:advance = Token(Parser->:ps, TokenStream->:ts) never fails {
+    if (ps.pending_gt > 0i32) {
+        ps.pending_gt = ps.pending_gt -% 1i32;
+        Token:pt = raw tok_at(ts, ps.pos);
+        pass Token{
+            kind: TokenKind.Gt, span: pt.span, ident_idx: -1i32,
+            val_u32: 0u32, is_i32_min_mag: false, has_suffix: false
+        };
+    }
+    Token:t = raw tok_at(ts, ps.pos);
+    if ((t.kind != TokenKind.Eof) && ((ps.pos +% 1i64) < ts.tokens.count)) {
+        ps.pos = ps.pos +% 1i64;
+    }
+    pass t;
+};
+
+func:bump = NIL(Parser->:ps, TokenStream->:ts) never fails {
+    discard(raw advance(ps, ts));
+    pass NIL;
+};
+
+// Consumes one '>' closing a template argument list, splitting '>>' if necessary.
+func:consume_template_gt = bool(Parser->:ps, TokenStream->:ts) never fails {
+    if (ps.pending_gt > 0i32) {
+        ps.pending_gt = ps.pending_gt -% 1i32;
+        pass true;
+    }
+    TokenKind:k = raw peek_kind(ps, ts);
+    if (k == TokenKind.Gt) {
+        drop bump(ps, ts);
+        pass true;
+    }
+    if (k == TokenKind.Shr) {
+        drop bump(ps, ts);
+        ps.pending_gt = ps.pending_gt +% 1i32;
+        pass true;
+    }
+    pass false;
+};
+
+func:tok_ident_str = string(TokenStream->:ts, int32:ident_idx) never fails {
+    int64:i = ident_idx => int64;
+    if ((i < 0i64) || (i >= ts.idents.count)) { pass ""; }
+    pass string_concat(ts.idents[i], "");
+};
+
+func:parse_err = NIL(
+    Parser->:ps, DiagList->:diags, DiagCode:code, SourceSpan:sp, string:msg
+) never fails {
+    ps.ast.error_count = ps.ast.error_count +% 1i32;
+    drop diag_push(diags, DiagSeverity.Error, code, sp, msg);
+    pass NIL;
+};
+
+func:total_ast_nodes = int64(Parser->:ps) never fails {
+    pass (ps.ast.types.count +% ps.ast.exprs.count +% ps.ast.stmts.count +% ps.ast.decls.count);
+};
+
+func:add_type = AstTypeId(Parser->:ps, DiagList->:diags, AstType:ty) never fails {
+    if ((raw total_ast_nodes(ps)) >= ps.lim.max_ir_nodes) {
+        if (!ps.node_cap_reported) {
+            ps.node_cap_reported = true;
+            drop parse_err(ps, diags, DiagCode.EShdLimit, ty.span, "AST node count exceeds max_ir_nodes limit");
+        }
+        pass NO_AST_TYPE;
+    }
+    int32:id = ps.ast.types.count =>! int32;
+    drop list_push(@ps.ast.types, ty);
+    pass AstTypeId{ id: id };
+};
+
+func:add_expr = AstExprId(Parser->:ps, DiagList->:diags, AstExpr:ex) never fails {
+    if ((raw total_ast_nodes(ps)) >= ps.lim.max_ir_nodes) {
+        if (!ps.node_cap_reported) {
+            ps.node_cap_reported = true;
+            drop parse_err(ps, diags, DiagCode.EShdLimit, ex.span, "AST node count exceeds max_ir_nodes limit");
+        }
+        pass NO_AST_EXPR;
+    }
+    int32:id = ps.ast.exprs.count =>! int32;
+    drop list_push(@ps.ast.exprs, ex);
+    pass AstExprId{ id: id };
+};
+
+func:add_stmt = AstStmtId(Parser->:ps, DiagList->:diags, AstStmt:st) never fails {
+    if ((raw total_ast_nodes(ps)) >= ps.lim.max_ir_nodes) {
+        if (!ps.node_cap_reported) {
+            ps.node_cap_reported = true;
+            drop parse_err(ps, diags, DiagCode.EShdLimit, st.span, "AST node count exceeds max_ir_nodes limit");
+        }
+        pass NO_AST_STMT;
+    }
+    int32:id = ps.ast.stmts.count =>! int32;
+    drop list_push(@ps.ast.stmts, st);
+    pass AstStmtId{ id: id };
+};
+
+func:make_invalid_expr = AstExprId(Parser->:ps, DiagList->:diags, SourceSpan:sp) never fails {
+    pass raw add_expr(ps, diags, AstExpr{
+        kind: AstExprKind.Invalid, bool_val: false, u32_val: 0u32, is_min_mag: false,
+        mod_ident_idx: -1i32, name_ident_idx: -1i32,
+        unary_op: UnaryOp.Neg, binary_op: BinaryOp.Add,
+        lhs: NO_AST_EXPR, rhs: NO_AST_EXPR, ctor_type: NO_AST_TYPE,
+        args_start: 0i32, args_count: 0i32, span: sp
+    });
+};
+
+func:make_invalid_type = AstTypeId(Parser->:ps, DiagList->:diags, SourceSpan:sp) never fails {
+    pass raw add_type(ps, diags, AstType{
+        kind: AstTypeKind.Invalid, scalar_kind: ScalarKind.Bool, lanes: 0i32, cols: 0i32,
+        elem_type: NO_AST_TYPE, len_expr: NO_AST_EXPR,
+        tex_fmt: StorageTexFormat.Rgba8Unorm,
+        mod_ident_idx: -1i32, name_ident_idx: -1i32, span: sp
+    });
+};
+
+func:make_scalar_ast_type = AstTypeId(
+    Parser->:ps, DiagList->:diags, ScalarKind:sk, SourceSpan:sp
+) never fails {
+    pass raw add_type(ps, diags, AstType{
+        kind: AstTypeKind.Scalar, scalar_kind: sk, lanes: 1i32, cols: 1i32,
+        elem_type: NO_AST_TYPE, len_expr: NO_AST_EXPR,
+        tex_fmt: StorageTexFormat.Rgba8Unorm,
+        mod_ident_idx: -1i32, name_ident_idx: -1i32, span: sp
+    });
+};
+
+func:empty_stmt = AstStmt(AstStmtKind:k, SourceSpan:sp) pure never fails {
+    pass AstStmt{
+        kind: k, name_ident_idx: -1i32, decl_type: NO_AST_TYPE,
+        assign_op: AssignOp.Assign, lhs: NO_AST_EXPR, expr: NO_AST_EXPR,
+        init_stmt: NO_AST_STMT, update_stmt: NO_AST_STMT, body: NO_AST_STMT,
+        else_stmt: NO_AST_STMT, cont_block: NO_AST_STMT, break_if_expr: NO_AST_EXPR,
+        stmts_start: 0i32, stmts_count: 0i32, cases_start: 0i32, cases_count: 0i32,
+        has_default: false, has_max_trips: false, max_trips_expr: NO_AST_EXPR,
+        has_if_cond: false, if_cond_expr: NO_AST_EXPR, pruned: false, span: sp
+    };
+};
+
+// Resynchronises inside a statement block: stops after `;`, or BEFORE `}` / `Eof`.
+func:sync_to_stmt = NIL(Parser->:ps, TokenStream->:ts) never fails {
+    ps.pending_gt = 0i32;
+    int64:fuel = ts.tokens.count +% 4i64;
+    while (fuel > 0i64) decreases fuel {
+        fuel = fuel -% 1i64;
+        TokenKind:k = raw peek_kind(ps, ts);
+        if ((k == TokenKind.Eof) || (k == TokenKind.RBrace)) { break; }
+        if (k == TokenKind.Semi) {
+            drop bump(ps, ts);
+            break;
+        }
+        drop bump(ps, ts);
+    }
+    pass NIL;
+};
+
+func:is_top_level_starter = bool(TokenKind:k) pure never fails {
+    pick (k) {
+        (TokenKind.KwImport)          { pass true; },
+        (TokenKind.KwConst)           { pass true; },
+        (TokenKind.KwAlias)           { pass true; },
+        (TokenKind.KwConstAssert)     { pass true; },
+        (TokenKind.KwStruct)          { pass true; },
+        (TokenKind.KwVar)             { pass true; },
+        (TokenKind.KwFn)              { pass true; },
+        (TokenKind.AttrVertex)        { pass true; },
+        (TokenKind.AttrFragment)      { pass true; },
+        (TokenKind.AttrCompute)       { pass true; },
+        (TokenKind.AttrGuiFragment)   { pass true; },
+        (TokenKind.AttrGroup)         { pass true; },
+        (TokenKind.AttrBinding)       { pass true; },
+        (TokenKind.AttrPushConstant)  { pass true; },
+        (TokenKind.AttrWorkgroupSize) { pass true; },
+        (TokenKind.AttrIf)            { pass true; },
+        (*)                           { pass false; }
+    }
+};
+
+// Resynchronises at top level: consumes `;` or `}`, or stops before next top-level starter.
+func:sync_to_top_level = NIL(Parser->:ps, TokenStream->:ts) never fails {
+    ps.pending_gt = 0i32;
+    int64:fuel = ts.tokens.count +% 4i64;
+    bool:moved = false;
+    while (fuel > 0i64) decreases fuel {
+        fuel = fuel -% 1i64;
+        TokenKind:k = raw peek_kind(ps, ts);
+        if (k == TokenKind.Eof) { break; }
+        if ((k == TokenKind.Semi) || (k == TokenKind.RBrace)) {
+            drop bump(ps, ts);
+            break;
+        }
+        if (moved && (raw is_top_level_starter(k))) { break; }
+        drop bump(ps, ts);
+        moved = true;
+    }
+    pass NIL;
+};
+
+// --- Unified Non-Recursive Iterative Expression & Type Parser --------------
+// Strictly zero recursion (direct or mutual): types like `array<vec4<f32>, 2 + 2>`
+// and expressions like `array<f32, 4>(1.0, 2.0, 3.0, 4.0)` run on ONE explicit frame stack
+// bounded by `ps.lim.max_ast_depth` (64).
+
+#[derive(Copy)]
+enum:EtFrameKind = {
+    RootExpr;
+    RootType;
+    Paren;
+    Unary;            // unary_op / is_addr_of
+    BinaryRhs;        // binary_op, lhs, saved_min_prec
+    Index;            // lhs (base)
+    CallArg;          // is_ctor, mod_idx, name_idx, ctor_type, arg_base, allow_addr_of
+    TypeCtorHead;     // waiting for AstTypeId before `(`
+    TypeArg;          // type_ctor_kind: 1=vec, 2=mat, 3=array, 4=atomic, 5=tex2d
+    ArrayLen;         // waiting for length expr after `array<T,`
+};
+
+#[derive(Copy)]
+struct:EtFrame = {
+    EtFrameKind:kind;
+    int32:depth;
+    int32:saved_min_prec;
+    bool:saved_stop_gt;
+    int32:op_prec;
+    UnaryOp:unary_op;
+    bool:is_addr_of;
+    BinaryOp:binary_op;
+    AstExprId:lhs;
+    bool:is_ctor;
+    int32:mod_idx;
+    int32:name_idx;
+    AstTypeId:ctor_type;
+    int64:arg_base;
+    bool:allow_addr_of;
+    int32:type_ctor_kind;
+    int32:type_lanes;
+    int32:type_cols;
+    AstTypeId:elem_type;
+    SourceSpan:span;
+};
+
+#[derive(Copy)]
+struct:EtResult = {
+    AstExprId:expr_id;
+    AstTypeId:type_id;
+};
+
+func:make_et_frame = EtFrame(EtFrameKind:k, int32:depth, SourceSpan:sp) pure never fails {
+    pass EtFrame{
+        kind: k, depth: depth, saved_min_prec: 1i32, saved_stop_gt: false, op_prec: 0i32,
+        unary_op: UnaryOp.Neg, is_addr_of: false, binary_op: BinaryOp.Add,
+        lhs: NO_AST_EXPR, is_ctor: false, mod_idx: -1i32, name_idx: -1i32,
+        ctor_type: NO_AST_TYPE, arg_base: 0i64, allow_addr_of: false,
+        type_ctor_kind: 0i32, type_lanes: 0i32, type_cols: 0i32,
+        elem_type: NO_AST_TYPE, span: sp
+    };
+};
+
+// State codes for the unified iterative machine:
+// 0 = WANT_EXPR, 1 = WANT_TYPE, 2 = HAVE_EXPR, 3 = HAVE_TYPE, 4 = DONE
+func:parse_expr_or_type = EtResult(
+    Parser->:ps, TokenStream->:ts, DiagList->:diags, int32:base_depth, bool:start_in_type
+) never fails {
+    List<EtFrame>:frames = raw list_init::<EtFrame>(32i64);
+    int64:fsp = 0i64;
+    List<AstExprId>:arg_stack = raw list_init::<AstExprId>(16i64);
+    int64:asp = 0i64;
+
+    SourceSpan:start_sp = (raw cur_tok(ps, ts)).span;
+    EtFrame:root_f = raw make_et_frame(
+        is (start_in_type) : EtFrameKind.RootType : EtFrameKind.RootExpr,
+        base_depth, start_sp
+    );
+    drop list_push(@frames, root_f);
+    fsp = 1i64;
+
+    int32:state = is (start_in_type) : 1i32 : 0i32;
+    int32:cur_min_prec = 1i32;
+    bool:cur_stop_gt = false;
+    int32:cur_depth = base_depth;
+    AstExprId:cur_expr = NO_AST_EXPR;
+    AstTypeId:cur_type = NO_AST_TYPE;
+
+    // Guaranteed linear termination measure over token count.
+    int64:fuel = (ts.tokens.count *% 16i64) +% 1024i64;
+
+    while ((state != 4i32) && (fuel > 0i64)) decreases fuel {
+        fuel = fuel -% 1i64;
+
+        // -------------------------------------------------------------------
+        // STATE 0: WANT_EXPR (prefix unary / primary atom / type ctor)
+        // -------------------------------------------------------------------
+        if (state == 0i32) {
+            Token:t = raw cur_tok(ps, ts);
+            TokenKind:k = t.kind;
+
+            // Prefix unary operators: '-', '!', '~', and '&' (only in arrayLength(&...))
+            if ((k == TokenKind.Minus) || (k == TokenKind.Bang) || (k == TokenKind.Tilde)
+                || (k == TokenKind.Amp) || (k == TokenKind.Star)) {
+                int32:next_d = cur_depth +% 1i32;
+                if (raw ast_depth_exceeded(next_d, ps.lim.max_ast_depth)) {
+                    drop parse_err(ps, diags, DiagCode.EShdLimit, t.span, "AST nesting depth exceeds max_ast_depth (64)");
+                    drop bump(ps, ts);
+                    cur_expr = raw make_invalid_expr(ps, diags, t.span);
+                    state = 2i32;
+                    continue;
+                }
+                if (k == TokenKind.Star) {
+                    drop parse_err(ps, diags, DiagCode.EShdUnsupported, t.span, "pointer dereference ('*') is forbidden in NpkSL v1");
+                    drop bump(ps, ts);
+                    cur_expr = raw make_invalid_expr(ps, diags, t.span);
+                    state = 2i32;
+                    continue;
+                }
+                if (k == TokenKind.Amp) {
+                    bool:ok_addr = false;
+                    if (fsp > 0i64) {
+                        EtFrame:top = frames[fsp -% 1i64];
+                        if ((top.kind == EtFrameKind.CallArg) && top.allow_addr_of && (asp == top.arg_base)) {
+                            ok_addr = true;
+                        }
+                    }
+                    drop bump(ps, ts);
+                    if (!ok_addr) {
+                        drop parse_err(ps, diags, DiagCode.EShdUnsupported, t.span, "address-of ('&') is only permitted in arrayLength(&s.member)");
+                        cur_expr = raw make_invalid_expr(ps, diags, t.span);
+                        state = 2i32;
+                        continue;
+                    }
+                    EtFrame:uf = raw make_et_frame(EtFrameKind.Unary, cur_depth, t.span);
+                    uf.saved_min_prec = cur_min_prec;
+                    uf.saved_stop_gt = cur_stop_gt;
+                    uf.is_addr_of = true;
+                    if (fsp < frames.count) { frames[fsp] = uf; } else { drop list_push(@frames, uf); }
+                    fsp = fsp +% 1i64;
+                    cur_depth = next_d;
+                    cur_min_prec = 10i32;
+                    continue;
+                }
+                drop bump(ps, ts);
+                EtFrame:uf = raw make_et_frame(EtFrameKind.Unary, cur_depth, t.span);
+                uf.saved_min_prec = cur_min_prec;
+                uf.saved_stop_gt = cur_stop_gt;
+                if (k == TokenKind.Minus) { uf.unary_op = UnaryOp.Neg; }
+                else if (k == TokenKind.Bang) { uf.unary_op = UnaryOp.Not; }
+                else { uf.unary_op = UnaryOp.BitNot; }
+                if (fsp < frames.count) { frames[fsp] = uf; } else { drop list_push(@frames, uf); }
+                fsp = fsp +% 1i64;
+                cur_depth = next_d;
+                cur_min_prec = 10i32;
+                continue;
+            }
+
+            // Parenthesised sub-expression `( expr )`
+            if (k == TokenKind.LParen) {
+                int32:next_d = cur_depth +% 1i32;
+                if (raw ast_depth_exceeded(next_d, ps.lim.max_ast_depth)) {
+                    drop parse_err(ps, diags, DiagCode.EShdLimit, t.span, "AST nesting depth exceeds max_ast_depth (64)");
+                    drop bump(ps, ts);
+                    cur_expr = raw make_invalid_expr(ps, diags, t.span);
+                    state = 2i32;
+                    continue;
+                }
+                drop bump(ps, ts);
+                EtFrame:pf = raw make_et_frame(EtFrameKind.Paren, cur_depth, t.span);
+                pf.saved_min_prec = cur_min_prec;
+                pf.saved_stop_gt = cur_stop_gt;
+                if (fsp < frames.count) { frames[fsp] = pf; } else { drop list_push(@frames, pf); }
+                fsp = fsp +% 1i64;
+                cur_depth = next_d;
+                cur_min_prec = 1i32;
+                cur_stop_gt = false;
+                continue;
+            }
+
+            // Literals: bool, i32, u32, f32
+            if ((k == TokenKind.KwTrue) || (k == TokenKind.KwFalse)) {
+                drop bump(ps, ts);
+                cur_expr = raw add_expr(ps, diags, AstExpr{
+                    kind: AstExprKind.BoolLit, bool_val: (k == TokenKind.KwTrue),
+                    u32_val: 0u32, is_min_mag: false, mod_ident_idx: -1i32, name_ident_idx: -1i32,
+                    unary_op: UnaryOp.Neg, binary_op: BinaryOp.Add,
+                    lhs: NO_AST_EXPR, rhs: NO_AST_EXPR, ctor_type: NO_AST_TYPE,
+                    args_start: 0i32, args_count: 0i32, span: t.span
+                });
+                state = 2i32;
+                continue;
+            }
+            if (k == TokenKind.IntLit) {
+                drop bump(ps, ts);
+                cur_expr = raw add_expr(ps, diags, AstExpr{
+                    kind: AstExprKind.IntLit, bool_val: false,
+                    u32_val: t.val_u32, is_min_mag: t.is_i32_min_mag,
+                    mod_ident_idx: -1i32, name_ident_idx: -1i32,
+                    unary_op: UnaryOp.Neg, binary_op: BinaryOp.Add,
+                    lhs: NO_AST_EXPR, rhs: NO_AST_EXPR, ctor_type: NO_AST_TYPE,
+                    args_start: 0i32, args_count: 0i32, span: t.span
+                });
+                state = 2i32;
+                continue;
+            }
+            if (k == TokenKind.UintLit) {
+                drop bump(ps, ts);
+                cur_expr = raw add_expr(ps, diags, AstExpr{
+                    kind: AstExprKind.UintLit, bool_val: false,
+                    u32_val: t.val_u32, is_min_mag: false,
+                    mod_ident_idx: -1i32, name_ident_idx: -1i32,
+                    unary_op: UnaryOp.Neg, binary_op: BinaryOp.Add,
+                    lhs: NO_AST_EXPR, rhs: NO_AST_EXPR, ctor_type: NO_AST_TYPE,
+                    args_start: 0i32, args_count: 0i32, span: t.span
+                });
+                state = 2i32;
+                continue;
+            }
+            if (k == TokenKind.FloatLit) {
+                drop bump(ps, ts);
+                cur_expr = raw add_expr(ps, diags, AstExpr{
+                    kind: AstExprKind.FloatLit, bool_val: false,
+                    u32_val: t.val_u32, is_min_mag: false,
+                    mod_ident_idx: -1i32, name_ident_idx: -1i32,
+                    unary_op: UnaryOp.Neg, binary_op: BinaryOp.Add,
+                    lhs: NO_AST_EXPR, rhs: NO_AST_EXPR, ctor_type: NO_AST_TYPE,
+                    args_start: 0i32, args_count: 0i32, span: t.span
+                });
+                state = 2i32;
+                continue;
+            }
+
+            // Identifier, qualified `mod::ident`, call `ident(...)`, or template ctor `vec3<f32>(...)`
+            if (k == TokenKind.Ident) {
+                string:nm = raw tok_ident_str(ts, t.ident_idx);
+                TokenKind:nk = raw peek_next_kind(ps, ts);
+
+                // Reject `bitcast<T>(...)` explicitly as EShdUnsupported
+                if (string_equals(nm, "bitcast") && (nk == TokenKind.Lt)) {
+                    drop parse_err(ps, diags, DiagCode.EShdUnsupported, t.span, "bitcast is not supported in NpkSL v1");
+                    drop bump(ps, ts);
+                    cur_expr = raw make_invalid_expr(ps, diags, t.span);
+                    state = 2i32;
+                    continue;
+                }
+
+                // Parameterized type constructor: `vec2<T>(...)`, `mat4x4<f32>(...)`, `array<T, N>(...)`
+                if ((nk == TokenKind.Lt) && (raw is_expr_template_ctor_name(nm))) {
+                    int32:next_d = cur_depth +% 1i32;
+                    if (raw ast_depth_exceeded(next_d, ps.lim.max_ast_depth)) {
+                        drop parse_err(ps, diags, DiagCode.EShdLimit, t.span, "AST nesting depth exceeds max_ast_depth (64)");
+                        drop bump(ps, ts);
+                        cur_expr = raw make_invalid_expr(ps, diags, t.span);
+                        state = 2i32;
+                        continue;
+                    }
+                    EtFrame:cf = raw make_et_frame(EtFrameKind.TypeCtorHead, cur_depth, t.span);
+                    cf.saved_min_prec = cur_min_prec;
+                    cf.saved_stop_gt = cur_stop_gt;
+                    if (fsp < frames.count) { frames[fsp] = cf; } else { drop list_push(@frames, cf); }
+                    fsp = fsp +% 1i64;
+                    cur_depth = next_d;
+                    state = 1i32; // WANT_TYPE
+                    continue;
+                }
+
+                // Consume identifier (and optional `::name` module qualification)
+                drop bump(ps, ts);
+                int32:mod_id = -1i32;
+                int32:sym_id = t.ident_idx;
+                if ((raw peek_kind(ps, ts)) == TokenKind.ColonColon) {
+                    drop bump(ps, ts);
+                    Token:st = raw cur_tok(ps, ts);
+                    if (st.kind == TokenKind.Ident) {
+                        drop bump(ps, ts);
+                        mod_id = sym_id;
+                        sym_id = st.ident_idx;
+                    } else {
+                        drop parse_err(ps, diags, DiagCode.EShdParse, st.span, "expected identifier after '::'");
+                    }
+                }
+
+                // Function call / shorthand constructor `name(arg0, ...)`
+                if ((raw peek_kind(ps, ts)) == TokenKind.LParen) {
+                    int32:next_d = cur_depth +% 1i32;
+                    if (raw ast_depth_exceeded(next_d, ps.lim.max_ast_depth)) {
+                        drop parse_err(ps, diags, DiagCode.EShdLimit, t.span, "AST nesting depth exceeds max_ast_depth (64)");
+                        drop bump(ps, ts);
+                        cur_expr = raw make_invalid_expr(ps, diags, t.span);
+                        state = 2i32;
+                        continue;
+                    }
+                    drop bump(ps, ts); // consume '('
+                    if ((raw peek_kind(ps, ts)) == TokenKind.RParen) {
+                        drop bump(ps, ts);
+                        cur_expr = raw add_expr(ps, diags, AstExpr{
+                            kind: AstExprKind.Call, bool_val: false, u32_val: 0u32, is_min_mag: false,
+                            mod_ident_idx: mod_id, name_ident_idx: sym_id,
+                            unary_op: UnaryOp.Neg, binary_op: BinaryOp.Add,
+                            lhs: NO_AST_EXPR, rhs: NO_AST_EXPR, ctor_type: NO_AST_TYPE,
+                            args_start: ps.ast.expr_args.count =>! int32, args_count: 0i32, span: t.span
+                        });
+                        state = 2i32;
+                        continue;
+                    }
+                    EtFrame:cf = raw make_et_frame(EtFrameKind.CallArg, cur_depth, t.span);
+                    cf.saved_min_prec = cur_min_prec;
+                    cf.saved_stop_gt = cur_stop_gt;
+                    cf.is_ctor = false;
+                    cf.mod_idx = mod_id;
+                    cf.name_idx = sym_id;
+                    cf.arg_base = asp;
+                    cf.allow_addr_of = ((mod_id < 0i32) && string_equals(nm, "arrayLength"));
+                    if (fsp < frames.count) { frames[fsp] = cf; } else { drop list_push(@frames, cf); }
+                    fsp = fsp +% 1i64;
+                    cur_depth = next_d;
+                    cur_min_prec = 1i32;
+                    cur_stop_gt = false;
+                    continue;
+                }
+
+                // Plain identifier expression
+                cur_expr = raw add_expr(ps, diags, AstExpr{
+                    kind: AstExprKind.Ident, bool_val: false, u32_val: 0u32, is_min_mag: false,
+                    mod_ident_idx: mod_id, name_ident_idx: sym_id,
+                    unary_op: UnaryOp.Neg, binary_op: BinaryOp.Add,
+                    lhs: NO_AST_EXPR, rhs: NO_AST_EXPR, ctor_type: NO_AST_TYPE,
+                    args_start: 0i32, args_count: 0i32, span: t.span
+                });
+                state = 2i32;
+                continue;
+            }
+
+            // Lexer-invalid token: lexer already emitted diagnostic; avoid duplicate noise.
+            if ((k == TokenKind.Invalid) || (k == TokenKind.KwUnsupported)) {
+                drop bump(ps, ts);
+                cur_expr = raw make_invalid_expr(ps, diags, t.span);
+                state = 2i32;
+                continue;
+            }
+
+            drop parse_err(ps, diags, DiagCode.EShdParse, t.span, "expected expression");
+            cur_expr = raw make_invalid_expr(ps, diags, t.span);
+            state = 2i32;
+            continue;
+        }
+
+        // -------------------------------------------------------------------
+        // STATE 1: WANT_TYPE (scalar, vec, mat, array, atomic, texture, sampler, named)
+        // -------------------------------------------------------------------
+        if (state == 1i32) {
+            Token:t = raw cur_tok(ps, ts);
+            if (t.kind != TokenKind.Ident) {
+                if ((t.kind != TokenKind.Invalid) && (t.kind != TokenKind.KwUnsupported)) {
+                    drop parse_err(ps, diags, DiagCode.EShdParse, t.span, "expected type name");
+                } else {
+                    drop bump(ps, ts);
+                }
+                cur_type = raw make_invalid_type(ps, diags, t.span);
+                state = 3i32;
+                continue;
+            }
+
+            string:nm = raw tok_ident_str(ts, t.ident_idx);
+            drop bump(ps, ts);
+
+            // Explicitly rejected WGSL types (Section 2.1)
+            if (raw is_unsupported_type_ident(nm)) {
+                drop parse_err(ps, diags, DiagCode.EShdUnsupported, t.span, "type is not supported in NpkSL v1");
+                // Skip balanced `<...>` if present so subsequent tokens stay aligned.
+                if ((raw peek_kind(ps, ts)) == TokenKind.Lt) {
+                    drop bump(ps, ts);
+                    int32:ad = 1i32;
+                    int64:sfuel = ts.tokens.count;
+                    while ((ad > 0i32) && (sfuel > 0i64)) decreases sfuel {
+                        sfuel = sfuel -% 1i64;
+                        TokenKind:sk = raw peek_kind(ps, ts);
+                        if ((sk == TokenKind.Eof) || (sk == TokenKind.Semi) || (sk == TokenKind.RBrace)) { break; }
+                        if (sk == TokenKind.Lt) { ad = ad +% 1i32; drop bump(ps, ts); }
+                        else if (raw consume_template_gt(ps, ts)) { ad = ad -% 1i32; }
+                        else { drop bump(ps, ts); }
+                    }
+                }
+                cur_type = raw make_invalid_type(ps, diags, t.span);
+                state = 3i32;
+                continue;
+            }
+
+            // Scalars
+            if (string_equals(nm, "bool")) {
+                cur_type = raw make_scalar_ast_type(ps, diags, ScalarKind.Bool, t.span);
+                state = 3i32; continue;
+            }
+            if (string_equals(nm, "i32")) {
+                cur_type = raw make_scalar_ast_type(ps, diags, ScalarKind.I32, t.span);
+                state = 3i32; continue;
+            }
+            if (string_equals(nm, "u32")) {
+                cur_type = raw make_scalar_ast_type(ps, diags, ScalarKind.U32, t.span);
+                state = 3i32; continue;
+            }
+            if (string_equals(nm, "f32")) {
+                cur_type = raw make_scalar_ast_type(ps, diags, ScalarKind.F32, t.span);
+                state = 3i32; continue;
+            }
+            if (string_equals(nm, "sampler")) {
+                cur_type = raw add_type(ps, diags, AstType{
+                    kind: AstTypeKind.Sampler, scalar_kind: ScalarKind.Bool, lanes: 0i32, cols: 0i32,
+                    elem_type: NO_AST_TYPE, len_expr: NO_AST_EXPR,
+                    tex_fmt: StorageTexFormat.Rgba8Unorm,
+                    mod_ident_idx: -1i32, name_ident_idx: -1i32, span: t.span
+                });
+                state = 3i32; continue;
+            }
+
+            // WGSL shorthand vector aliases: vec2f..vec4u
+            if (nm.len == 5i64) {
+                int32:sh_lanes = 0i32;
+                ScalarKind:sh_sk = ScalarKind.F32;
+                if (string_equals(nm, "vec2f"))      { sh_lanes = 2i32; sh_sk = ScalarKind.F32; }
+                else if (string_equals(nm, "vec3f")) { sh_lanes = 3i32; sh_sk = ScalarKind.F32; }
+                else if (string_equals(nm, "vec4f")) { sh_lanes = 4i32; sh_sk = ScalarKind.F32; }
+                else if (string_equals(nm, "vec2i")) { sh_lanes = 2i32; sh_sk = ScalarKind.I32; }
+                else if (string_equals(nm, "vec3i")) { sh_lanes = 3i32; sh_sk = ScalarKind.I32; }
+                else if (string_equals(nm, "vec4i")) { sh_lanes = 4i32; sh_sk = ScalarKind.I32; }
+                else if (string_equals(nm, "vec2u")) { sh_lanes = 2i32; sh_sk = ScalarKind.U32; }
+                else if (string_equals(nm, "vec3u")) { sh_lanes = 3i32; sh_sk = ScalarKind.U32; }
+                else if (string_equals(nm, "vec4u")) { sh_lanes = 4i32; sh_sk = ScalarKind.U32; }
+                if (sh_lanes > 0i32) {
+                    AstTypeId:et = raw make_scalar_ast_type(ps, diags, sh_sk, t.span);
+                    cur_type = raw add_type(ps, diags, AstType{
+                        kind: AstTypeKind.Vector, scalar_kind: sh_sk, lanes: sh_lanes, cols: 1i32,
+                        elem_type: et, len_expr: NO_AST_EXPR,
+                        tex_fmt: StorageTexFormat.Rgba8Unorm,
+                        mod_ident_idx: -1i32, name_ident_idx: -1i32, span: t.span
+                    });
+                    state = 3i32; continue;
+                }
+            }
+
+            // WGSL shorthand matrix aliases: mat2x2f..mat4x4f
+            int32:msd = raw mat_short_f32_dims(nm);
+            if (msd > 0i32) {
+                int32:mc = msd / 10i32;
+                int32:mr = msd % 10i32;
+                AstTypeId:et = raw make_scalar_ast_type(ps, diags, ScalarKind.F32, t.span);
+                cur_type = raw add_type(ps, diags, AstType{
+                    kind: AstTypeKind.Matrix, scalar_kind: ScalarKind.F32, lanes: mr, cols: mc,
+                    elem_type: et, len_expr: NO_AST_EXPR,
+                    tex_fmt: StorageTexFormat.Rgba8Unorm,
+                    mod_ident_idx: -1i32, name_ident_idx: -1i32, span: t.span
+                });
+                state = 3i32; continue;
+            }
+
+            // Storage texture: `texture_storage_2d<fmt, write>`
+            if (string_equals(nm, "texture_storage_2d")) {
+                if ((raw peek_kind(ps, ts)) != TokenKind.Lt) {
+                    drop parse_err(ps, diags, DiagCode.EShdParse, t.span, "expected '<format, write>' after texture_storage_2d");
+                    cur_type = raw make_invalid_type(ps, diags, t.span);
+                    state = 3i32; continue;
+                }
+                drop bump(ps, ts);
+                Token:ft = raw cur_tok(ps, ts);
+                int32:fcode = 0i32;
+                if (ft.kind == TokenKind.Ident) {
+                    fcode = raw lookup_storage_tex_fmt(raw tok_ident_str(ts, ft.ident_idx));
+                    drop bump(ps, ts);
+                }
+                if (fcode == 0i32) {
+                    drop parse_err(ps, diags, DiagCode.EShdUnsupported, ft.span, "unsupported storage texture format in NpkSL v1");
+                }
+                if ((raw peek_kind(ps, ts)) == TokenKind.Comma) {
+                    drop bump(ps, ts);
+                } else {
+                    drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "expected ',' before storage texture access mode");
+                }
+                Token:at = raw cur_tok(ps, ts);
+                bool:acc_ok = false;
+                if (at.kind == TokenKind.Ident) {
+                    acc_ok = string_equals(raw tok_ident_str(ts, at.ident_idx), "write");
+                    drop bump(ps, ts);
+                }
+                if (!acc_ok) {
+                    drop parse_err(ps, diags, DiagCode.EShdUnsupported, at.span, "NpkSL v1 storage textures only support 'write' access");
+                }
+                if (!(raw consume_template_gt(ps, ts))) {
+                    drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "expected '>' closing texture_storage_2d");
+                }
+                if ((fcode == 0i32) || (!acc_ok)) {
+                    cur_type = raw make_invalid_type(ps, diags, t.span);
+                } else {
+                    cur_type = raw add_type(ps, diags, AstType{
+                        kind: AstTypeKind.StorageTexture2d, scalar_kind: ScalarKind.F32,
+                        lanes: 0i32, cols: 0i32, elem_type: NO_AST_TYPE, len_expr: NO_AST_EXPR,
+                        tex_fmt: raw storage_tex_fmt_from_code(fcode),
+                        mod_ident_idx: -1i32, name_ident_idx: -1i32, span: t.span
+                    });
+                }
+                state = 3i32; continue;
+            }
+
+            // Parameterized types: vec2/3/4<T>, matCxR<T>, array<T[, N]>, atomic<T>, texture_2d<T>
+            int32:tc_kind = 0i32;
+            int32:tc_lanes = 0i32;
+            int32:tc_cols = 0i32;
+            int32:vl = raw vec_template_lanes(nm);
+            if (vl > 0i32) { tc_kind = 1i32; tc_lanes = vl; }
+            else {
+                int32:md = raw mat_template_dims(nm);
+                if (md > 0i32) { tc_kind = 2i32; tc_cols = md / 10i32; tc_lanes = md % 10i32; }
+                else if (string_equals(nm, "array"))      { tc_kind = 3i32; }
+                else if (string_equals(nm, "atomic"))     { tc_kind = 4i32; }
+                else if (string_equals(nm, "texture_2d")) { tc_kind = 5i32; }
+            }
+            if (tc_kind > 0i32) {
+                int32:next_d = cur_depth +% 1i32;
+                if (raw ast_depth_exceeded(next_d, ps.lim.max_ast_depth)) {
+                    drop parse_err(ps, diags, DiagCode.EShdLimit, t.span, "AST type nesting depth exceeds max_ast_depth (64)");
+                    cur_type = raw make_invalid_type(ps, diags, t.span);
+                    state = 3i32; continue;
+                }
+                if ((raw peek_kind(ps, ts)) != TokenKind.Lt) {
+                    drop parse_err(ps, diags, DiagCode.EShdParse, t.span, "expected '<' after parameterized type");
+                    cur_type = raw make_invalid_type(ps, diags, t.span);
+                    state = 3i32; continue;
+                }
+                drop bump(ps, ts); // consume '<'
+                EtFrame:tf = raw make_et_frame(EtFrameKind.TypeArg, cur_depth, t.span);
+                tf.saved_min_prec = cur_min_prec;
+                tf.saved_stop_gt = cur_stop_gt;
+                tf.type_ctor_kind = tc_kind;
+                tf.type_lanes = tc_lanes;
+                tf.type_cols = tc_cols;
+                if (fsp < frames.count) { frames[fsp] = tf; } else { drop list_push(@frames, tf); }
+                fsp = fsp +% 1i64;
+                cur_depth = next_d;
+                state = 1i32;
+                continue;
+            }
+
+            // Named user type or alias (`Name` or `mod::Name`)
+            int32:mod_id = -1i32;
+            int32:sym_id = t.ident_idx;
+            if ((raw peek_kind(ps, ts)) == TokenKind.ColonColon) {
+                drop bump(ps, ts);
+                Token:st = raw cur_tok(ps, ts);
+                if (st.kind == TokenKind.Ident) {
+                    drop bump(ps, ts);
+                    mod_id = sym_id;
+                    sym_id = st.ident_idx;
+                } else {
+                    drop parse_err(ps, diags, DiagCode.EShdParse, st.span, "expected type name after '::'");
+                }
+            }
+            cur_type = raw add_type(ps, diags, AstType{
+                kind: AstTypeKind.Named, scalar_kind: ScalarKind.Bool, lanes: 0i32, cols: 0i32,
+                elem_type: NO_AST_TYPE, len_expr: NO_AST_EXPR,
+                tex_fmt: StorageTexFormat.Rgba8Unorm,
+                mod_ident_idx: mod_id, name_ident_idx: sym_id, span: t.span
+            });
+            state = 3i32;
+            continue;
+        }
+
+        // -------------------------------------------------------------------
+        // STATE 2: HAVE_EXPR (postfix loop, binary precedence climbing, frame reduction)
+        // -------------------------------------------------------------------
+        if (state == 2i32) {
+            // 2a. Postfix `.field` and `[index]`
+            TokenKind:pk = raw peek_kind(ps, ts);
+            if (pk == TokenKind.Dot) {
+                Token:dt = raw advance(ps, ts);
+                Token:ft = raw cur_tok(ps, ts);
+                if (ft.kind == TokenKind.Ident) {
+                    drop bump(ps, ts);
+                    cur_expr = raw add_expr(ps, diags, AstExpr{
+                        kind: AstExprKind.Field, bool_val: false, u32_val: 0u32, is_min_mag: false,
+                        mod_ident_idx: -1i32, name_ident_idx: ft.ident_idx,
+                        unary_op: UnaryOp.Neg, binary_op: BinaryOp.Add,
+                        lhs: cur_expr, rhs: NO_AST_EXPR, ctor_type: NO_AST_TYPE,
+                        args_start: 0i32, args_count: 0i32, span: dt.span
+                    });
+                } else {
+                    drop parse_err(ps, diags, DiagCode.EShdParse, ft.span, "expected field or swizzle name after '.'");
+                }
+                continue;
+            }
+            if (pk == TokenKind.LBracket) {
+                Token:bt = raw cur_tok(ps, ts);
+                int32:next_d = cur_depth +% 1i32;
+                if (raw ast_depth_exceeded(next_d, ps.lim.max_ast_depth)) {
+                    drop parse_err(ps, diags, DiagCode.EShdLimit, bt.span, "AST nesting depth exceeds max_ast_depth (64)");
+                    drop bump(ps, ts);
+                    continue;
+                }
+                drop bump(ps, ts);
+                EtFrame:ixf = raw make_et_frame(EtFrameKind.Index, cur_depth, bt.span);
+                ixf.saved_min_prec = cur_min_prec;
+                ixf.saved_stop_gt = cur_stop_gt;
+                ixf.lhs = cur_expr;
+                if (fsp < frames.count) { frames[fsp] = ixf; } else { drop list_push(@frames, ixf); }
+                fsp = fsp +% 1i64;
+                cur_depth = next_d;
+                cur_min_prec = 1i32;
+                cur_stop_gt = false;
+                state = 0i32;
+                continue;
+            }
+
+            // 2b. Validate bare `2147483648` IntLit unless directly inside unary `-`
+            if (cur_expr.id >= 0i32) {
+                AstExpr:ce = ps.ast.exprs[cur_expr.id => int64];
+                if ((ce.kind == AstExprKind.IntLit) && ce.is_min_mag) {
+                    bool:neg_parent = false;
+                    if (fsp > 0i64) {
+                        EtFrame:top_u = frames[fsp -% 1i64];
+                        if ((top_u.kind == EtFrameKind.Unary) && (!top_u.is_addr_of) && (top_u.unary_op == UnaryOp.Neg)) {
+                            neg_parent = true;
+                        }
+                    }
+                    if (!neg_parent) {
+                        drop parse_err(ps, diags, DiagCode.EShdParse, ce.span, "i32 literal 2147483648 overflows signed 32-bit range without unary '-'");
+                        ps.ast.exprs[cur_expr.id => int64].is_min_mag = false;
+                    }
+                }
+            }
+
+            // 2c. Binary operator precedence climbing (left-associative; comparisons non-chaining)
+            int32:bprec = raw ast_binop_prec(pk);
+            if (cur_stop_gt && ((pk == TokenKind.Gt) || (pk == TokenKind.Shr))) {
+                bprec = 0i32;
+            }
+            if ((bprec > 0i32) && (bprec >= cur_min_prec)) {
+                // Reject chained comparisons like `a < b < c` (WGSL §8.16)
+                if ((bprec == 6i32) && (cur_expr.id >= 0i32)) {
+                    AstExpr:le = ps.ast.exprs[cur_expr.id => int64];
+                    if ((le.kind == AstExprKind.Binary) && (raw ast_is_cmp_binop(le.binary_op))) {
+                        drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "chained comparison operators require parentheses in NpkSL/WGSL");
+                    }
+                }
+                Token:optok = raw advance(ps, ts);
+                EtFrame:bf = raw make_et_frame(EtFrameKind.BinaryRhs, cur_depth, optok.span);
+                bf.saved_min_prec = cur_min_prec;
+                bf.saved_stop_gt = cur_stop_gt;
+                bf.op_prec = bprec;
+                bf.binary_op = raw ast_tok_to_binop(optok.kind);
+                bf.lhs = cur_expr;
+                if (fsp < frames.count) { frames[fsp] = bf; } else { drop list_push(@frames, bf); }
+                fsp = fsp +% 1i64;
+                cur_min_prec = bprec +% 1i32;
+                state = 0i32;
+                continue;
+            }
+
+            // 2d. Reduce top frame on `frames`
+            if (fsp <= 0i64) { state = 4i32; continue; }
+            EtFrame:top = frames[fsp -% 1i64];
+
+            if (top.kind == EtFrameKind.RootExpr) {
+                fsp = fsp -% 1i64;
+                state = 4i32;
+                continue;
+            }
+            if (top.kind == EtFrameKind.Unary) {
+                fsp = fsp -% 1i64;
+                cur_depth = top.depth;
+                cur_min_prec = top.saved_min_prec;
+                cur_stop_gt = top.saved_stop_gt;
+                if (top.is_addr_of) {
+                    cur_expr = raw add_expr(ps, diags, AstExpr{
+                        kind: AstExprKind.AddrOf, bool_val: false, u32_val: 0u32, is_min_mag: false,
+                        mod_ident_idx: -1i32, name_ident_idx: -1i32,
+                        unary_op: UnaryOp.Neg, binary_op: BinaryOp.Add,
+                        lhs: cur_expr, rhs: NO_AST_EXPR, ctor_type: NO_AST_TYPE,
+                        args_start: 0i32, args_count: 0i32, span: top.span
+                    });
+                } else {
+                    // Fold `-2147483648` cleanly into valid INT32_MIN IntLit (0x80000000u32)
+                    bool:folded_min = false;
+                    if ((top.unary_op == UnaryOp.Neg) && (cur_expr.id >= 0i32)) {
+                        AstExpr:op_ex = ps.ast.exprs[cur_expr.id => int64];
+                        if ((op_ex.kind == AstExprKind.IntLit) && op_ex.is_min_mag) {
+                            ps.ast.exprs[cur_expr.id => int64].is_min_mag = false;
+                            ps.ast.exprs[cur_expr.id => int64].span = top.span;
+                            folded_min = true;
+                        }
+                    }
+                    if (!folded_min) {
+                        cur_expr = raw add_expr(ps, diags, AstExpr{
+                            kind: AstExprKind.Unary, bool_val: false, u32_val: 0u32, is_min_mag: false,
+                            mod_ident_idx: -1i32, name_ident_idx: -1i32,
+                            unary_op: top.unary_op, binary_op: BinaryOp.Add,
+                            lhs: cur_expr, rhs: NO_AST_EXPR, ctor_type: NO_AST_TYPE,
+                            args_start: 0i32, args_count: 0i32, span: top.span
+                        });
+                    }
+                }
+                continue;
+            }
+            if (top.kind == EtFrameKind.BinaryRhs) {
+                fsp = fsp -% 1i64;
+                cur_depth = top.depth;
+                cur_min_prec = top.saved_min_prec;
+                cur_stop_gt = top.saved_stop_gt;
+                cur_expr = raw add_expr(ps, diags, AstExpr{
+                    kind: AstExprKind.Binary, bool_val: false, u32_val: 0u32, is_min_mag: false,
+                    mod_ident_idx: -1i32, name_ident_idx: -1i32,
+                    unary_op: UnaryOp.Neg, binary_op: top.binary_op,
+                    lhs: top.lhs, rhs: cur_expr, ctor_type: NO_AST_TYPE,
+                    args_start: 0i32, args_count: 0i32, span: top.span
+                });
+                continue;
+            }
+            if (top.kind == EtFrameKind.Paren) {
+                fsp = fsp -% 1i64;
+                cur_depth = top.depth;
+                cur_min_prec = top.saved_min_prec;
+                cur_stop_gt = top.saved_stop_gt;
+                if ((raw peek_kind(ps, ts)) == TokenKind.RParen) {
+                    drop bump(ps, ts);
+                } else {
+                    drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "expected ')' closing parenthesized expression");
+                }
+                continue;
+            }
+            if (top.kind == EtFrameKind.Index) {
+                fsp = fsp -% 1i64;
+                cur_depth = top.depth;
+                cur_min_prec = top.saved_min_prec;
+                cur_stop_gt = top.saved_stop_gt;
+                if ((raw peek_kind(ps, ts)) == TokenKind.RBracket) {
+                    drop bump(ps, ts);
+                } else {
+                    drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "expected ']' closing index expression");
+                }
+                cur_expr = raw add_expr(ps, diags, AstExpr{
+                    kind: AstExprKind.Index, bool_val: false, u32_val: 0u32, is_min_mag: false,
+                    mod_ident_idx: -1i32, name_ident_idx: -1i32,
+                    unary_op: UnaryOp.Neg, binary_op: BinaryOp.Add,
+                    lhs: top.lhs, rhs: cur_expr, ctor_type: NO_AST_TYPE,
+                    args_start: 0i32, args_count: 0i32, span: top.span
+                });
+                continue;
+            }
+            if (top.kind == EtFrameKind.CallArg) {
+                if (asp < arg_stack.count) { arg_stack[asp] = cur_expr; } else { drop list_push(@arg_stack, cur_expr); }
+                asp = asp +% 1i64;
+                TokenKind:nk = raw peek_kind(ps, ts);
+                if (nk == TokenKind.Comma) {
+                    drop bump(ps, ts);
+                    if ((raw peek_kind(ps, ts)) != TokenKind.RParen) {
+                        cur_min_prec = 1i32;
+                        state = 0i32;
+                        continue;
+                    }
+                    // Trailing comma followed by `)` falls through to close call.
+                }
+                if ((raw peek_kind(ps, ts)) == TokenKind.RParen) {
+                    drop bump(ps, ts);
+                } else {
+                    drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "expected ',' or ')' in argument list");
+                }
+                int32:a_start = ps.ast.expr_args.count =>! int32;
+                int64:ai = top.arg_base;
+                while (ai < asp) decreases (asp - ai) {
+                    drop list_push(@ps.ast.expr_args, arg_stack[ai]);
+                    ai = ai +% 1i64;
+                }
+                int32:a_cnt = (asp -% top.arg_base) =>! int32;
+                asp = top.arg_base;
+                fsp = fsp -% 1i64;
+                cur_depth = top.depth;
+                cur_min_prec = top.saved_min_prec;
+                cur_stop_gt = top.saved_stop_gt;
+                if (top.is_ctor) {
+                    cur_expr = raw add_expr(ps, diags, AstExpr{
+                        kind: AstExprKind.TypeCtor, bool_val: false, u32_val: 0u32, is_min_mag: false,
+                        mod_ident_idx: -1i32, name_ident_idx: -1i32,
+                        unary_op: UnaryOp.Neg, binary_op: BinaryOp.Add,
+                        lhs: NO_AST_EXPR, rhs: NO_AST_EXPR, ctor_type: top.ctor_type,
+                        args_start: a_start, args_count: a_cnt, span: top.span
+                    });
+                } else {
+                    cur_expr = raw add_expr(ps, diags, AstExpr{
+                        kind: AstExprKind.Call, bool_val: false, u32_val: 0u32, is_min_mag: false,
+                        mod_ident_idx: top.mod_idx, name_ident_idx: top.name_idx,
+                        unary_op: UnaryOp.Neg, binary_op: BinaryOp.Add,
+                        lhs: NO_AST_EXPR, rhs: NO_AST_EXPR, ctor_type: NO_AST_TYPE,
+                        args_start: a_start, args_count: a_cnt, span: top.span
+                    });
+                }
+                continue;
+            }
+            if (top.kind == EtFrameKind.ArrayLen) {
+                fsp = fsp -% 1i64;
+                cur_depth = top.depth;
+                cur_min_prec = top.saved_min_prec;
+                cur_stop_gt = top.saved_stop_gt;
+                if ((raw peek_kind(ps, ts)) == TokenKind.Comma) { drop bump(ps, ts); }
+                if (!(raw consume_template_gt(ps, ts))) {
+                    drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "expected '>' closing fixed array<T, N>");
+                }
+                cur_type = raw add_type(ps, diags, AstType{
+                    kind: AstTypeKind.FixedArray, scalar_kind: ScalarKind.Bool,
+                    lanes: 0i32, cols: 0i32, elem_type: top.elem_type, len_expr: cur_expr,
+                    tex_fmt: StorageTexFormat.Rgba8Unorm,
+                    mod_ident_idx: -1i32, name_ident_idx: -1i32, span: top.span
+                });
+                state = 3i32;
+                continue;
+            }
+            // Fallback for unexpected stack frame
+            fsp = fsp -% 1i64;
+            state = 4i32;
+            continue;
+        }
+
+        // -------------------------------------------------------------------
+        // STATE 3: HAVE_TYPE (deliver parsed type to enclosing type/ctor frame)
+        // -------------------------------------------------------------------
+        if (state == 3i32) {
+            if (fsp <= 0i64) { state = 4i32; continue; }
+            EtFrame:top = frames[fsp -% 1i64];
+
+            if (top.kind == EtFrameKind.RootType) {
+                fsp = fsp -% 1i64;
+                state = 4i32;
+                continue;
+            }
+            if (top.kind == EtFrameKind.TypeArg) {
+                // `array<T, N>` switches into ArrayLen expression parsing on `,`
+                if ((top.type_ctor_kind == 3i32) && ((raw peek_kind(ps, ts)) == TokenKind.Comma)) {
+                    drop bump(ps, ts);
+                    EtFrame:lf = raw make_et_frame(EtFrameKind.ArrayLen, top.depth, top.span);
+                    lf.saved_min_prec = top.saved_min_prec;
+                    lf.saved_stop_gt = top.saved_stop_gt;
+                    lf.elem_type = cur_type;
+                    frames[fsp -% 1i64] = lf;
+                    cur_min_prec = 1i32;
+                    cur_stop_gt = true;
+                    state = 0i32;
+                    continue;
+                }
+                if (!(raw consume_template_gt(ps, ts))) {
+                    drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "expected '>' closing template type");
+                }
+                fsp = fsp -% 1i64;
+                cur_depth = top.depth;
+                AstTypeKind:tkind = AstTypeKind.Invalid;
+                if (top.type_ctor_kind == 1i32)      { tkind = AstTypeKind.Vector; }
+                else if (top.type_ctor_kind == 2i32) { tkind = AstTypeKind.Matrix; }
+                else if (top.type_ctor_kind == 3i32) { tkind = AstTypeKind.RuntimeArray; }
+                else if (top.type_ctor_kind == 4i32) { tkind = AstTypeKind.Atomic; }
+                else                                 { tkind = AstTypeKind.Texture2d; }
+                cur_type = raw add_type(ps, diags, AstType{
+                    kind: tkind, scalar_kind: ScalarKind.F32,
+                    lanes: top.type_lanes, cols: top.type_cols,
+                    elem_type: cur_type, len_expr: NO_AST_EXPR,
+                    tex_fmt: StorageTexFormat.Rgba8Unorm,
+                    mod_ident_idx: -1i32, name_ident_idx: -1i32, span: top.span
+                });
+                continue;
+            }
+            if (top.kind == EtFrameKind.TypeCtorHead) {
+                fsp = fsp -% 1i64;
+                cur_depth = top.depth;
+                cur_min_prec = top.saved_min_prec;
+                cur_stop_gt = top.saved_stop_gt;
+                if ((raw peek_kind(ps, ts)) != TokenKind.LParen) {
+                    drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "expected '(' after type constructor");
+                    cur_expr = raw make_invalid_expr(ps, diags, top.span);
+                    state = 2i32;
+                    continue;
+                }
+                drop bump(ps, ts); // consume '('
+                if ((raw peek_kind(ps, ts)) == TokenKind.RParen) {
+                    drop bump(ps, ts);
+                    cur_expr = raw add_expr(ps, diags, AstExpr{
+                        kind: AstExprKind.TypeCtor, bool_val: false, u32_val: 0u32, is_min_mag: false,
+                        mod_ident_idx: -1i32, name_ident_idx: -1i32,
+                        unary_op: UnaryOp.Neg, binary_op: BinaryOp.Add,
+                        lhs: NO_AST_EXPR, rhs: NO_AST_EXPR, ctor_type: cur_type,
+                        args_start: ps.ast.expr_args.count =>! int32, args_count: 0i32, span: top.span
+                    });
+                    state = 2i32;
+                    continue;
+                }
+                EtFrame:cf = raw make_et_frame(EtFrameKind.CallArg, top.depth, top.span);
+                cf.saved_min_prec = top.saved_min_prec;
+                cf.saved_stop_gt = top.saved_stop_gt;
+                cf.is_ctor = true;
+                cf.ctor_type = cur_type;
+                cf.arg_base = asp;
+                if (fsp < frames.count) { frames[fsp] = cf; } else { drop list_push(@frames, cf); }
+                fsp = fsp +% 1i64;
+                cur_depth = top.depth +% 1i32;
+                cur_min_prec = 1i32;
+                cur_stop_gt = false;
+                state = 0i32;
+                continue;
+            }
+            fsp = fsp -% 1i64;
+            state = 4i32;
+            continue;
+        }
+    }
+
+    if (state != 4i32) {
+        drop parse_err(ps, diags, DiagCode.EShdLimit, start_sp, "expression/type parser exceeded step budget");
+    }
+    pass EtResult{ expr_id: cur_expr, type_id: cur_type };
+};
+
+func:parse_expr = AstExprId(
+    Parser->:ps, TokenStream->:ts, DiagList->:diags, int32:depth
+) never fails {
+    EtResult:r = raw parse_expr_or_type(ps, ts, diags, depth, false);
+    pass r.expr_id;
+};
+
+func:parse_type = AstTypeId(
+    Parser->:ps, TokenStream->:ts, DiagList->:diags, int32:depth
+) never fails {
+    EtResult:r = raw parse_expr_or_type(ps, ts, diags, depth, true);
+    pass r.type_id;
+};
+
+// --- Attribute List Parser -------------------------------------------------
+
+func:is_attr_token = bool(TokenKind:k) pure never fails {
+    pick (k) {
+        (TokenKind.AttrVertex)        { pass true; },
+        (TokenKind.AttrFragment)      { pass true; },
+        (TokenKind.AttrCompute)       { pass true; },
+        (TokenKind.AttrGuiFragment)   { pass true; },
+        (TokenKind.AttrGroup)         { pass true; },
+        (TokenKind.AttrBinding)       { pass true; },
+        (TokenKind.AttrPushConstant)  { pass true; },
+        (TokenKind.AttrMaxTrips)      { pass true; },
+        (TokenKind.AttrRange)         { pass true; },
+        (TokenKind.AttrBlendSrc)      { pass true; },
+        (TokenKind.AttrLocation)      { pass true; },
+        (TokenKind.AttrBuiltin)       { pass true; },
+        (TokenKind.AttrInterpolate)   { pass true; },
+        (TokenKind.AttrWorkgroupSize) { pass true; },
+        (TokenKind.AttrIf)            { pass true; },
+        (*)                           { pass false; }
+    }
+};
+
+func:parse_attrs = AstAttrs(
+    Parser->:ps, TokenStream->:ts, DiagList->:diags, int32:depth
+) never fails {
+    AstAttrs:attrs = raw empty_attrs((raw cur_tok(ps, ts)).span);
+    int64:fuel = 64i64;
+    while ((raw is_attr_token(raw peek_kind(ps, ts))) && (fuel > 0i64)) decreases fuel {
+        fuel = fuel -% 1i64;
+        Token:at = raw advance(ps, ts);
+        TokenKind:ak = at.kind;
+
+        if ((ak == TokenKind.AttrVertex) || (ak == TokenKind.AttrFragment)
+            || (ak == TokenKind.AttrCompute) || (ak == TokenKind.AttrGuiFragment)) {
+            if (attrs.has_stage) {
+                drop parse_err(ps, diags, DiagCode.EShdParse, at.span, "duplicate stage attribute on function");
+            }
+            attrs.has_stage = true;
+            if (ak == TokenKind.AttrVertex)        { attrs.stage = ShaderStage.Vertex; }
+            else if (ak == TokenKind.AttrFragment) { attrs.stage = ShaderStage.Fragment; }
+            else if (ak == TokenKind.AttrCompute)  { attrs.stage = ShaderStage.Compute; }
+            else                                   { attrs.stage = ShaderStage.GuiFragment; }
+            continue;
+        }
+        if (ak == TokenKind.AttrPushConstant) {
+            attrs.has_push_constant = true;
+            continue;
+        }
+
+        // Remaining attributes all take `(...)`
+        if ((raw peek_kind(ps, ts)) != TokenKind.LParen) {
+            drop parse_err(ps, diags, DiagCode.EShdParse, at.span, "expected '(' after attribute");
+            continue;
+        }
+        drop bump(ps, ts);
+
+        if (ak == TokenKind.AttrGroup) {
+            attrs.has_group = true;
+            attrs.group_expr = raw parse_expr(ps, ts, diags, depth +% 1i32);
+        } else if (ak == TokenKind.AttrBinding) {
+            attrs.has_binding = true;
+            attrs.binding_expr = raw parse_expr(ps, ts, diags, depth +% 1i32);
+        } else if (ak == TokenKind.AttrLocation) {
+            attrs.has_location = true;
+            attrs.location_expr = raw parse_expr(ps, ts, diags, depth +% 1i32);
+        } else if (ak == TokenKind.AttrBlendSrc) {
+            attrs.has_blend_src = true;
+            attrs.blend_src_expr = raw parse_expr(ps, ts, diags, depth +% 1i32);
+        } else if (ak == TokenKind.AttrMaxTrips) {
+            if (attrs.has_max_trips) {
+                drop parse_err(ps, diags, DiagCode.EShdParse, at.span, "duplicate @max_trips attribute");
+            }
+            attrs.has_max_trips = true;
+            attrs.max_trips_expr = raw parse_expr(ps, ts, diags, depth +% 1i32);
+        } else if (ak == TokenKind.AttrIf) {
+            attrs.has_if_cond = true;
+            attrs.if_cond_expr = raw parse_expr(ps, ts, diags, depth +% 1i32);
+        } else if (ak == TokenKind.AttrRange) {
+            attrs.has_range = true;
+            attrs.range_lo_expr = raw parse_expr(ps, ts, diags, depth +% 1i32);
+            if ((raw peek_kind(ps, ts)) == TokenKind.Comma) {
+                drop bump(ps, ts);
+                attrs.range_hi_expr = raw parse_expr(ps, ts, diags, depth +% 1i32);
+            } else {
+                drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "expected ',' in @range(lo, hi)");
+            }
+        } else if (ak == TokenKind.AttrWorkgroupSize) {
+            attrs.has_workgroup_size = true;
+            attrs.wg_x = raw parse_expr(ps, ts, diags, depth +% 1i32);
+            if ((raw peek_kind(ps, ts)) == TokenKind.Comma) {
+                drop bump(ps, ts);
+                if ((raw peek_kind(ps, ts)) != TokenKind.RParen) {
+                    attrs.wg_y = raw parse_expr(ps, ts, diags, depth +% 1i32);
+                    if ((raw peek_kind(ps, ts)) == TokenKind.Comma) {
+                        drop bump(ps, ts);
+                        if ((raw peek_kind(ps, ts)) != TokenKind.RParen) {
+                            attrs.wg_z = raw parse_expr(ps, ts, diags, depth +% 1i32);
+                        }
+                    }
+                }
+            }
+        } else if (ak == TokenKind.AttrBuiltin) {
+            Token:bt = raw cur_tok(ps, ts);
+            if (bt.kind == TokenKind.Ident) {
+                drop bump(ps, ts);
+                BuiltinKind:bk = raw lookup_builtin_kind(raw tok_ident_str(ts, bt.ident_idx));
+                if (bk == BuiltinKind.None) {
+                    drop parse_err(ps, diags, DiagCode.EShdUnsupported, bt.span, "unsupported @builtin value in NpkSL v1");
+                } else {
+                    attrs.has_builtin = true;
+                    attrs.builtin = bk;
+                }
+            } else {
+                drop parse_err(ps, diags, DiagCode.EShdParse, bt.span, "expected builtin name in @builtin(...)");
+            }
+        } else if (ak == TokenKind.AttrInterpolate) {
+            Token:it = raw cur_tok(ps, ts);
+            if (it.kind == TokenKind.Ident) {
+                string:inm = raw tok_ident_str(ts, it.ident_idx);
+                drop bump(ps, ts);
+                if (string_equals(inm, "flat")) {
+                    attrs.has_interp = true;
+                    attrs.interp = InterpMode.Flat;
+                } else if (string_equals(inm, "perspective")) {
+                    attrs.has_interp = true;
+                    attrs.interp = InterpMode.Perspective;
+                } else {
+                    drop parse_err(ps, diags, DiagCode.EShdUnsupported, it.span, "unsupported @interpolate type in NpkSL v1 (expected flat or perspective)");
+                }
+                if ((raw peek_kind(ps, ts)) == TokenKind.Comma) {
+                    drop bump(ps, ts);
+                    Token:st = raw cur_tok(ps, ts);
+                    if (st.kind == TokenKind.Ident) {
+                        string:snm = raw tok_ident_str(ts, st.ident_idx);
+                        drop bump(ps, ts);
+                        if ((!string_equals(snm, "center")) && (!string_equals(snm, "centroid"))
+                            && (!string_equals(snm, "sample")) && (!string_equals(snm, "either"))
+                            && (!string_equals(snm, "first"))) {
+                            drop parse_err(ps, diags, DiagCode.EShdUnsupported, st.span, "unsupported @interpolate sampling mode");
+                        }
+                    }
+                }
+            } else {
+                drop parse_err(ps, diags, DiagCode.EShdParse, it.span, "expected interpolation type in @interpolate(...)");
+            }
+        }
+
+        if ((raw peek_kind(ps, ts)) == TokenKind.Comma) { drop bump(ps, ts); }
+        if ((raw peek_kind(ps, ts)) == TokenKind.RParen) {
+            drop bump(ps, ts);
+        } else {
+            drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "expected ')' closing attribute arguments");
+        }
+    }
+    pass attrs;
+};
+
+// --- Simple (Non-Compound) Statement Helper (for `for` init/update & blocks) -
+
+func:parse_simple_stmt = AstStmtId(
+    Parser->:ps, TokenStream->:ts, DiagList->:diags, int32:depth, bool:expect_semi
+) never fails {
+    Token:t = raw cur_tok(ps, ts);
+    TokenKind:k = t.kind;
+
+    // `let name [: Type] = expr`
+    if (k == TokenKind.KwLet) {
+        drop bump(ps, ts);
+        Token:nt = raw cur_tok(ps, ts);
+        int32:nid = -1i32;
+        if (nt.kind == TokenKind.Ident) { nid = nt.ident_idx; drop bump(ps, ts); }
+        else { drop parse_err(ps, diags, DiagCode.EShdParse, nt.span, "expected identifier after 'let'"); }
+        AstTypeId:ty = NO_AST_TYPE;
+        if ((raw peek_kind(ps, ts)) == TokenKind.Colon) {
+            drop bump(ps, ts);
+            ty = raw parse_type(ps, ts, diags, depth);
+        }
+        AstExprId:init_e = NO_AST_EXPR;
+        if ((raw peek_kind(ps, ts)) == TokenKind.Eq) {
+            drop bump(ps, ts);
+            init_e = raw parse_expr(ps, ts, diags, depth);
+        } else {
+            drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "expected '=' in 'let' declaration");
+        }
+        if (expect_semi) {
+            if ((raw peek_kind(ps, ts)) == TokenKind.Semi) { drop bump(ps, ts); }
+            else { drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "expected ';' after 'let' declaration"); drop sync_to_stmt(ps, ts); }
+        }
+        AstStmt:st = raw empty_stmt(AstStmtKind.LetDecl, t.span);
+        st.name_ident_idx = nid; st.decl_type = ty; st.expr = init_e;
+        pass raw add_stmt(ps, diags, st);
+    }
+
+    // `const name [: Type] = expr`
+    if (k == TokenKind.KwConst) {
+        drop bump(ps, ts);
+        Token:nt = raw cur_tok(ps, ts);
+        int32:nid = -1i32;
+        if (nt.kind == TokenKind.Ident) { nid = nt.ident_idx; drop bump(ps, ts); }
+        else { drop parse_err(ps, diags, DiagCode.EShdParse, nt.span, "expected identifier after 'const'"); }
+        AstTypeId:ty = NO_AST_TYPE;
+        if ((raw peek_kind(ps, ts)) == TokenKind.Colon) {
+            drop bump(ps, ts);
+            ty = raw parse_type(ps, ts, diags, depth);
+        }
+        AstExprId:init_e = NO_AST_EXPR;
+        if ((raw peek_kind(ps, ts)) == TokenKind.Eq) {
+            drop bump(ps, ts);
+            init_e = raw parse_expr(ps, ts, diags, depth);
+        } else {
+            drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "expected '=' in 'const' declaration");
+        }
+        if (expect_semi) {
+            if ((raw peek_kind(ps, ts)) == TokenKind.Semi) { drop bump(ps, ts); }
+            else { drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "expected ';' after 'const' declaration"); drop sync_to_stmt(ps, ts); }
+        }
+        AstStmt:st = raw empty_stmt(AstStmtKind.ConstDecl, t.span);
+        st.name_ident_idx = nid; st.decl_type = ty; st.expr = init_e;
+        pass raw add_stmt(ps, diags, st);
+    }
+
+    // `var [<function>] name [: Type] [= expr]`
+    if (k == TokenKind.KwVar) {
+        drop bump(ps, ts);
+        if ((raw peek_kind(ps, ts)) == TokenKind.Lt) {
+            drop bump(ps, ts);
+            Token:as_t = raw cur_tok(ps, ts);
+            if (as_t.kind == TokenKind.Ident) {
+                string:as_nm = raw tok_ident_str(ts, as_t.ident_idx);
+                drop bump(ps, ts);
+                if (!string_equals(as_nm, "function")) {
+                    drop parse_err(ps, diags, DiagCode.EShdUnsupported, as_t.span, "local var only supports 'function' address space");
+                }
+            } else {
+                drop parse_err(ps, diags, DiagCode.EShdParse, as_t.span, "expected address space in var<...>");
+            }
+            if (!(raw consume_template_gt(ps, ts))) {
+                drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "expected '>' closing var<function>");
+            }
+        }
+        Token:nt = raw cur_tok(ps, ts);
+        int32:nid = -1i32;
+        if (nt.kind == TokenKind.Ident) { nid = nt.ident_idx; drop bump(ps, ts); }
+        else { drop parse_err(ps, diags, DiagCode.EShdParse, nt.span, "expected identifier after 'var'"); }
+        AstTypeId:ty = NO_AST_TYPE;
+        if ((raw peek_kind(ps, ts)) == TokenKind.Colon) {
+            drop bump(ps, ts);
+            ty = raw parse_type(ps, ts, diags, depth);
+        }
+        AstExprId:init_e = NO_AST_EXPR;
+        if ((raw peek_kind(ps, ts)) == TokenKind.Eq) {
+            drop bump(ps, ts);
+            init_e = raw parse_expr(ps, ts, diags, depth);
+        }
+        if (expect_semi) {
+            if ((raw peek_kind(ps, ts)) == TokenKind.Semi) { drop bump(ps, ts); }
+            else { drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "expected ';' after 'var' declaration"); drop sync_to_stmt(ps, ts); }
+        }
+        AstStmt:st = raw empty_stmt(AstStmtKind.VarDecl, t.span);
+        st.name_ident_idx = nid; st.decl_type = ty; st.expr = init_e;
+        pass raw add_stmt(ps, diags, st);
+    }
+
+    // Phony assignment `_ = expr`
+    if (k == TokenKind.Underscore) {
+        drop bump(ps, ts);
+        if ((raw peek_kind(ps, ts)) == TokenKind.Eq) {
+            drop bump(ps, ts);
+        } else {
+            drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "expected '=' after '_' in phony assignment");
+        }
+        AstExprId:rhs = raw parse_expr(ps, ts, diags, depth);
+        if (expect_semi) {
+            if ((raw peek_kind(ps, ts)) == TokenKind.Semi) { drop bump(ps, ts); }
+            else { drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "expected ';' after phony assignment"); drop sync_to_stmt(ps, ts); }
+        }
+        AstStmt:st = raw empty_stmt(AstStmtKind.PhonyAssign, t.span);
+        st.expr = rhs;
+        pass raw add_stmt(ps, diags, st);
+    }
+
+    // Assignment, compound assignment, `++`, `--`, or function call statement
+    AstExprId:lhs = raw parse_expr(ps, ts, diags, depth);
+    TokenKind:nk = raw peek_kind(ps, ts);
+    if (raw ast_tok_is_assign(nk)) {
+        drop bump(ps, ts);
+        AstExprId:rhs = raw parse_expr(ps, ts, diags, depth);
+        if (expect_semi) {
+            if ((raw peek_kind(ps, ts)) == TokenKind.Semi) { drop bump(ps, ts); }
+            else { drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "expected ';' after assignment"); drop sync_to_stmt(ps, ts); }
+        }
+        AstStmt:st = raw empty_stmt(AstStmtKind.Assign, t.span);
+        st.assign_op = raw ast_tok_to_assign_op(nk);
+        st.lhs = lhs; st.expr = rhs;
+        pass raw add_stmt(ps, diags, st);
+    }
+    if ((nk == TokenKind.PlusPlus) || (nk == TokenKind.MinusMinus)) {
+        drop bump(ps, ts);
+        if (expect_semi) {
+            if ((raw peek_kind(ps, ts)) == TokenKind.Semi) { drop bump(ps, ts); }
+            else { drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "expected ';' after increment/decrement"); drop sync_to_stmt(ps, ts); }
+        }
+        AstStmt:st = raw empty_stmt(
+            is (nk == TokenKind.PlusPlus) : AstStmtKind.Inc : AstStmtKind.Dec, t.span
+        );
+        st.lhs = lhs;
+        pass raw add_stmt(ps, diags, st);
+    }
+    bool:is_call = false;
+    if (lhs.id >= 0i32) {
+        is_call = (ps.ast.exprs[lhs.id => int64].kind == AstExprKind.Call);
+    }
+    if (expect_semi) {
+        if ((raw peek_kind(ps, ts)) == TokenKind.Semi) {
+            drop bump(ps, ts);
+            if (!is_call) {
+                drop parse_err(ps, diags, DiagCode.EShdParse, t.span, "expression statement must be a function call or assignment");
+            }
+        } else {
+            drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "expected ';' or assignment operator");
+            drop sync_to_stmt(ps, ts);
+        }
+    } else if (!is_call) {
+        drop parse_err(ps, diags, DiagCode.EShdParse, t.span, "for-loop clause must be a declaration, assignment, increment, or call");
+    }
+    AstStmt:st = raw empty_stmt(AstStmtKind.ExprCall, t.span);
+    st.expr = lhs;
+    pass raw add_stmt(ps, diags, st);
+};
+
+// --- Non-Recursive Iterative Block & Control-Flow Statement Parser ---------
+
+#[derive(Copy)]
+enum:StmtFrameKind = {
+    Root;
+    Block;
+    Continuing;
+    StandaloneBlock;
+    IfWaitThen;
+    IfWaitElse;
+    ForWaitBody;
+    WhileWaitBody;
+    LoopWaitBody;
+    SwitchClauses;
+    SwitchCaseBody;
+};
+
+#[derive(Copy)]
+struct:StmtFrame = {
+    StmtFrameKind:kind;
+    int32:depth;
+    int64:stmt_base;
+    int64:case_base;
+    bool:is_loop_body;
+    bool:has_continuing;
+    AstStmtId:cont_block;
+    AstExprId:break_if_expr;
+    AstExprId:expr;
+    AstStmtId:init_stmt;
+    AstStmtId:update_stmt;
+    AstStmtId:then_blk;
+    bool:has_max_trips;
+    AstExprId:max_trips_expr;
+    bool:has_if_cond;
+    AstExprId:if_cond_expr;
+    bool:has_default;
+    int32:sel_start;
+    int32:sel_count;
+    bool:case_is_default;
+    SourceSpan:span;
+};
+
+func:make_stmt_frame = StmtFrame(StmtFrameKind:k, int32:depth, SourceSpan:sp) pure never fails {
+    pass StmtFrame{
+        kind: k, depth: depth, stmt_base: 0i64, case_base: 0i64,
+        is_loop_body: false, has_continuing: false,
+        cont_block: NO_AST_STMT, break_if_expr: NO_AST_EXPR,
+        expr: NO_AST_EXPR, init_stmt: NO_AST_STMT, update_stmt: NO_AST_STMT,
+        then_blk: NO_AST_STMT, has_max_trips: false, max_trips_expr: NO_AST_EXPR,
+        has_if_cond: false, if_cond_expr: NO_AST_EXPR,
+        has_default: false, sel_start: 0i32, sel_count: 0i32,
+        case_is_default: false, span: sp
+    };
+};
+
+// Parses `{ stmt* }` iteratively with an explicit StmtFrame stack bounded by `max_ast_depth` (64).
+func:parse_block = AstStmtId(
+    Parser->:ps, TokenStream->:ts, DiagList->:diags, int32:start_depth
+) never fails {
+    SourceSpan:open_sp = (raw cur_tok(ps, ts)).span;
+    if ((raw peek_kind(ps, ts)) != TokenKind.LBrace) {
+        drop parse_err(ps, diags, DiagCode.EShdParse, open_sp, "expected '{' to start block");
+        pass raw add_stmt(ps, diags, raw empty_stmt(AstStmtKind.Invalid, open_sp));
+    }
+    drop bump(ps, ts); // consume '{'
+
+    List<StmtFrame>:frames = raw list_init::<StmtFrame>(32i64);
+    int64:fsp = 0i64;
+    List<AstStmtId>:stmt_stack = raw list_init::<AstStmtId>(64i64);
+    int64:ssp = 0i64;
+    List<AstSwitchCase>:case_stack = raw list_init::<AstSwitchCase>(16i64);
+    int64:csp = 0i64;
+
+    drop list_push(@frames, raw make_stmt_frame(StmtFrameKind.Root, start_depth, open_sp));
+    StmtFrame:bf0 = raw make_stmt_frame(StmtFrameKind.Block, start_depth, open_sp);
+    bf0.stmt_base = 0i64;
+    drop list_push(@frames, bf0);
+    fsp = 2i64;
+
+    AstStmtId:result_blk = NO_AST_STMT;
+    AstStmtId:delivered = NO_AST_STMT;
+    bool:has_delivered = false;
+    int64:fuel = (ts.tokens.count *% 8i64) +% 1024i64;
+
+    while ((fsp > 0i64) && (fuel > 0i64)) decreases fuel {
+        fuel = fuel -% 1i64;
+
+        // 1. Deliver a completed child block/statement to the current top frame.
+        if (has_delivered) {
+            has_delivered = false;
+            StmtFrame:top = frames[fsp -% 1i64];
+            if (top.kind == StmtFrameKind.Root) {
+                result_blk = delivered;
+                fsp = 0i64;
+                break;
+            }
+            if ((top.kind == StmtFrameKind.Block) || (top.kind == StmtFrameKind.Continuing)) {
+                if (delivered.id >= 0i32) {
+                    if (ssp < stmt_stack.count) { stmt_stack[ssp] = delivered; } else { drop list_push(@stmt_stack, delivered); }
+                    ssp = ssp +% 1i64;
+                }
+                continue;
+            }
+            if (top.kind == StmtFrameKind.StandaloneBlock) {
+                fsp = fsp -% 1i64;
+                if (delivered.id >= 0i32) {
+                    ps.ast.stmts[delivered.id => int64].has_if_cond = top.has_if_cond;
+                    ps.ast.stmts[delivered.id => int64].if_cond_expr = top.if_cond_expr;
+                }
+                has_delivered = true;
+                continue;
+            }
+            if (top.kind == StmtFrameKind.IfWaitThen) {
+                if ((raw peek_kind(ps, ts)) == TokenKind.KwElse) {
+                    drop bump(ps, ts);
+                    if ((raw peek_kind(ps, ts)) == TokenKind.KwIf) {
+                        Token:eit = raw advance(ps, ts);
+                        int32:nd = top.depth +% 1i32;
+                        if (raw ast_depth_exceeded(nd, ps.lim.max_ast_depth)) {
+                            drop parse_err(ps, diags, DiagCode.EShdLimit, eit.span, "AST nesting depth exceeds max_ast_depth (64)");
+                            drop sync_to_stmt(ps, ts);
+                            fsp = fsp -% 1i64;
+                            AstStmt:ifs = raw empty_stmt(AstStmtKind.If, top.span);
+                            ifs.expr = top.expr; ifs.body = delivered;
+                            ifs.has_if_cond = top.has_if_cond; ifs.if_cond_expr = top.if_cond_expr;
+                            delivered = raw add_stmt(ps, diags, ifs);
+                            has_delivered = true;
+                            continue;
+                        }
+                        AstExprId:ec = raw parse_expr(ps, ts, diags, nd);
+                        if ((raw peek_kind(ps, ts)) != TokenKind.LBrace) {
+                            drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "expected '{' after 'else if' condition");
+                            drop sync_to_stmt(ps, ts);
+                            fsp = fsp -% 1i64;
+                            AstStmt:ifs = raw empty_stmt(AstStmtKind.If, top.span);
+                            ifs.expr = top.expr; ifs.body = delivered;
+                            ifs.has_if_cond = top.has_if_cond; ifs.if_cond_expr = top.if_cond_expr;
+                            delivered = raw add_stmt(ps, diags, ifs);
+                            has_delivered = true;
+                            continue;
+                        }
+                        Token:ebt = raw advance(ps, ts);
+                        frames[fsp -% 1i64].kind = StmtFrameKind.IfWaitElse;
+                        frames[fsp -% 1i64].then_blk = delivered;
+
+                        StmtFrame:nf = raw make_stmt_frame(StmtFrameKind.IfWaitThen, nd, eit.span);
+                        nf.expr = ec;
+                        if (fsp < frames.count) { frames[fsp] = nf; } else { drop list_push(@frames, nf); }
+                        fsp = fsp +% 1i64;
+
+                        StmtFrame:nb = raw make_stmt_frame(StmtFrameKind.Block, nd, ebt.span);
+                        nb.stmt_base = ssp;
+                        if (fsp < frames.count) { frames[fsp] = nb; } else { drop list_push(@frames, nb); }
+                        fsp = fsp +% 1i64;
+                        continue;
+                    }
+                    // `else { ... }`
+                    if ((raw peek_kind(ps, ts)) == TokenKind.LBrace) {
+                        Token:ebt = raw advance(ps, ts);
+                        frames[fsp -% 1i64].kind = StmtFrameKind.IfWaitElse;
+                        frames[fsp -% 1i64].then_blk = delivered;
+                        StmtFrame:nb = raw make_stmt_frame(StmtFrameKind.Block, top.depth, ebt.span);
+                        nb.stmt_base = ssp;
+                        if (fsp < frames.count) { frames[fsp] = nb; } else { drop list_push(@frames, nb); }
+                        fsp = fsp +% 1i64;
+                        continue;
+                    }
+                    drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "expected '{' or 'if' after 'else'");
+                }
+                fsp = fsp -% 1i64;
+                AstStmt:ifs = raw empty_stmt(AstStmtKind.If, top.span);
+                ifs.expr = top.expr; ifs.body = delivered; ifs.else_stmt = NO_AST_STMT;
+                ifs.has_if_cond = top.has_if_cond; ifs.if_cond_expr = top.if_cond_expr;
+                delivered = raw add_stmt(ps, diags, ifs);
+                has_delivered = true;
+                continue;
+            }
+            if (top.kind == StmtFrameKind.IfWaitElse) {
+                fsp = fsp -% 1i64;
+                AstStmt:ifs = raw empty_stmt(AstStmtKind.If, top.span);
+                ifs.expr = top.expr; ifs.body = top.then_blk; ifs.else_stmt = delivered;
+                ifs.has_if_cond = top.has_if_cond; ifs.if_cond_expr = top.if_cond_expr;
+                delivered = raw add_stmt(ps, diags, ifs);
+                has_delivered = true;
+                continue;
+            }
+            if (top.kind == StmtFrameKind.ForWaitBody) {
+                fsp = fsp -% 1i64;
+                AstStmt:fs = raw empty_stmt(AstStmtKind.For, top.span);
+                fs.init_stmt = top.init_stmt; fs.expr = top.expr; fs.update_stmt = top.update_stmt;
+                fs.body = delivered;
+                fs.has_max_trips = top.has_max_trips; fs.max_trips_expr = top.max_trips_expr;
+                fs.has_if_cond = top.has_if_cond; fs.if_cond_expr = top.if_cond_expr;
+                delivered = raw add_stmt(ps, diags, fs);
+                has_delivered = true;
+                continue;
+            }
+            if (top.kind == StmtFrameKind.WhileWaitBody) {
+                fsp = fsp -% 1i64;
+                AstStmt:ws = raw empty_stmt(AstStmtKind.While, top.span);
+                ws.expr = top.expr; ws.body = delivered;
+                ws.has_max_trips = top.has_max_trips; ws.max_trips_expr = top.max_trips_expr;
+                ws.has_if_cond = top.has_if_cond; ws.if_cond_expr = top.if_cond_expr;
+                delivered = raw add_stmt(ps, diags, ws);
+                has_delivered = true;
+                continue;
+            }
+            if (top.kind == StmtFrameKind.LoopWaitBody) {
+                fsp = fsp -% 1i64;
+                AstStmt:ls = raw empty_stmt(AstStmtKind.Loop, top.span);
+                ls.body = delivered;
+                ls.cont_block = top.cont_block;
+                ls.break_if_expr = top.break_if_expr;
+                ls.has_max_trips = top.has_max_trips; ls.max_trips_expr = top.max_trips_expr;
+                ls.has_if_cond = top.has_if_cond; ls.if_cond_expr = top.if_cond_expr;
+                delivered = raw add_stmt(ps, diags, ls);
+                has_delivered = true;
+                continue;
+            }
+            if (top.kind == StmtFrameKind.SwitchCaseBody) {
+                fsp = fsp -% 1i64;
+                AstSwitchCase:sc = AstSwitchCase{
+                    selectors_start: top.sel_start, selectors_count: top.sel_count,
+                    is_default: top.case_is_default, body: delivered, span: top.span
+                };
+                if (csp < case_stack.count) { case_stack[csp] = sc; } else { drop list_push(@case_stack, sc); }
+                csp = csp +% 1i64;
+                if (top.case_is_default && (fsp > 0i64)) {
+                    frames[fsp -% 1i64].has_default = true;
+                }
+                continue;
+            }
+            continue;
+        }
+
+        // 2. Active SwitchClauses frame: parse `case ... { ... }` / `default { ... }` / `}`
+        StmtFrame:cur = frames[fsp -% 1i64];
+        if (cur.kind == StmtFrameKind.SwitchClauses) {
+            Token:t = raw cur_tok(ps, ts);
+            if ((t.kind == TokenKind.RBrace) || (t.kind == TokenKind.Eof)) {
+                if (t.kind == TokenKind.RBrace) { drop bump(ps, ts); }
+                else { drop parse_err(ps, diags, DiagCode.EShdParse, t.span, "unterminated switch statement"); }
+                int32:c_start = ps.ast.switch_cases.count =>! int32;
+                int64:ci = cur.case_base;
+                while (ci < csp) decreases (csp - ci) {
+                    drop list_push(@ps.ast.switch_cases, case_stack[ci]);
+                    ci = ci +% 1i64;
+                }
+                int32:c_cnt = (csp -% cur.case_base) =>! int32;
+                csp = cur.case_base;
+                if (!cur.has_default) {
+                    drop parse_err(ps, diags, DiagCode.EShdParse, cur.span, "switch statement requires a 'default' clause in NpkSL v1");
+                }
+                fsp = fsp -% 1i64;
+                AstStmt:sw = raw empty_stmt(AstStmtKind.Switch, cur.span);
+                sw.expr = cur.expr; sw.cases_start = c_start; sw.cases_count = c_cnt;
+                sw.has_default = cur.has_default;
+                sw.has_if_cond = cur.has_if_cond; sw.if_cond_expr = cur.if_cond_expr;
+                delivered = raw add_stmt(ps, diags, sw);
+                has_delivered = true;
+                continue;
+            }
+            if ((t.kind == TokenKind.KwCase) || (t.kind == TokenKind.KwDefault)) {
+                drop bump(ps, ts);
+                bool:is_def = (t.kind == TokenKind.KwDefault);
+                int32:s_start = ps.ast.expr_args.count =>! int32;
+                int32:s_cnt = 0i32;
+                if (t.kind == TokenKind.KwCase) {
+                    int64:cfuel = 64i64;
+                    while (cfuel > 0i64) decreases cfuel {
+                        cfuel = cfuel -% 1i64;
+                        if ((raw peek_kind(ps, ts)) == TokenKind.KwDefault) {
+                            drop bump(ps, ts);
+                            is_def = true;
+                        } else {
+                            AstExprId:se = raw parse_expr(ps, ts, diags, cur.depth);
+                            drop list_push(@ps.ast.expr_args, se);
+                            s_cnt = s_cnt +% 1i32;
+                        }
+                        if ((raw peek_kind(ps, ts)) == TokenKind.Comma) {
+                            drop bump(ps, ts);
+                            TokenKind:ak = raw peek_kind(ps, ts);
+                            if ((ak == TokenKind.Colon) || (ak == TokenKind.LBrace)) { break; }
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                if ((raw peek_kind(ps, ts)) == TokenKind.Colon) { drop bump(ps, ts); }
+                if ((raw peek_kind(ps, ts)) != TokenKind.LBrace) {
+                    drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "expected '{' for switch clause body");
+                    drop sync_to_stmt(ps, ts);
+                    continue;
+                }
+                Token:bt = raw advance(ps, ts);
+                StmtFrame:cf = raw make_stmt_frame(StmtFrameKind.SwitchCaseBody, cur.depth, t.span);
+                cf.sel_start = s_start; cf.sel_count = s_cnt; cf.case_is_default = is_def;
+                if (fsp < frames.count) { frames[fsp] = cf; } else { drop list_push(@frames, cf); }
+                fsp = fsp +% 1i64;
+                StmtFrame:bf = raw make_stmt_frame(StmtFrameKind.Block, cur.depth, bt.span);
+                bf.stmt_base = ssp;
+                if (fsp < frames.count) { frames[fsp] = bf; } else { drop list_push(@frames, bf); }
+                fsp = fsp +% 1i64;
+                continue;
+            }
+            drop parse_err(ps, diags, DiagCode.EShdParse, t.span, "expected 'case', 'default', or '}' inside switch");
+            drop bump(ps, ts);
+            continue;
+        }
+
+        // 3. Active Block or Continuing frame
+        if ((cur.kind != StmtFrameKind.Block) && (cur.kind != StmtFrameKind.Continuing)) {
+            fsp = fsp -% 1i64;
+            continue;
+        }
+
+        Token:t = raw cur_tok(ps, ts);
+        TokenKind:k = t.kind;
+
+        // End of block `}` (or unexpected EOF)
+        if ((k == TokenKind.RBrace) || (k == TokenKind.Eof)) {
+            if (k == TokenKind.RBrace) { drop bump(ps, ts); }
+            else { drop parse_err(ps, diags, DiagCode.EShdParse, t.span, "expected '}' to close block"); }
+            int32:st_start = ps.ast.stmt_list.count =>! int32;
+            int64:si = cur.stmt_base;
+            while (si < ssp) decreases (ssp - si) {
+                drop list_push(@ps.ast.stmt_list, stmt_stack[si]);
+                si = si +% 1i64;
+            }
+            int32:st_cnt = (ssp -% cur.stmt_base) =>! int32;
+            ssp = cur.stmt_base;
+            AstStmt:bs = raw empty_stmt(AstStmtKind.Block, cur.span);
+            bs.stmts_start = st_start; bs.stmts_count = st_cnt;
+            AstStmtId:bid = raw add_stmt(ps, diags, bs);
+            fsp = fsp -% 1i64;
+
+            if (cur.kind == StmtFrameKind.Continuing) {
+                // Attach continuing block & break-if condition to enclosing loop body's LoopWaitBody frame
+                if (fsp >= 2i64) {
+                    frames[fsp -% 2i64].cont_block = bid;
+                    frames[fsp -% 2i64].break_if_expr = cur.break_if_expr;
+                }
+                continue;
+            }
+            delivered = bid;
+            has_delivered = true;
+            continue;
+        }
+
+        // Empty statement `;`
+        if (k == TokenKind.Semi) {
+            drop bump(ps, ts);
+            continue;
+        }
+
+        // `continuing { ... }` inside a `loop { ... }` body
+        if (k == TokenKind.KwContinuing) {
+            drop bump(ps, ts);
+            if ((!cur.is_loop_body) || cur.has_continuing) {
+                drop parse_err(ps, diags, DiagCode.EShdParse, t.span, "'continuing' is only allowed once at the end of a 'loop' body");
+            }
+            frames[fsp -% 1i64].has_continuing = true;
+            if ((raw peek_kind(ps, ts)) != TokenKind.LBrace) {
+                drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "expected '{' after 'continuing'");
+                drop sync_to_stmt(ps, ts);
+                continue;
+            }
+            Token:bt = raw advance(ps, ts);
+            int32:nd = cur.depth +% 1i32;
+            if (raw ast_depth_exceeded(nd, ps.lim.max_ast_depth)) {
+                drop parse_err(ps, diags, DiagCode.EShdLimit, bt.span, "AST nesting depth exceeds max_ast_depth (64)");
+                drop sync_to_stmt(ps, ts);
+                continue;
+            }
+            StmtFrame:cf = raw make_stmt_frame(StmtFrameKind.Continuing, nd, t.span);
+            cf.stmt_base = ssp;
+            if (fsp < frames.count) { frames[fsp] = cf; } else { drop list_push(@frames, cf); }
+            fsp = fsp +% 1i64;
+            continue;
+        }
+
+        // Statement attributes (`@if(COND)` and/or `@max_trips(N)`)
+        AstAttrs:sattrs = raw empty_attrs(t.span);
+        if (raw is_attr_token(k)) {
+            sattrs = raw parse_attrs(ps, ts, diags, cur.depth);
+            t = raw cur_tok(ps, ts);
+            k = t.kind;
+        }
+
+        // Standalone nested `{ ... }` block
+        if (k == TokenKind.LBrace) {
+            if (sattrs.has_max_trips) {
+                drop parse_err(ps, diags, DiagCode.EShdParse, sattrs.span, "@max_trips is only valid on for/while/loop");
+            }
+            int32:nd = cur.depth +% 1i32;
+            if (raw ast_depth_exceeded(nd, ps.lim.max_ast_depth)) {
+                drop parse_err(ps, diags, DiagCode.EShdLimit, t.span, "AST nesting depth exceeds max_ast_depth (64)");
+                drop bump(ps, ts);
+                drop sync_to_stmt(ps, ts);
+                continue;
+            }
+            drop bump(ps, ts);
+            StmtFrame:sf = raw make_stmt_frame(StmtFrameKind.StandaloneBlock, nd, t.span);
+            sf.has_if_cond = sattrs.has_if_cond; sf.if_cond_expr = sattrs.if_cond_expr;
+            if (fsp < frames.count) { frames[fsp] = sf; } else { drop list_push(@frames, sf); }
+            fsp = fsp +% 1i64;
+            StmtFrame:bf = raw make_stmt_frame(StmtFrameKind.Block, nd, t.span);
+            bf.stmt_base = ssp;
+            if (fsp < frames.count) { frames[fsp] = bf; } else { drop list_push(@frames, bf); }
+            fsp = fsp +% 1i64;
+            continue;
+        }
+
+        // `if cond { ... } [else ...]`
+        if (k == TokenKind.KwIf) {
+            if (sattrs.has_max_trips) {
+                drop parse_err(ps, diags, DiagCode.EShdParse, sattrs.span, "@max_trips is only valid on for/while/loop");
+            }
+            int32:nd = cur.depth +% 1i32;
+            if (raw ast_depth_exceeded(nd, ps.lim.max_ast_depth)) {
+                drop parse_err(ps, diags, DiagCode.EShdLimit, t.span, "AST nesting depth exceeds max_ast_depth (64)");
+                drop bump(ps, ts);
+                drop sync_to_stmt(ps, ts);
+                continue;
+            }
+            drop bump(ps, ts);
+            AstExprId:cond = raw parse_expr(ps, ts, diags, nd);
+            if ((raw peek_kind(ps, ts)) != TokenKind.LBrace) {
+                drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "expected '{' after 'if' condition");
+                drop sync_to_stmt(ps, ts);
+                continue;
+            }
+            Token:bt = raw advance(ps, ts);
+            StmtFrame:iff = raw make_stmt_frame(StmtFrameKind.IfWaitThen, nd, t.span);
+            iff.expr = cond;
+            iff.has_if_cond = sattrs.has_if_cond; iff.if_cond_expr = sattrs.if_cond_expr;
+            if (fsp < frames.count) { frames[fsp] = iff; } else { drop list_push(@frames, iff); }
+            fsp = fsp +% 1i64;
+            StmtFrame:bf = raw make_stmt_frame(StmtFrameKind.Block, nd, bt.span);
+            bf.stmt_base = ssp;
+            if (fsp < frames.count) { frames[fsp] = bf; } else { drop list_push(@frames, bf); }
+            fsp = fsp +% 1i64;
+            continue;
+        }
+
+        // `switch expr { case ... { ... } default { ... } }`
+        if (k == TokenKind.KwSwitch) {
+            if (sattrs.has_max_trips) {
+                drop parse_err(ps, diags, DiagCode.EShdParse, sattrs.span, "@max_trips is only valid on for/while/loop");
+            }
+            int32:nd = cur.depth +% 1i32;
+            if (raw ast_depth_exceeded(nd, ps.lim.max_ast_depth)) {
+                drop parse_err(ps, diags, DiagCode.EShdLimit, t.span, "AST nesting depth exceeds max_ast_depth (64)");
+                drop bump(ps, ts);
+                drop sync_to_stmt(ps, ts);
+                continue;
+            }
+            drop bump(ps, ts);
+            AstExprId:sel = raw parse_expr(ps, ts, diags, nd);
+            if ((raw peek_kind(ps, ts)) != TokenKind.LBrace) {
+                drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "expected '{' after switch selector");
+                drop sync_to_stmt(ps, ts);
+                continue;
+            }
+            drop bump(ps, ts);
+            StmtFrame:swf = raw make_stmt_frame(StmtFrameKind.SwitchClauses, nd, t.span);
+            swf.expr = sel; swf.case_base = csp;
+            swf.has_if_cond = sattrs.has_if_cond; swf.if_cond_expr = sattrs.if_cond_expr;
+            if (fsp < frames.count) { frames[fsp] = swf; } else { drop list_push(@frames, swf); }
+            fsp = fsp +% 1i64;
+            continue;
+        }
+
+        // `for ( [init]; [cond]; [update] ) { ... }`
+        if (k == TokenKind.KwFor) {
+            int32:nd = cur.depth +% 1i32;
+            if (raw ast_depth_exceeded(nd, ps.lim.max_ast_depth)) {
+                drop parse_err(ps, diags, DiagCode.EShdLimit, t.span, "AST nesting depth exceeds max_ast_depth (64)");
+                drop bump(ps, ts);
+                drop sync_to_stmt(ps, ts);
+                continue;
+            }
+            drop bump(ps, ts);
+            if ((raw peek_kind(ps, ts)) == TokenKind.LParen) { drop bump(ps, ts); }
+            else { drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "expected '(' after 'for'"); }
+            AstStmtId:init_s = NO_AST_STMT;
+            if ((raw peek_kind(ps, ts)) != TokenKind.Semi) {
+                init_s = raw parse_simple_stmt(ps, ts, diags, nd, false);
+            }
+            if ((raw peek_kind(ps, ts)) == TokenKind.Semi) { drop bump(ps, ts); }
+            else { drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "expected ';' after for-init"); }
+            AstExprId:cond_e = NO_AST_EXPR;
+            if ((raw peek_kind(ps, ts)) != TokenKind.Semi) {
+                cond_e = raw parse_expr(ps, ts, diags, nd);
+            }
+            if ((raw peek_kind(ps, ts)) == TokenKind.Semi) { drop bump(ps, ts); }
+            else { drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "expected ';' after for-condition"); }
+            AstStmtId:upd_s = NO_AST_STMT;
+            if ((raw peek_kind(ps, ts)) != TokenKind.RParen) {
+                upd_s = raw parse_simple_stmt(ps, ts, diags, nd, false);
+            }
+            if ((raw peek_kind(ps, ts)) == TokenKind.RParen) { drop bump(ps, ts); }
+            else { drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "expected ')' after for header"); }
+            if ((raw peek_kind(ps, ts)) != TokenKind.LBrace) {
+                drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "expected '{' for 'for' body");
+                drop sync_to_stmt(ps, ts);
+                continue;
+            }
+            Token:bt = raw advance(ps, ts);
+            StmtFrame:ff = raw make_stmt_frame(StmtFrameKind.ForWaitBody, nd, t.span);
+            ff.init_stmt = init_s; ff.expr = cond_e; ff.update_stmt = upd_s;
+            ff.has_max_trips = sattrs.has_max_trips; ff.max_trips_expr = sattrs.max_trips_expr;
+            ff.has_if_cond = sattrs.has_if_cond; ff.if_cond_expr = sattrs.if_cond_expr;
+            if (fsp < frames.count) { frames[fsp] = ff; } else { drop list_push(@frames, ff); }
+            fsp = fsp +% 1i64;
+            StmtFrame:bf = raw make_stmt_frame(StmtFrameKind.Block, nd, bt.span);
+            bf.stmt_base = ssp;
+            if (fsp < frames.count) { frames[fsp] = bf; } else { drop list_push(@frames, bf); }
+            fsp = fsp +% 1i64;
+            continue;
+        }
+
+        // `while cond { ... }`
+        if (k == TokenKind.KwWhile) {
+            int32:nd = cur.depth +% 1i32;
+            if (raw ast_depth_exceeded(nd, ps.lim.max_ast_depth)) {
+                drop parse_err(ps, diags, DiagCode.EShdLimit, t.span, "AST nesting depth exceeds max_ast_depth (64)");
+                drop bump(ps, ts);
+                drop sync_to_stmt(ps, ts);
+                continue;
+            }
+            drop bump(ps, ts);
+            AstExprId:cond = raw parse_expr(ps, ts, diags, nd);
+            if ((raw peek_kind(ps, ts)) != TokenKind.LBrace) {
+                drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "expected '{' after 'while' condition");
+                drop sync_to_stmt(ps, ts);
+                continue;
+            }
+            Token:bt = raw advance(ps, ts);
+            StmtFrame:wf = raw make_stmt_frame(StmtFrameKind.WhileWaitBody, nd, t.span);
+            wf.expr = cond;
+            wf.has_max_trips = sattrs.has_max_trips; wf.max_trips_expr = sattrs.max_trips_expr;
+            wf.has_if_cond = sattrs.has_if_cond; wf.if_cond_expr = sattrs.if_cond_expr;
+            if (fsp < frames.count) { frames[fsp] = wf; } else { drop list_push(@frames, wf); }
+            fsp = fsp +% 1i64;
+            StmtFrame:bf = raw make_stmt_frame(StmtFrameKind.Block, nd, bt.span);
+            bf.stmt_base = ssp;
+            if (fsp < frames.count) { frames[fsp] = bf; } else { drop list_push(@frames, bf); }
+            fsp = fsp +% 1i64;
+            continue;
+        }
+
+        // `loop { ... [continuing { ... [break if cond;] }] }`
+        if (k == TokenKind.KwLoop) {
+            int32:nd = cur.depth +% 1i32;
+            if (raw ast_depth_exceeded(nd, ps.lim.max_ast_depth)) {
+                drop parse_err(ps, diags, DiagCode.EShdLimit, t.span, "AST nesting depth exceeds max_ast_depth (64)");
+                drop bump(ps, ts);
+                drop sync_to_stmt(ps, ts);
+                continue;
+            }
+            drop bump(ps, ts);
+            if ((raw peek_kind(ps, ts)) != TokenKind.LBrace) {
+                drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "expected '{' after 'loop'");
+                drop sync_to_stmt(ps, ts);
+                continue;
+            }
+            Token:bt = raw advance(ps, ts);
+            StmtFrame:lf = raw make_stmt_frame(StmtFrameKind.LoopWaitBody, nd, t.span);
+            lf.has_max_trips = sattrs.has_max_trips; lf.max_trips_expr = sattrs.max_trips_expr;
+            lf.has_if_cond = sattrs.has_if_cond; lf.if_cond_expr = sattrs.if_cond_expr;
+            if (fsp < frames.count) { frames[fsp] = lf; } else { drop list_push(@frames, lf); }
+            fsp = fsp +% 1i64;
+            StmtFrame:bf = raw make_stmt_frame(StmtFrameKind.Block, nd, bt.span);
+            bf.stmt_base = ssp;
+            bf.is_loop_body = true;
+            if (fsp < frames.count) { frames[fsp] = bf; } else { drop list_push(@frames, bf); }
+            fsp = fsp +% 1i64;
+            continue;
+        }
+
+        // `break;` or `break if cond;` (inside continuing)
+        if (k == TokenKind.KwBreak) {
+            drop bump(ps, ts);
+            if ((raw peek_kind(ps, ts)) == TokenKind.KwIf) {
+                drop bump(ps, ts);
+                AstExprId:bc = raw parse_expr(ps, ts, diags, cur.depth);
+                if ((raw peek_kind(ps, ts)) == TokenKind.Semi) { drop bump(ps, ts); }
+                else { drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "expected ';' after 'break if'"); drop sync_to_stmt(ps, ts); }
+                if (cur.kind != StmtFrameKind.Continuing) {
+                    drop parse_err(ps, diags, DiagCode.EShdParse, t.span, "'break if' is only allowed inside a 'continuing' block");
+                } else {
+                    frames[fsp -% 1i64].break_if_expr = bc;
+                }
+                continue;
+            }
+            if ((raw peek_kind(ps, ts)) == TokenKind.Semi) { drop bump(ps, ts); }
+            else { drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "expected ';' after 'break'"); drop sync_to_stmt(ps, ts); }
+            AstStmt:bs = raw empty_stmt(AstStmtKind.Break, t.span);
+            bs.has_if_cond = sattrs.has_if_cond; bs.if_cond_expr = sattrs.if_cond_expr;
+            AstStmtId:sid = raw add_stmt(ps, diags, bs);
+            if (ssp < stmt_stack.count) { stmt_stack[ssp] = sid; } else { drop list_push(@stmt_stack, sid); }
+            ssp = ssp +% 1i64;
+            continue;
+        }
+
+        // `continue;`
+        if (k == TokenKind.KwContinue) {
+            drop bump(ps, ts);
+            if ((raw peek_kind(ps, ts)) == TokenKind.Semi) { drop bump(ps, ts); }
+            else { drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "expected ';' after 'continue'"); drop sync_to_stmt(ps, ts); }
+            AstStmt:cs = raw empty_stmt(AstStmtKind.Continue, t.span);
+            cs.has_if_cond = sattrs.has_if_cond; cs.if_cond_expr = sattrs.if_cond_expr;
+            AstStmtId:sid = raw add_stmt(ps, diags, cs);
+            if (ssp < stmt_stack.count) { stmt_stack[ssp] = sid; } else { drop list_push(@stmt_stack, sid); }
+            ssp = ssp +% 1i64;
+            continue;
+        }
+
+        // `return [expr];`
+        if (k == TokenKind.KwReturn) {
+            drop bump(ps, ts);
+            AstExprId:re = NO_AST_EXPR;
+            if ((raw peek_kind(ps, ts)) != TokenKind.Semi) {
+                re = raw parse_expr(ps, ts, diags, cur.depth);
+            }
+            if ((raw peek_kind(ps, ts)) == TokenKind.Semi) { drop bump(ps, ts); }
+            else { drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "expected ';' after 'return'"); drop sync_to_stmt(ps, ts); }
+            AstStmt:rs = raw empty_stmt(AstStmtKind.Return, t.span);
+            rs.expr = re;
+            rs.has_if_cond = sattrs.has_if_cond; rs.if_cond_expr = sattrs.if_cond_expr;
+            AstStmtId:sid = raw add_stmt(ps, diags, rs);
+            if (ssp < stmt_stack.count) { stmt_stack[ssp] = sid; } else { drop list_push(@stmt_stack, sid); }
+            ssp = ssp +% 1i64;
+            continue;
+        }
+
+        // `discard;`
+        if (k == TokenKind.KwDiscard) {
+            drop bump(ps, ts);
+            if ((raw peek_kind(ps, ts)) == TokenKind.Semi) { drop bump(ps, ts); }
+            else { drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "expected ';' after 'discard'"); drop sync_to_stmt(ps, ts); }
+            AstStmt:ds = raw empty_stmt(AstStmtKind.Discard, t.span);
+            ds.has_if_cond = sattrs.has_if_cond; ds.if_cond_expr = sattrs.if_cond_expr;
+            AstStmtId:sid = raw add_stmt(ps, diags, ds);
+            if (ssp < stmt_stack.count) { stmt_stack[ssp] = sid; } else { drop list_push(@stmt_stack, sid); }
+            ssp = ssp +% 1i64;
+            continue;
+        }
+
+        // `const_assert expr;`
+        if (k == TokenKind.KwConstAssert) {
+            drop bump(ps, ts);
+            AstExprId:ce = raw parse_expr(ps, ts, diags, cur.depth);
+            if ((raw peek_kind(ps, ts)) == TokenKind.Semi) { drop bump(ps, ts); }
+            else { drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "expected ';' after 'const_assert'"); drop sync_to_stmt(ps, ts); }
+            AstStmt:cas = raw empty_stmt(AstStmtKind.ConstAssert, t.span);
+            cas.expr = ce;
+            cas.has_if_cond = sattrs.has_if_cond; cas.if_cond_expr = sattrs.if_cond_expr;
+            AstStmtId:sid = raw add_stmt(ps, diags, cas);
+            if (ssp < stmt_stack.count) { stmt_stack[ssp] = sid; } else { drop list_push(@stmt_stack, sid); }
+            ssp = ssp +% 1i64;
+            continue;
+        }
+
+        // Unsupported directive/keyword inside block
+        if (k == TokenKind.KwUnsupported) {
+            drop bump(ps, ts);
+            drop sync_to_stmt(ps, ts);
+            continue;
+        }
+
+        // Simple statement: let / var / const / assignment / ++ / -- / call
+        if (sattrs.has_max_trips) {
+            drop parse_err(ps, diags, DiagCode.EShdParse, sattrs.span, "@max_trips is only valid on for/while/loop");
+        }
+        AstStmtId:sid = raw parse_simple_stmt(ps, ts, diags, cur.depth, true);
+        if (sid.id >= 0i32) {
+            ps.ast.stmts[sid.id => int64].has_if_cond = sattrs.has_if_cond;
+            ps.ast.stmts[sid.id => int64].if_cond_expr = sattrs.if_cond_expr;
+            if (ssp < stmt_stack.count) { stmt_stack[ssp] = sid; } else { drop list_push(@stmt_stack, sid); }
+            ssp = ssp +% 1i64;
+        }
+    }
+
+    pass result_blk;
+};
+
+// --- Top-Level Declaration Parser ------------------------------------------
+
+func:empty_decl = AstDecl(AstDeclKind:k, SourceSpan:sp) pure never fails {
+    pass AstDecl{
+        kind: k, name_ident_idx: -1i32, attrs: raw empty_attrs(sp),
+        pruned: false, span: sp,
+        import_path_idx: -1i32, import_full_idx: -1i32,
+        import_items_start: 0i32, import_items_count: 0i32,
+        ty: NO_AST_TYPE, expr: NO_AST_EXPR, addr_space: AddressSpace.Function,
+        fields_start: 0i32, fields_count: 0i32,
+        params_start: 0i32, params_count: 0i32,
+        ret_type: NO_AST_TYPE, ret_attrs: raw empty_attrs(sp), body: NO_AST_STMT
+    };
+};
+
+func:push_import_path = int32(Parser->:ps, string:p) never fails {
+    int32:idx = ps.ast.import_paths.count =>! int32;
+    drop list_push(@ps.ast.import_paths, string_concat(p, ""));
+    pass idx;
+};
+
+func:parse_top_level_decl = NIL(
+    Parser->:ps, TokenStream->:ts, DiagList->:diags
+) never fails {
+    Token:t0 = raw cur_tok(ps, ts);
+    if (t0.kind == TokenKind.Semi) { drop bump(ps, ts); pass NIL; }
+    if (t0.kind == TokenKind.KwUnsupported) {
+        drop bump(ps, ts);
+        drop sync_to_top_level(ps, ts);
+        pass NIL;
+    }
+
+    AstAttrs:attrs = raw parse_attrs(ps, ts, diags, 0i32);
+    Token:t = raw cur_tok(ps, ts);
+    TokenKind:k = t.kind;
+
+    // 1. `import mod;` / `import mod::sym;` / `import mod::{a, b};`
+    if (k == TokenKind.KwImport) {
+        drop bump(ps, ts);
+        Token:seg0 = raw cur_tok(ps, ts);
+        if (seg0.kind != TokenKind.Ident) {
+            drop parse_err(ps, diags, DiagCode.EShdImport, seg0.span, "expected module name after 'import'");
+            drop sync_to_top_level(ps, ts);
+            pass NIL;
+        }
+        drop bump(ps, ts);
+        string:parent_path = raw tok_ident_str(ts, seg0.ident_idx);
+        string:full_path = string_concat(parent_path, "");
+        int32:last_ident = seg0.ident_idx;
+        int32:seg_cnt = 1i32;
+        int32:items_start = ps.ast.import_items.count =>! int32;
+        int32:items_cnt = 0i32;
+        bool:braced = false;
+
+        int64:pfuel = 32i64;
+        while (((raw peek_kind(ps, ts)) == TokenKind.ColonColon) && (pfuel > 0i64)) decreases pfuel {
+            pfuel = pfuel -% 1i64;
+            drop bump(ps, ts);
+            Token:nt = raw cur_tok(ps, ts);
+            if (nt.kind == TokenKind.LBrace) {
+                braced = true;
+                drop bump(ps, ts);
+                int64:bfuel = 128i64;
+                while (bfuel > 0i64) decreases bfuel {
+                    bfuel = bfuel -% 1i64;
+                    if ((raw peek_kind(ps, ts)) == TokenKind.RBrace) { break; }
+                    Token:it = raw cur_tok(ps, ts);
+                    if (it.kind == TokenKind.Ident) {
+                        drop bump(ps, ts);
+                        drop list_push(@ps.ast.import_items, it.ident_idx);
+                        items_cnt = items_cnt +% 1i32;
+                    } else {
+                        drop parse_err(ps, diags, DiagCode.EShdImport, it.span, "expected symbol name in import list");
+                        break;
+                    }
+                    if ((raw peek_kind(ps, ts)) == TokenKind.Comma) { drop bump(ps, ts); }
+                    else { break; }
+                }
+                if ((raw peek_kind(ps, ts)) == TokenKind.RBrace) { drop bump(ps, ts); }
+                else { drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "expected '}' closing import list"); }
+                break;
+            }
+            if (nt.kind == TokenKind.Ident) {
+                drop bump(ps, ts);
+                parent_path = string_concat(full_path, "");
+                full_path = string_concat(full_path, string_concat("::", raw tok_ident_str(ts, nt.ident_idx)));
+                last_ident = nt.ident_idx;
+                seg_cnt = seg_cnt +% 1i32;
+            } else {
+                drop parse_err(ps, diags, DiagCode.EShdImport, nt.span, "expected identifier or '{' after '::' in import");
+                break;
+            }
+        }
+        if ((raw peek_kind(ps, ts)) == TokenKind.Semi) { drop bump(ps, ts); }
+        else { drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "expected ';' after import declaration"); drop sync_to_top_level(ps, ts); }
+
+        AstDecl:d = raw empty_decl(AstDeclKind.Import, t.span);
+        d.attrs = attrs;
+        if (braced) {
+            d.import_path_idx = raw push_import_path(ps, full_path);
+            d.import_full_idx = -1i32;
+            d.import_items_start = items_start;
+            d.import_items_count = items_cnt;
+        } else if (seg_cnt == 1i32) {
+            d.import_path_idx = raw push_import_path(ps, full_path);
+            d.import_full_idx = -1i32;
+        } else {
+            d.import_path_idx = raw push_import_path(ps, parent_path);
+            d.import_full_idx = raw push_import_path(ps, full_path);
+            drop list_push(@ps.ast.import_items, last_ident);
+            d.import_items_start = items_start;
+            d.import_items_count = 1i32;
+        }
+        drop list_push(@ps.ast.decls, d);
+        pass NIL;
+    }
+
+    // 2. `const NAME [: Type] = Expr;`
+    if (k == TokenKind.KwConst) {
+        drop bump(ps, ts);
+        Token:nt = raw cur_tok(ps, ts);
+        int32:nid = -1i32;
+        if (nt.kind == TokenKind.Ident) { nid = nt.ident_idx; drop bump(ps, ts); }
+        else { drop parse_err(ps, diags, DiagCode.EShdParse, nt.span, "expected identifier after 'const'"); }
+        AstTypeId:ty = NO_AST_TYPE;
+        if ((raw peek_kind(ps, ts)) == TokenKind.Colon) {
+            drop bump(ps, ts);
+            ty = raw parse_type(ps, ts, diags, 0i32);
+        }
+        AstExprId:ex = NO_AST_EXPR;
+        if ((raw peek_kind(ps, ts)) == TokenKind.Eq) {
+            drop bump(ps, ts);
+            ex = raw parse_expr(ps, ts, diags, 0i32);
+        } else {
+            drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "expected '=' in module-scope const");
+        }
+        if ((raw peek_kind(ps, ts)) == TokenKind.Semi) { drop bump(ps, ts); }
+        else { drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "expected ';' after const declaration"); drop sync_to_top_level(ps, ts); }
+        AstDecl:d = raw empty_decl(AstDeclKind.Const, t.span);
+        d.name_ident_idx = nid; d.attrs = attrs; d.ty = ty; d.expr = ex;
+        drop list_push(@ps.ast.decls, d);
+        pass NIL;
+    }
+
+    // 3. `alias NAME = Type;`
+    if (k == TokenKind.KwAlias) {
+        drop bump(ps, ts);
+        Token:nt = raw cur_tok(ps, ts);
+        int32:nid = -1i32;
+        if (nt.kind == TokenKind.Ident) { nid = nt.ident_idx; drop bump(ps, ts); }
+        else { drop parse_err(ps, diags, DiagCode.EShdParse, nt.span, "expected identifier after 'alias'"); }
+        if ((raw peek_kind(ps, ts)) == TokenKind.Eq) { drop bump(ps, ts); }
+        else { drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "expected '=' in alias declaration"); }
+        AstTypeId:ty = raw parse_type(ps, ts, diags, 0i32);
+        if ((raw peek_kind(ps, ts)) == TokenKind.Semi) { drop bump(ps, ts); }
+        else { drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "expected ';' after alias declaration"); drop sync_to_top_level(ps, ts); }
+        AstDecl:d = raw empty_decl(AstDeclKind.Alias, t.span);
+        d.name_ident_idx = nid; d.attrs = attrs; d.ty = ty;
+        drop list_push(@ps.ast.decls, d);
+        pass NIL;
+    }
+
+    // 4. `const_assert Expr;`
+    if (k == TokenKind.KwConstAssert) {
+        drop bump(ps, ts);
+        AstExprId:ex = raw parse_expr(ps, ts, diags, 0i32);
+        if ((raw peek_kind(ps, ts)) == TokenKind.Semi) { drop bump(ps, ts); }
+        else { drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "expected ';' after const_assert"); drop sync_to_top_level(ps, ts); }
+        AstDecl:d = raw empty_decl(AstDeclKind.ConstAssert, t.span);
+        d.attrs = attrs; d.expr = ex;
+        drop list_push(@ps.ast.decls, d);
+        pass NIL;
+    }
+
+    // 5. `struct Name { [Attrs] field : Type, ... }` (CVE-2026-40393 <= 128 fields cap)
+    if (k == TokenKind.KwStruct) {
+        drop bump(ps, ts);
+        Token:nt = raw cur_tok(ps, ts);
+        int32:nid = -1i32;
+        if (nt.kind == TokenKind.Ident) { nid = nt.ident_idx; drop bump(ps, ts); }
+        else { drop parse_err(ps, diags, DiagCode.EShdParse, nt.span, "expected struct name"); }
+        if ((raw peek_kind(ps, ts)) != TokenKind.LBrace) {
+            drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "expected '{' after struct name");
+            drop sync_to_top_level(ps, ts);
+            pass NIL;
+        }
+        drop bump(ps, ts);
+        int32:f_start = ps.ast.struct_fields.count =>! int32;
+        int32:f_cnt = 0i32;
+        bool:cap_err = false;
+        int64:sfuel = ts.tokens.count +% 4i64;
+        while (sfuel > 0i64) decreases sfuel {
+            sfuel = sfuel -% 1i64;
+            TokenKind:fk = raw peek_kind(ps, ts);
+            if ((fk == TokenKind.RBrace) || (fk == TokenKind.Eof)) { break; }
+            SourceSpan:fsp_span = (raw cur_tok(ps, ts)).span;
+            AstAttrs:fattrs = raw parse_attrs(ps, ts, diags, 1i32);
+            Token:fn_tok = raw cur_tok(ps, ts);
+            if (fn_tok.kind != TokenKind.Ident) {
+                drop parse_err(ps, diags, DiagCode.EShdParse, fn_tok.span, "expected struct field name");
+                drop sync_to_stmt(ps, ts);
+                if ((raw peek_kind(ps, ts)) == TokenKind.Comma) { drop bump(ps, ts); }
+                continue;
+            }
+            drop bump(ps, ts);
+            if ((raw peek_kind(ps, ts)) == TokenKind.Colon) { drop bump(ps, ts); }
+            else { drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "expected ':' after struct field name"); }
+            AstTypeId:fty = raw parse_type(ps, ts, diags, 1i32);
+            if ((raw peek_kind(ps, ts)) == TokenKind.Comma) { drop bump(ps, ts); }
+
+            if ((f_cnt => int64) >= ps.lim.max_struct_fields) {
+                if (!cap_err) {
+                    cap_err = true;
+                    drop parse_err(ps, diags, DiagCode.EShdLimit, fsp_span, "struct exceeds max_struct_fields limit (128, CVE-2026-40393)");
+                }
+            } else {
+                drop list_push(@ps.ast.struct_fields, AstStructField{
+                    name_ident_idx: fn_tok.ident_idx, ty: fty, attrs: fattrs,
+                    pruned: false, span: fsp_span
+                });
+                f_cnt = f_cnt +% 1i32;
+            }
+        }
+        if ((raw peek_kind(ps, ts)) == TokenKind.RBrace) { drop bump(ps, ts); }
+        else { drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "expected '}' closing struct"); }
+        if ((raw peek_kind(ps, ts)) == TokenKind.Semi) { drop bump(ps, ts); }
+        if ((f_cnt == 0i32) && (!cap_err)) {
+            drop parse_err(ps, diags, DiagCode.EShdParse, t.span, "struct must declare at least one field");
+        }
+        AstDecl:d = raw empty_decl(AstDeclKind.Struct, t.span);
+        d.name_ident_idx = nid; d.attrs = attrs;
+        d.fields_start = f_start; d.fields_count = f_cnt;
+        drop list_push(@ps.ast.decls, d);
+        pass NIL;
+    }
+
+    // 6. Module-scope `var[<space[, access]>] name : Type [= expr];`
+    if (k == TokenKind.KwVar) {
+        drop bump(ps, ts);
+        AddressSpace:aspace = AddressSpace.ResourceHandle;
+        bool:explicit_space = false;
+        if ((raw peek_kind(ps, ts)) == TokenKind.Lt) {
+            explicit_space = true;
+            drop bump(ps, ts);
+            Token:st = raw cur_tok(ps, ts);
+            if (st.kind == TokenKind.Ident) {
+                string:snm = raw tok_ident_str(ts, st.ident_idx);
+                drop bump(ps, ts);
+                if (string_equals(snm, "uniform")) {
+                    aspace = AddressSpace.Uniform;
+                } else if (string_equals(snm, "workgroup")) {
+                    aspace = AddressSpace.Workgroup;
+                } else if (string_equals(snm, "push_constant")) {
+                    aspace = AddressSpace.PushConstant;
+                } else if (string_equals(snm, "storage")) {
+                    aspace = AddressSpace.StorageRead;
+                    if ((raw peek_kind(ps, ts)) == TokenKind.Comma) {
+                        drop bump(ps, ts);
+                        Token:acc = raw cur_tok(ps, ts);
+                        if (acc.kind == TokenKind.Ident) {
+                            string:anm = raw tok_ident_str(ts, acc.ident_idx);
+                            drop bump(ps, ts);
+                            if (string_equals(anm, "read")) { aspace = AddressSpace.StorageRead; }
+                            else if (string_equals(anm, "read_write")) { aspace = AddressSpace.StorageReadWrite; }
+                            else { drop parse_err(ps, diags, DiagCode.EShdUnsupported, acc.span, "unsupported storage access mode (expected read or read_write)"); }
+                        } else {
+                            drop parse_err(ps, diags, DiagCode.EShdParse, acc.span, "expected storage access mode after ','");
+                        }
+                    }
+                } else if (string_equals(snm, "private")) {
+                    drop parse_err(ps, diags, DiagCode.EShdUnsupported, st.span, "var<private> is not supported in NpkSL v1");
+                } else {
+                    drop parse_err(ps, diags, DiagCode.EShdUnsupported, st.span, "unsupported address space on module-scope var");
+                }
+            } else {
+                drop parse_err(ps, diags, DiagCode.EShdParse, st.span, "expected address space inside var<...>");
+            }
+            if (!(raw consume_template_gt(ps, ts))) {
+                drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "expected '>' closing var<...>");
+            }
+        }
+        if (attrs.has_push_constant) {
+            if (explicit_space && (aspace != AddressSpace.PushConstant)) {
+                drop parse_err(ps, diags, DiagCode.EShdParse, t.span, "@push_constant conflicts with explicit address space");
+            }
+            aspace = AddressSpace.PushConstant;
+        }
+        if (aspace == AddressSpace.PushConstant) {
+            if (ps.seen_push_const && (!attrs.has_if_cond)) {
+                drop parse_err(ps, diags, DiagCode.EShdUnsupported, t.span, "at most one @push_constant block is permitted per module");
+            }
+            ps.seen_push_const = true;
+        }
+        Token:nt = raw cur_tok(ps, ts);
+        int32:nid = -1i32;
+        if (nt.kind == TokenKind.Ident) { nid = nt.ident_idx; drop bump(ps, ts); }
+        else { drop parse_err(ps, diags, DiagCode.EShdParse, nt.span, "expected variable name after 'var'"); }
+        AstTypeId:ty = NO_AST_TYPE;
+        if ((raw peek_kind(ps, ts)) == TokenKind.Colon) {
+            drop bump(ps, ts);
+            ty = raw parse_type(ps, ts, diags, 0i32);
+        } else {
+            drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "module-scope var requires explicit ': Type'");
+        }
+        AstExprId:init_e = NO_AST_EXPR;
+        if ((raw peek_kind(ps, ts)) == TokenKind.Eq) {
+            drop bump(ps, ts);
+            init_e = raw parse_expr(ps, ts, diags, 0i32);
+        }
+        if ((raw peek_kind(ps, ts)) == TokenKind.Semi) { drop bump(ps, ts); }
+        else { drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "expected ';' after global var declaration"); drop sync_to_top_level(ps, ts); }
+        AstDecl:d = raw empty_decl(AstDeclKind.GlobalVar, t.span);
+        d.name_ident_idx = nid; d.attrs = attrs; d.ty = ty; d.expr = init_e; d.addr_space = aspace;
+        drop list_push(@ps.ast.decls, d);
+        pass NIL;
+    }
+
+    // 7. `[Attrs] fn name ( [Param, ...] ) [-> [Attrs] ReturnType] { Block }`
+    if (k == TokenKind.KwFn) {
+        drop bump(ps, ts);
+        Token:nt = raw cur_tok(ps, ts);
+        int32:nid = -1i32;
+        if (nt.kind == TokenKind.Ident) { nid = nt.ident_idx; drop bump(ps, ts); }
+        else { drop parse_err(ps, diags, DiagCode.EShdParse, nt.span, "expected function name after 'fn'"); }
+        if ((raw peek_kind(ps, ts)) == TokenKind.LParen) { drop bump(ps, ts); }
+        else { drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "expected '(' after function name"); }
+        int32:p_start = ps.ast.fn_params.count =>! int32;
+        int32:p_cnt = 0i32;
+        int64:pfuel = 256i64;
+        while (pfuel > 0i64) decreases pfuel {
+            pfuel = pfuel -% 1i64;
+            TokenKind:pk = raw peek_kind(ps, ts);
+            if ((pk == TokenKind.RParen) || (pk == TokenKind.Eof) || (pk == TokenKind.LBrace)) { break; }
+            SourceSpan:psp = (raw cur_tok(ps, ts)).span;
+            AstAttrs:pattrs = raw parse_attrs(ps, ts, diags, 1i32);
+            Token:pn = raw cur_tok(ps, ts);
+            if (pn.kind != TokenKind.Ident) {
+                drop parse_err(ps, diags, DiagCode.EShdParse, pn.span, "expected parameter name");
+                drop bump(ps, ts);
+                continue;
+            }
+            drop bump(ps, ts);
+            if ((raw peek_kind(ps, ts)) == TokenKind.Colon) { drop bump(ps, ts); }
+            else { drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "expected ':' after parameter name"); }
+            AstTypeId:pty = raw parse_type(ps, ts, diags, 1i32);
+            drop list_push(@ps.ast.fn_params, AstFnParam{
+                name_ident_idx: pn.ident_idx, ty: pty, attrs: pattrs, span: psp
+            });
+            p_cnt = p_cnt +% 1i32;
+            if ((raw peek_kind(ps, ts)) == TokenKind.Comma) { drop bump(ps, ts); }
+            else { break; }
+        }
+        if ((raw peek_kind(ps, ts)) == TokenKind.RParen) { drop bump(ps, ts); }
+        else { drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "expected ')' closing parameter list"); }
+
+        AstTypeId:ret_ty = NO_AST_TYPE;
+        AstAttrs:ret_attrs = raw empty_attrs((raw cur_tok(ps, ts)).span);
+        if ((raw peek_kind(ps, ts)) == TokenKind.Arrow) {
+            drop bump(ps, ts);
+            ret_attrs = raw parse_attrs(ps, ts, diags, 1i32);
+            ret_ty = raw parse_type(ps, ts, diags, 1i32);
+        }
+        AstStmtId:body_blk = raw parse_block(ps, ts, diags, 1i32);
+        AstDecl:d = raw empty_decl(AstDeclKind.Func, t.span);
+        d.name_ident_idx = nid; d.attrs = attrs;
+        d.params_start = p_start; d.params_count = p_cnt;
+        d.ret_type = ret_ty; d.ret_attrs = ret_attrs; d.body = body_blk;
+        drop list_push(@ps.ast.decls, d);
+        pass NIL;
+    }
+
+    // Unexpected top-level token -> report error (if not already a lexer Invalid) and resync
+    if (k != TokenKind.Invalid) {
+        drop parse_err(ps, diags, DiagCode.EShdParse, t.span, "expected top-level declaration (import, const, alias, struct, var, fn, const_assert)");
+    }
+    drop sync_to_top_level(ps, ts);
+    pass NIL;
+};
+
+// --- Public Entry Points: Single-Module Parsing ----------------------------
+
+pub func:parse_npksl_tokens = AstModule(
+    TokenStream->:ts, int32:module_idx, ShaderLimits:lim, DiagList->:diags
+) {
+    if (!(raw shader_limits_valid(lim))) { fail EShdLimit; }
+
+    List<string>:idents_copy = raw list_init::<string>(ts.idents.count +% 1i64);
+    int64:ii = 0i64;
+    while (ii < ts.idents.count) decreases (ts.idents.count - ii) {
+        drop list_push(@idents_copy, string_concat(ts.idents[ii], ""));
+        ii = ii +% 1i64;
+    }
+
+    Parser:ps = Parser{
+        pos: 0i64,
+        pending_gt: 0i32,
+        module_idx: module_idx,
+        lim: lim,
+        seen_push_const: false,
+        node_cap_reported: false,
+        ast: AstModule{
+            module_idx: module_idx,
+            idents: move(idents_copy),
+            import_paths: raw list_init::<string>(4i64),
+            import_items: raw list_init::<int32>(8i64),
+            types: raw list_init::<AstType>(32i64),
+            exprs: raw list_init::<AstExpr>(64i64),
+            expr_args: raw list_init::<AstExprId>(32i64),
+            stmts: raw list_init::<AstStmt>(32i64),
+            stmt_list: raw list_init::<AstStmtId>(32i64),
+            switch_cases: raw list_init::<AstSwitchCase>(8i64),
+            struct_fields: raw list_init::<AstStructField>(16i64),
+            fn_params: raw list_init::<AstFnParam>(16i64),
+            decls: raw list_init::<AstDecl>(16i64),
+            error_count: ts.error_count
+        }
+    };
+
+    int64:fuel = ts.tokens.count +% 4i64;
+    while (((raw peek_kind(@ps, ts)) != TokenKind.Eof) && (fuel > 0i64)) decreases fuel {
+        fuel = fuel -% 1i64;
+        int64:before = ps.pos;
+        drop parse_top_level_decl(@ps, ts, diags);
+        if ((ps.pos == before) && ((raw peek_kind(@ps, ts)) != TokenKind.Eof)) {
+            drop bump(@ps, ts);
+        }
+    }
+
+    pass ps.ast;
+};
+
+pub func:parse_npksl_module = AstModule(
+    string:src, int32:module_idx, ShaderLimits:lim, DiagList->:diags
+) {
+    TokenStream:ts = relay tokenize_npksl(src, module_idx, lim, diags);
+    pass relay parse_npksl_tokens(@ts, module_idx, lim, diags);
+};
+
+// --- WESL-Style Iterative `@if(CONST_BOOL)` Evaluator & Pruner -------------
+
+#[derive(Copy)]
+struct:BoolEvalResult = {
+    bool:ok;
+    bool:val;
+};
+
+#[derive(Copy)]
+struct:ConstBoolBinding = {
+    int32:ident_idx;
+    bool:val;
+};
+
+func:lookup_flag_bool = int32(fixed FeatureFlag[]:flags, string:nm) never fails {
+    int64:n = flags.len;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        if (string_equals(flags[i].name, nm)) {
+            pass is (flags[i].enabled) : 1i32 : 0i32;
+        }
+        i = i +% 1i64;
+    }
+    pass -1i32;
+};
+
+func:lookup_const_bool = int32(List<ConstBoolBinding>->:cbs, int32:ident_idx) never fails {
+    int64:n = cbs.count;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        if ((<-cbs)[i].ident_idx == ident_idx) {
+            pass is ((<-cbs)[i].val) : 1i32 : 0i32;
+        }
+        i = i +% 1i64;
+    }
+    pass -1i32;
+};
+
+#[derive(Copy)]
+struct:BoolEvalFrame = {
+    AstExprId:eid;
+    int32:phase;       // 0 = start, 1 = waiting rhs after lhs
+    bool:lhs_val;
+};
+
+// Non-recursive iterative evaluator for `@if(CONST_BOOL)` boolean expressions.
+// Supports `true`, `false`, feature flags, module-scope `const` bools, `!`, `&&`, `||`, `==`, `!=`.
+func:eval_static_if_expr = BoolEvalResult(
+    AstModule->:m, AstExprId:root_id, fixed FeatureFlag[]:flags,
+    List<ConstBoolBinding>->:consts, DiagList->:diags
+) never fails {
+    if ((root_id.id < 0i32) || ((root_id.id => int64) >= m.exprs.count)) {
+        pass BoolEvalResult{ ok: false, val: false };
+    }
+    List<BoolEvalFrame>:stk = raw list_init::<BoolEvalFrame>(16i64);
+    int64:sp = 0i64;
+    drop list_push(@stk, BoolEvalFrame{ eid: root_id, phase: 0i32, lhs_val: false });
+    sp = 1i64;
+
+    bool:cur_val = false;
+    bool:has_val = false;
+    int64:fuel = 512i64;
+
+    while ((sp > 0i64) && (fuel > 0i64)) decreases fuel {
+        fuel = fuel -% 1i64;
+        BoolEvalFrame:top = stk[sp -% 1i64];
+        if ((top.eid.id < 0i32) || ((top.eid.id => int64) >= m.exprs.count)) {
+            pass BoolEvalResult{ ok: false, val: false };
+        }
+        AstExpr:ex = m.exprs[top.eid.id => int64];
+
+        if (!has_val) {
+            if (ex.kind == AstExprKind.BoolLit) {
+                cur_val = ex.bool_val;
+                has_val = true;
+                sp = sp -% 1i64;
+                continue;
+            }
+            if ((ex.kind == AstExprKind.Ident) && (ex.mod_ident_idx < 0i32)) {
+                string:nm = raw ast_ident_text(m, ex.name_ident_idx);
+                int32:fv = raw lookup_flag_bool(flags, nm);
+                if (fv >= 0i32) {
+                    cur_val = (fv == 1i32);
+                } else {
+                    int32:cv = raw lookup_const_bool(consts, ex.name_ident_idx);
+                    // Unset feature flags deterministically default to false (WESL semantics).
+                    cur_val = (cv == 1i32);
+                }
+                has_val = true;
+                sp = sp -% 1i64;
+                continue;
+            }
+            if ((ex.kind == AstExprKind.Unary) && (ex.unary_op == UnaryOp.Not)) {
+                if (sp >= 64i64) {
+                    drop diag_push(diags, DiagSeverity.Error, DiagCode.EShdLimit, ex.span, "@if condition exceeds depth 64");
+                    pass BoolEvalResult{ ok: false, val: false };
+                }
+                stk[sp -% 1i64].phase = 1i32;
+                BoolEvalFrame:cf = BoolEvalFrame{ eid: ex.lhs, phase: 0i32, lhs_val: false };
+                if (sp < stk.count) { stk[sp] = cf; } else { drop list_push(@stk, cf); }
+                sp = sp +% 1i64;
+                continue;
+            }
+            if ((ex.kind == AstExprKind.Binary)
+                && ((ex.binary_op == BinaryOp.LogAnd) || (ex.binary_op == BinaryOp.LogOr)
+                    || (ex.binary_op == BinaryOp.Eq) || (ex.binary_op == BinaryOp.Ne))) {
+                if (sp >= 64i64) {
+                    drop diag_push(diags, DiagSeverity.Error, DiagCode.EShdLimit, ex.span, "@if condition exceeds depth 64");
+                    pass BoolEvalResult{ ok: false, val: false };
+                }
+                stk[sp -% 1i64].phase = 1i32;
+                BoolEvalFrame:cf = BoolEvalFrame{ eid: ex.lhs, phase: 0i32, lhs_val: false };
+                if (sp < stk.count) { stk[sp] = cf; } else { drop list_push(@stk, cf); }
+                sp = sp +% 1i64;
+                continue;
+            }
+            drop diag_push(diags, DiagSeverity.Error, DiagCode.EShdParse, ex.span, "@if(...) condition must be a constant boolean expression");
+            pass BoolEvalResult{ ok: false, val: false };
+        }
+
+        // We have `cur_val` returned from a child
+        if ((ex.kind == AstExprKind.Unary) && (ex.unary_op == UnaryOp.Not)) {
+            cur_val = !cur_val;
+            sp = sp -% 1i64;
+            continue;
+        }
+        if (ex.kind == AstExprKind.Binary) {
+            if (top.phase == 1i32) {
+                stk[sp -% 1i64].phase = 2i32;
+                stk[sp -% 1i64].lhs_val = cur_val;
+                has_val = false;
+                BoolEvalFrame:rf = BoolEvalFrame{ eid: ex.rhs, phase: 0i32, lhs_val: false };
+                if (sp < stk.count) { stk[sp] = rf; } else { drop list_push(@stk, rf); }
+                sp = sp +% 1i64;
+                continue;
+            }
+            if (ex.binary_op == BinaryOp.LogAnd)      { cur_val = (top.lhs_val && cur_val); }
+            else if (ex.binary_op == BinaryOp.LogOr)  { cur_val = (top.lhs_val || cur_val); }
+            else if (ex.binary_op == BinaryOp.Eq)     { cur_val = (top.lhs_val == cur_val); }
+            else                                      { cur_val = (top.lhs_val != cur_val); }
+            sp = sp -% 1i64;
+            continue;
+        }
+        pass BoolEvalResult{ ok: false, val: false };
+    }
+    pass BoolEvalResult{ ok: has_val, val: cur_val };
+};
+
+// Evaluates all `@if(CONST_BOOL)` guards on declarations, struct fields, and statements of `m`.
+pub func:apply_static_if_module = NIL(
+    AstModule->:m, fixed FeatureFlag[]:flags, DiagList->:diags
+) never fails {
+    List<ConstBoolBinding>:consts = raw list_init::<ConstBoolBinding>(8i64);
+
+    // Pass 1: Evaluate declaration-level `@if(...)` and collect active module-scope `const` bools.
+    int64:dn = m.decls.count;
+    int64:di = 0i64;
+    while (di < dn) decreases (dn - di) {
+        if (m.decls[di].attrs.has_if_cond) {
+            BoolEvalResult:br = raw eval_static_if_expr(m, m.decls[di].attrs.if_cond_expr, flags, @consts, diags);
+            if (!br.ok) {
+                m.error_count = m.error_count +% 1i32;
+                m.decls[di].pruned = true;
+            } else if (!br.val) {
+                m.decls[di].pruned = true;
+            }
+        }
+        if ((!m.decls[di].pruned) && (m.decls[di].kind == AstDeclKind.Const) && (m.decls[di].name_ident_idx >= 0i32)) {
+            AstExprId:ce = m.decls[di].expr;
+            if ((ce.id >= 0i32) && ((ce.id => int64) < m.exprs.count)) {
+                AstExpr:ex = m.exprs[ce.id => int64];
+                bool:looks_bool = (ex.kind == AstExprKind.BoolLit);
+                if ((!looks_bool) && (m.decls[di].ty.id >= 0i32) && ((m.decls[di].ty.id => int64) < m.types.count)) {
+                    AstType:ct = m.types[m.decls[di].ty.id => int64];
+                    looks_bool = ((ct.kind == AstTypeKind.Scalar) && (ct.scalar_kind == ScalarKind.Bool));
+                }
+                if (looks_bool) {
+                    BoolEvalResult:cv = raw eval_static_if_expr(m, ce, flags, @consts, diags);
+                    if (cv.ok) {
+                        drop list_push(@consts, ConstBoolBinding{
+                            ident_idx: m.decls[di].name_ident_idx, val: cv.val
+                        });
+                    }
+                }
+            }
+        }
+        di = di +% 1i64;
+    }
+
+    // Pass 2: Evaluate `@if(...)` on struct fields.
+    int64:fn_cnt = m.struct_fields.count;
+    int64:fi = 0i64;
+    while (fi < fn_cnt) decreases (fn_cnt - fi) {
+        if (m.struct_fields[fi].attrs.has_if_cond) {
+            BoolEvalResult:br = raw eval_static_if_expr(m, m.struct_fields[fi].attrs.if_cond_expr, flags, @consts, diags);
+            if (!br.ok) {
+                m.error_count = m.error_count +% 1i32;
+                m.struct_fields[fi].pruned = true;
+            } else if (!br.val) {
+                m.struct_fields[fi].pruned = true;
+            }
+        }
+        fi = fi +% 1i64;
+    }
+
+    // Pass 3: Evaluate `@if(...)` on all statements in the module arena.
+    int64:sn = m.stmts.count;
+    int64:si = 0i64;
+    while (si < sn) decreases (sn - si) {
+        if (m.stmts[si].has_if_cond) {
+            BoolEvalResult:br = raw eval_static_if_expr(m, m.stmts[si].if_cond_expr, flags, @consts, diags);
+            if (!br.ok) {
+                m.error_count = m.error_count +% 1i32;
+                m.stmts[si].pruned = true;
+            } else if (!br.val) {
+                m.stmts[si].pruned = true;
+            }
+        }
+        si = si +% 1i64;
+    }
+    pass NIL;
+};
+
+// --- Iterative DAG-Checked `import` Resolver over `ShaderSourceSet` --------
+
+#[derive(Copy)]
+struct:ImportDfsFrame = {
+    int32:mod_slot;       // index into ResolvedProgram.modules
+    int64:next_decl_idx;  // next decl to inspect for active `import`
+};
+
+func:find_loaded_module = int32(List<int32>->:src_indices, int32:src_idx) never fails {
+    int64:n = src_indices.count;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        if ((<-src_indices)[i] == src_idx) { pass i =>! int32; }
+        i = i +% 1i64;
+    }
+    pass -1i32;
+};
+
+// Resolves `root_module` and all active (post-`@if`) transitive `import`s strictly
+// against the in-memory `ShaderSourceSet` (zero filesystem access, zero recursion).
+// Rejects unsafe module names, missing modules, and cyclic imports with `EShdImport`,
+// and produces a deterministic dependency-first `topo_order` independent of source-table order.
+pub func:resolve_static_if_imports = ResolvedProgram(
+    ShaderSourceSet->:sources, string:root_module,
+    fixed FeatureFlag[]:flags, ShaderLimits:lim, DiagList->:diags
+) {
+    if (!(raw shader_limits_valid(lim))) { fail EShdLimit; }
+
+    ResolvedProgram:prog = ResolvedProgram{
+        modules: raw list_init::<AstModule>(4i64),
+        topo_order: raw list_init::<int32>(4i64),
+        src_module_indices: raw list_init::<int32>(4i64),
+        root_idx: -1i32,
+        error_count: 0i32
+    };
+
+    if (!(raw source_module_name_valid(root_module))) {
+        drop diag_push(diags, DiagSeverity.Error, DiagCode.EShdImport, NO_SPAN, "invalid root module name");
+        prog.error_count = prog.error_count +% 1i32;
+        pass prog;
+    }
+    int64:root_src_idx = raw source_set_find(sources, root_module);
+    if (root_src_idx < 0i64) {
+        drop diag_push(diags, DiagSeverity.Error, DiagCode.EShdImport, NO_SPAN, "root module not found in ShaderSourceSet");
+        prog.error_count = prog.error_count +% 1i32;
+        pass prog;
+    }
+
+    // Parse root module and apply `@if` pruning before following imports.
+    AstModule:root_ast = relay parse_npksl_module(
+        sources.modules[root_src_idx].source, root_src_idx =>! int32, lim, diags
+    );
+    drop apply_static_if_module(@root_ast, flags, diags);
+    prog.error_count = prog.error_count +% root_ast.error_count;
+    drop list_push(@prog.modules, move(root_ast));
+    drop list_push(@prog.src_module_indices, root_src_idx =>! int32);
+    prog.root_idx = 0i32;
+
+    // 3-color iterative DFS: color[slot] = 1 (visiting), 2 (done).
+    List<int32>:color = raw list_init::<int32>(8i64);
+    drop list_push(@color, 1i32);
+
+    List<ImportDfsFrame>:dfs = raw list_init::<ImportDfsFrame>(16i64);
+    int64:dsp = 0i64;
+    drop list_push(@dfs, ImportDfsFrame{ mod_slot: 0i32, next_decl_idx: 0i64 });
+    dsp = 1i64;
+
+    int64:max_steps = (sources.modules.count *% 256i64) +% 1024i64;
+    while ((dsp > 0i64) && (max_steps > 0i64)) decreases max_steps {
+        max_steps = max_steps -% 1i64;
+        int32:mslot = dfs[dsp -% 1i64].mod_slot;
+        int64:didx = dfs[dsp -% 1i64].next_decl_idx;
+        int64:dcnt = prog.modules[mslot => int64].decls.count;
+
+        if (didx >= dcnt) {
+            color[mslot => int64] = 2i32;
+            drop list_push(@prog.topo_order, mslot);
+            dsp = dsp -% 1i64;
+            continue;
+        }
+
+        dfs[dsp -% 1i64].next_decl_idx = didx +% 1i64;
+        AstDecl:decl = prog.modules[mslot => int64].decls[didx];
+        if ((decl.kind != AstDeclKind.Import) || decl.pruned) { continue; }
+
+        // Resolve candidate module path: try `full_path` (`a::b`) first if present, else `parent_path` (`a`).
+        int64:target_src = -1i64;
+        bool:bad_name = false;
+        if (decl.import_full_idx >= 0i32) {
+            string:fp = string_concat(prog.modules[mslot => int64].import_paths[decl.import_full_idx => int64], "");
+            if (!(raw source_module_name_valid(fp))) {
+                bad_name = true;
+            } else {
+                target_src = raw source_set_find(sources, fp);
+            }
+        }
+        if ((target_src < 0i64) && (!bad_name) && (decl.import_path_idx >= 0i32)) {
+            string:pp = string_concat(prog.modules[mslot => int64].import_paths[decl.import_path_idx => int64], "");
+            if (!(raw source_module_name_valid(pp))) {
+                bad_name = true;
+            } else {
+                target_src = raw source_set_find(sources, pp);
+            }
+        }
+        if (bad_name) {
+            drop diag_push(diags, DiagSeverity.Error, DiagCode.EShdImport, decl.span, "unsafe module name in import");
+            prog.error_count = prog.error_count +% 1i32;
+            continue;
+        }
+        if (target_src < 0i64) {
+            drop diag_push(diags, DiagSeverity.Error, DiagCode.EShdImport, decl.span, "imported module not found in ShaderSourceSet");
+            prog.error_count = prog.error_count +% 1i32;
+            continue;
+        }
+
+        int32:existing = raw find_loaded_module(@prog.src_module_indices, target_src =>! int32);
+        if (existing >= 0i32) {
+            if (color[existing => int64] == 1i32) {
+                drop diag_push(diags, DiagSeverity.Error, DiagCode.EShdImport, decl.span, "cyclic module import detected");
+                prog.error_count = prog.error_count +% 1i32;
+            }
+            continue;
+        }
+
+        if (dsp >= lim.max_ast_depth) {
+            drop diag_push(diags, DiagSeverity.Error, DiagCode.EShdLimit, decl.span, "import chain depth exceeds max_ast_depth (64)");
+            prog.error_count = prog.error_count +% 1i32;
+            continue;
+        }
+
+        // Load, parse, and `@if`-prune newly discovered imported module
+        AstModule:dep_ast = relay parse_npksl_module(
+            sources.modules[target_src].source, target_src =>! int32, lim, diags
+        );
+        drop apply_static_if_module(@dep_ast, flags, diags);
+        prog.error_count = prog.error_count +% dep_ast.error_count;
+        int32:new_slot = prog.modules.count =>! int32;
+        drop list_push(@prog.modules, move(dep_ast));
+        drop list_push(@prog.src_module_indices, target_src =>! int32);
+        drop list_push(@color, 1i32);
+
+        ImportDfsFrame:nf = ImportDfsFrame{ mod_slot: new_slot, next_decl_idx: 0i64 };
+        if (dsp < dfs.count) { dfs[dsp] = nf; } else { drop list_push(@dfs, nf); }
+        dsp = dsp +% 1i64;
+    }
+
+    pass prog;
+};

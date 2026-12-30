@@ -24,7 +24,7 @@ run_step() {
     "$@"
 }
 
-TOTAL=7
+TOTAL=8
 if (( has_nikos )); then
     run_step 1 "$TOTAL" "Phase-0 seed (AT-SHD-03)" bash scripts/verify_seed.sh --require-nikos
 else
@@ -34,12 +34,13 @@ run_step 2 "$TOTAL" "WP-SHD-01 contracts & AT-SHD-01" python3 -B tests/wp01_ast_
 run_step 3 "$TOTAL" "WP-SHD-02 NpkShaderIR & verify_ir_module (AT-SHD-02)" python3 -B tests/wp02_shader_ir/wp02_shader_ir.py
 run_step 4 "$TOTAL" "WP-SHD-03 out-of-tree build & symbolic NIKOS (AT-SHD-03)" python3 -B tests/wp03_build_nikos/wp03_build_nikos.py
 run_step 5 "$TOTAL" "WP-SHD-04 NpkSL/WGSL lexer (AT-SHD-04)" python3 -B tests/wp04_lexer_wgsl/wp04_lexer_wgsl.py
-run_step 6 "$TOTAL" "WP-SHD-33 Q16.16 scalar+SIMD runtime (AT-SHD-25)" python3 -B tests/wp33_q16_rt/wp33_q16_rt.py
+run_step 6 "$TOTAL" "WP-SHD-05 non-recursive parser, @if & import DAG (AT-SHD-04, AT-SHD-05)" python3 -B tests/wp05_parser_ast/wp05_parser_ast.py
+run_step 7 "$TOTAL" "WP-SHD-33 Q16.16 scalar+SIMD runtime (AT-SHD-25)" python3 -B tests/wp33_q16_rt/wp33_q16_rt.py
 
 if (( has_nikos )); then
-    run_step 7 "$TOTAL" "NIKOS gate controls (54 faults + prepared programs)" python3 -B tests/nikos_gate.py
+    run_step 8 "$TOTAL" "NIKOS gate controls (54 faults + prepared programs)" python3 -B tests/nikos_gate.py
     echo "[ci] $TOTAL/$TOTAL GATES GREEN"
 else
-    echo "=== [7/$TOTAL] NIKOS gate controls: SKIPPED (NPKSHADER_ALLOW_NO_NIKOS=1) ==="
-    echo "[ci] 6/$TOTAL GATES GREEN (1 SKIPPED: NIKOS; per-WP NIKOS harnesses also skipped)"
+    echo "=== [8/$TOTAL] NIKOS gate controls: SKIPPED (NPKSHADER_ALLOW_NO_NIKOS=1) ==="
+    echo "[ci] 7/$TOTAL GATES GREEN (1 SKIPPED: NIKOS; per-WP NIKOS harnesses also skipped)"
 fi
