@@ -1,0 +1,576 @@
+// PORT-SHD-13 (WP-SHD-19, AT-SHD-19, AT-SHD-20): `npkshaderc`, the shader compiler as a command.
+//
+// `npkshaderc --help` lists the options. This is the only module of the repository that reads or writes a file. Results
+// depend on the options and the contents of the sources, not on the time, the environment or the directory.
+//
+// Exit codes: 0 all right, 1 a shader has an error or `--check` found a file out of date, 2 a wrong option, a file that
+// cannot be read or one that cannot be written.
+//
+// Zero C/C++ dependencies, zero floating-point ops, zero recursion, zero wildx.
+mod:npkshaderc_main;
+
+use "./compiler_driver.npk".*;
+use "../backends/text_out.npk".{put, put_int, put_text, to_text};
+use "../frontend/parser_ast.npk".{AstModule, AstDecl, AstDeclKind, parse_npksl_module, apply_static_if_module};
+use "../backends/emit_npk_reflection.npk".{is_import_path};
+
+fixed string:VERSION = "0.1.0";
+
+// --- Options ---------------------------------------------------------------
+
+struct:Command = {
+    CompileOptions:opts;                // `base_name` follows from each file
+    List<string>:files;
+    List<string>:roots;                 // of imports, after the directory of the file
+    string:out_dir;                     // "" is the current directory; else it ends in '/'
+    bool:check;
+    bool:json;
+    bool:quiet_exit;                    // `--help` or `--version`: nothing else to do
+};
+
+func:text_of = string(cstring:s) never fails {
+    pass string_concat(string_from_bytes(s.ptr, s.len), "");
+};
+
+func:starts_with = bool(string:text, string:head) never fails {
+    fixed uint8[]:t = string_bytes(text);
+    fixed uint8[]:h = string_bytes(head);
+    if (t.len < h.len) { pass false; }
+    int64:i = 0i64;
+    while (i < h.len) decreases (h.len - i) { if (t[i] != h[i]) { pass false; } i = i +% 1i64; }
+    pass true;
+};
+
+func:part_of = string(string:text, int64:from, int64:stop) never fails {
+    if (stop <= from) { pass string_concat("", ""); }
+    fixed uint8[]:b = string_bytes(text);
+    fixed uint8[]:p = b[from...stop];
+    pass string_concat(string_from_bytes(p.ptr, p.len), "");
+};
+
+func:after = string(string:text, int64:from) never fails {
+    pass raw part_of(text, from, text.len);
+};
+
+// Writes all of `text` to standard output (1) or standard error (2). What cannot be written is lost: there is nowhere
+// to say so.
+func:say = NIL(int32:to, string:text) never fails {
+    int64:at = 0i64;
+    int64:tries = 1000i64;
+    while ((at < text.len) && (tries > 0i64)) decreases tries {
+        tries = tries -% 1i64;
+        string:rest = raw after(text, at);
+        Result<int64>:w = write(to =>! fd, rest.ptr =>! wild int8->, rest.len);
+        if (w.is_error) { pass NIL; }
+        at = at +% w.value;
+    }
+    pass NIL;
+};
+
+func:wrong = NIL(string:what, string:about) never fails {
+    drop say(2i32, string_concat("npkshaderc: ", string_concat(what, string_concat(about, "\n"))));
+    pass NIL;
+};
+
+func:help = NIL() never fails {
+    List<uint8>:t = raw list_init::<uint8>(4096i64);
+    drop put(@t, "Usage: npkshaderc [options] FILE.npksl...\n\n");
+    drop put(@t, "Compiles NpkSL shaders. For NAME.npksl it writes, by target, into the output directory:\n\n");
+    drop put(@t, "  --target=LIST            of these, separated by commas (default: spirv16,npk-refl)\n");
+    drop put(@t, "      spirv16                NAME.spv; for each @gui_fragment NAME.ENTRY.spv, and NAME.vert.spv for them\n");
+    drop put(@t, "      npk-spv                NAME_spv.npk, the same words as constants of a Nitpick module\n");
+    drop put(@t, "      npk-refl               NAME_refl.npk, structs, offsets and bindings for the host program\n");
+    drop put(@t, "      npk-cpu-simd           NAME_cpu_fb.npk, a CPU kernel for each @gui_fragment; it imports NAME_refl.npk\n");
+    drop put(@t, "      npkshd                 NAME.npkshd, a bundle of all that is asked for\n");
+    drop put(@t, "  -o DIR                   output directory (default: the current one)\n");
+    drop put(@t, "  -I DIR                   where imported modules are looked for, after the directory of the file; repeatable\n");
+    drop put(@t, "  --layout=scalar|std      memory layout of blocks (default: scalar, which needs `scalarBlockLayout`)\n");
+    drop put(@t, "  --vulkan-version=1.4|1.3 push constants of 256 or 128 bytes at most (default: 1.4)\n");
+    drop put(@t, "  --rt-import=PATH         the path generated modules import q16_rt.npk by (default: ./q16_rt.npk)\n");
+    drop put(@t, "  --feature=NAME[=false]   a flag for `@if(NAME)`; repeatable\n");
+    drop put(@t, "  --deny=cpu-range         a value that can leave the range of a CPU kernel is an error, not a warning\n");
+    drop put(@t, "  --max-total-trips=N      loop iterations of one invocation at most (default and maximum: 16777216)\n");
+    drop put(@t, "  --debug                  names, lines and source text in the SPIR-V\n");
+    drop put(@t, "  --check                  writes nothing; fails if a file differs from what would be written\n");
+    drop put(@t, "  --diagnostics=human|json messages on standard error, or one JSON document on standard output\n");
+    drop put(@t, "  --help, --version\n\n");
+    drop put(@t, "Exit code: 0 all right, 1 an error in a shader or a file out of date, 2 a wrong option or a file error.\n");
+    drop say(1i32, raw to_text(@t));
+    pass NIL;
+};
+
+// The bits of a `--target` list; 0 after a message.
+func:targets_of = uint32(string:list) never fails {
+    uint32:bits = 0u32;
+    fixed uint8[]:b = string_bytes(list);
+    int64:from = 0i64;
+    int64:i = 0i64;
+    while (i <= b.len) decreases (b.len - i) {
+        bool:cut = (i == b.len);
+        if (!cut) { cut = (b[i] == 44u8); }
+        if (cut) {
+            string:name = raw part_of(list, from, i);
+            if (string_equals(name, "spirv16"))           { bits = bits | TARGET_SPIRV16; }
+            else if (string_equals(name, "npk-spv"))      { bits = bits | TARGET_NPK_SPV; }
+            else if (string_equals(name, "npk-refl"))     { bits = bits | TARGET_NPK_REFL; }
+            else if (string_equals(name, "npk-cpu-simd")) { bits = bits | TARGET_NPK_CPU_SIMD; }
+            else if (string_equals(name, "npkshd"))       { bits = bits | TARGET_NPKSHD; }
+            else if (string_equals(name, "msl"))          { bits = bits | TARGET_MSL_DEFERRED; }
+            else if (string_equals(name, "hlsl"))         { bits = bits | TARGET_HLSL_DEFERRED; }
+            else { drop wrong("unknown target: ", name); pass 0u32; }
+            from = i +% 1i64;
+        }
+        i = i +% 1i64;
+    }
+    pass bits;
+};
+
+func:directory = string(string:text) never fails {
+    if (text.len == 0i64) { pass string_concat("", ""); }
+    fixed uint8[]:b = string_bytes(text);
+    pass is (b[b.len -% 1i64] == 47u8) : string_concat(text, "") : string_concat(text, "/");
+};
+
+// A number of 1 to 9 digits, or -1.
+func:number_of = int64(string:text) never fails {
+    fixed uint8[]:b = string_bytes(text);
+    if ((b.len < 1i64) || (b.len > 9i64)) { pass -1i64; }
+    int64:v = 0i64;
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        if ((b[i] < 48u8) || (b[i] > 57u8)) { pass -1i64; }
+        v = v *% 10i64 +% ((b[i] => int64) -% 48i64);
+        i = i +% 1i64;
+    }
+    pass v;
+};
+
+// `NAME`, `NAME=true` or `NAME=false`.
+func:add_feature = bool(CompileOptions->:opts, string:text) never fails {
+    fixed uint8[]:b = string_bytes(text);
+    int64:eq = 0i64;
+    while (eq < b.len) decreases (b.len - eq) {
+        uint8:c = b[eq];
+        if (c == 61u8) { break; }
+        bool:ok = ((c >= 65u8) && (c <= 90u8)) || ((c >= 97u8) && (c <= 122u8)) || (c == 95u8) || ((c >= 48u8) && (c <= 57u8) && (eq > 0i64));
+        if (!ok) { pass false; }
+        eq = eq +% 1i64;
+    }
+    if (eq == 0i64) { pass false; }
+    string:value = raw after(text, eq);
+    bool:enabled = (value.len == 0i64) || string_equals(value, "=true");
+    if ((!enabled) && (!(string_equals(value, "=false")))) { pass false; }
+    drop list_push(@opts.features, FeatureFlag{ name: raw part_of(text, 0i64, eq), enabled: enabled });
+    pass true;
+};
+
+// Reads the command line. False after a message.
+func:read_command = bool(Command->:cmd, cstring[]:argv) never fails {
+    bool:options = true;
+    int64:i = 1i64;
+    while (i < argv.len) decreases (argv.len - i) {
+        string:a = raw text_of(argv[i]);
+        i = i +% 1i64;
+        if ((!options) || (!(raw starts_with(a, "-"))) || (a.len == 1i64)) { drop list_push(@cmd.files, move(a)); continue; }
+        if (string_equals(a, "--")) { options = false; continue; }
+        if (string_equals(a, "--help") || string_equals(a, "-h")) { drop help(); cmd.quiet_exit = true; pass true; }
+        if (string_equals(a, "--version")) {
+            drop say(1i32, string_concat("npkshaderc ", string_concat(VERSION, " (NpkSL to SPIR-V 1.6 and Nitpick, .npkshd version 1)\n")));
+            cmd.quiet_exit = true;
+            pass true;
+        }
+        if (raw starts_with(a, "--target=")) {
+            cmd.opts.targets = raw targets_of(raw after(a, 9i64));
+            if (cmd.opts.targets == 0u32) { pass false; }
+        }
+        else if (string_equals(a, "-o") || string_equals(a, "-I")) {
+            if (i >= argv.len) { drop wrong("a directory has to follow ", a); pass false; }
+            string:dir = raw directory(raw text_of(argv[i]));
+            i = i +% 1i64;
+            if (string_equals(a, "-o")) { cmd.out_dir = move(dir); } else { drop list_push(@cmd.roots, move(dir)); }
+        }
+        else if (string_equals(a, "--layout=scalar"))       { cmd.opts.layout = BundleLayout.Scalar; }
+        else if (string_equals(a, "--layout=std"))          { cmd.opts.layout = BundleLayout.Std; }
+        else if (string_equals(a, "--vulkan-version=1.4"))  { cmd.opts.limits.max_push_constant_bytes = 256i64; }
+        else if (string_equals(a, "--vulkan-version=1.3"))  { cmd.opts.limits.max_push_constant_bytes = 128i64; }
+        else if (raw starts_with(a, "--rt-import=")) {
+            cmd.opts.rt_import = raw after(a, 12i64);
+            if (!(raw is_import_path(cmd.opts.rt_import))) { drop wrong("not a path a Nitpick module can import: ", cmd.opts.rt_import); pass false; }
+        }
+        else if (raw starts_with(a, "--feature=")) {
+            if (!(raw add_feature(@cmd.opts, raw after(a, 10i64)))) { drop wrong("a feature is NAME, NAME=true or NAME=false: ", a); pass false; }
+        }
+        else if (string_equals(a, "--deny=cpu-range"))      { cmd.opts.deny_cpu_range = true; }
+        else if (raw starts_with(a, "--max-total-trips=")) {
+            int64:n = raw number_of(raw after(a, 18i64));
+            if ((n < 1i64) || (n > SHADER_DEFAULT_LIMITS.max_total_trips)) { drop wrong("a number from 1 to 16777216 is needed: ", a); pass false; }
+            cmd.opts.limits.max_total_trips = n;
+        }
+        else if (string_equals(a, "--debug"))               { cmd.opts.debug_info = true; }
+        else if (string_equals(a, "--check"))               { cmd.check = true; }
+        else if (string_equals(a, "--diagnostics=human"))   { cmd.json = false; }
+        else if (string_equals(a, "--diagnostics=json"))    { cmd.json = true; }
+        else { drop wrong("unknown option (--help lists them): ", a); pass false; }
+    }
+    if (cmd.files.count == 0i64) { drop wrong("no input file (--help says more)", ""); pass false; }
+    pass true;
+};
+
+// --- Sources ---------------------------------------------------------------
+
+// `dir/name.npksl` in its parts: the directory with its '/', and the name without `.npksl`.
+struct:InputName = { string:dir; string:name; };
+
+func:split_input = InputName(string:path) never fails {
+    fixed uint8[]:b = string_bytes(path);
+    int64:from = 0i64;
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) { if (b[i] == 47u8) { from = i +% 1i64; } i = i +% 1i64; }
+    string:name = raw after(path, from);
+    if ((name.len > 6i64) && string_equals(raw after(name, name.len -% 6i64), ".npksl")) { name = raw part_of(name, 0i64, name.len -% 6i64); }
+    pass InputName{ dir: raw part_of(path, 0i64, from), name: move(name) };
+};
+
+// `a::b` lies in `a/b.npksl`. A module name has no '/' and no `..`, so it cannot leave the root.
+func:module_file = string(string:root, string:module) never fails {
+    List<uint8>:t = raw list_init::<uint8>(64i64);
+    drop put(@t, root);
+    fixed uint8[]:b = string_bytes(module);
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        bool:colons = (b[i] == 58u8) && ((i +% 1i64) < b.len);
+        if (colons) { colons = (b[i +% 1i64] == 58u8); }
+        if (colons) { drop list_push(@t, 47u8); i = i +% 2i64; }
+        else { drop list_push(@t, b[i]); i = i +% 1i64; }
+    }
+    drop put(@t, ".npksl");
+    pass raw to_text(@t);
+};
+
+// The sources of one compilation, and the file of each module.
+struct:Loaded = {
+    ShaderSourceSet:set;
+    List<string>:paths;
+};
+
+// Looks for an imported module in the directories; one that is nowhere is left for the resolver to report.
+func:load_module = NIL(Loaded->:ld, string:module, string:dir, List<string>->:roots, ShaderLimits:lim) never fails {
+    if ((!(raw source_module_name_valid(module))) || ((raw source_set_find(@ld.set, module)) >= 0i64)) { pass NIL; }
+    int64:k = -1i64;
+    while (k < roots.count) decreases (roots.count - k) {
+        string:path = is (k < 0i64) : (raw module_file(dir, module)) : (raw module_file((<-roots)[is (k < 0i64) : 0i64 : k], module));
+        k = k +% 1i64;
+        Result<cstring>:c = to_cstring(path);
+        if (c.is_error) { continue; }
+        Result<string>:text = read_file(c.value);
+        if (text.is_error) { continue; }
+        Result<int64>:added = source_set_add(@ld.set, module, text.value, lim);
+        if (added.is_error) { continue; }
+        drop list_push(@ld.paths, move(path));
+        pass NIL;
+    }
+    pass NIL;
+};
+
+// Loads what the modules import, and what those import.
+func:load_imports = NIL(Loaded->:ld, string:dir, Command->:cmd) never fails {
+    int64:done = 0i64;
+    while ((done < ld.set.modules.count) && (done < 1024i64)) decreases (1024i64 - done) {
+        DiagList:sink = raw diag_list_new(64i64);          // the compiler reports them
+        Result<AstModule>:parsed = parse_npksl_module(ld.set.modules[done].source, done =>! int32, cmd.opts.limits, @sink);
+        done = done +% 1i64;
+        if (parsed.is_error) { continue; }
+        AstModule:m = move(parsed.value);
+        drop apply_static_if_module(@m, cmd.opts.features[0i64...cmd.opts.features.count], @sink);
+        int64:d = 0i64;
+        while (d < m.decls.count) decreases (m.decls.count - d) {
+            AstDecl:decl = m.decls[d];
+            d = d +% 1i64;
+            if ((decl.kind != AstDeclKind.Import) || decl.pruned) { continue; }
+            if (decl.import_full_idx >= 0i32) { drop load_module(ld, m.import_paths[decl.import_full_idx => int64], dir, @cmd.roots, cmd.opts.limits); }
+            if (decl.import_path_idx >= 0i32) { drop load_module(ld, m.import_paths[decl.import_path_idx => int64], dir, @cmd.roots, cmd.opts.limits); }
+        }
+    }
+    pass NIL;
+};
+
+// --- Diagnostics -----------------------------------------------------------
+
+func:put_json_text = NIL(List<uint8>->:t, string:s) never fails {
+    fixed uint8[]:b = string_bytes(s);
+    drop list_push(t, 34u8);
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        uint8:c = b[i];
+        i = i +% 1i64;
+        if ((c == 34u8) || (c == 92u8)) { drop list_push(t, 92u8); drop list_push(t, c); }
+        else if (c < 32u8) {
+            drop put(t, "\\u00");
+            uint8:hi = c / 16u8;
+            uint8:lo = c % 16u8;
+            drop list_push(t, 48u8 +% hi);
+            drop list_push(t, is (lo < 10u8) : (48u8 +% lo) : (87u8 +% lo));
+        }
+        else { drop list_push(t, c); }
+    }
+    drop list_push(t, 34u8);
+    pass NIL;
+};
+
+func:put_json_diag = NIL(List<uint8>->:t, string:path, ShaderDiag->:d) never fails {
+    drop put(t, "    {\"file\": ");
+    drop put_json_text(t, path);
+    drop put(t, ", \"line\": ");
+    drop put_int(t, d.line => int64);
+    drop put(t, ", \"column\": ");
+    drop put_int(t, d.col => int64);
+    drop put(t, ", \"offset\": ");
+    drop put_int(t, d.byte_off => int64);
+    drop put(t, ", \"length\": ");
+    drop put_int(t, d.span_len => int64);
+    drop put(t, is (d.severity == DiagSeverity.Error) : ", \"severity\": \"error\", \"code\": \"" : ", \"severity\": \"warning\", \"code\": \"");
+    drop put(t, raw diag_code_name(d.code));
+    drop put(t, "\", \"message\": ");
+    drop put_json_text(t, d.message);
+    drop put(t, "}");
+    pass NIL;
+};
+
+// `FILE:LINE:COLUMN: error: MESSAGE [CODE]`, the line, and a mark under what is meant.
+func:put_human_diag = NIL(List<uint8>->:t, string:path, string:source, ShaderDiag->:d) never fails {
+    drop put(t, path);
+    drop put(t, ":");
+    if (d.line > 0i32) {
+        drop put_int(t, d.line => int64);
+        drop put(t, ":");
+        drop put_int(t, d.col => int64);
+        drop put(t, ":");
+    }
+    drop put(t, is (d.severity == DiagSeverity.Error) : " error: " : " warning: ");
+    drop put(t, d.message);
+    drop put(t, " [");
+    drop put(t, raw diag_code_name(d.code));
+    drop put(t, "]\n");
+    fixed uint8[]:b = string_bytes(source);
+    int64:at = d.byte_off => int64;
+    if ((d.line < 1i32) || (at < 0i64) || (at > b.len)) { pass NIL; }
+    int64:from = at;
+    while (from > 0i64) decreases from { if (b[from -% 1i64] == 10u8) { break; } from = from -% 1i64; }
+    int64:stop = at;
+    while (stop < b.len) decreases (b.len - stop) { if ((b[stop] == 10u8) || (b[stop] == 13u8)) { break; } stop = stop +% 1i64; }
+    if ((stop -% from) > 200i64) { pass NIL; }
+    drop put(t, "    ");
+    int64:i = from;
+    while (i < stop) decreases (stop - i) { drop list_push(t, b[i]); i = i +% 1i64; }
+    drop put(t, "\n    ");
+    i = from;
+    while (i < at) decreases (at - i) {
+        if (b[i] == 9u8) { drop list_push(t, 9u8); }
+        else if ((b[i] & 192u8) != 128u8) { drop list_push(t, 32u8); }          // one column for a character of several bytes
+        i = i +% 1i64;
+    }
+    drop put(t, "^");
+    int64:last = at +% (d.span_len => int64);
+    if (last > stop) { last = stop; }
+    i = at +% 1i64;
+    while (i < last) decreases (last - i) { if ((b[i] & 192u8) != 128u8) { drop put(t, "~"); } i = i +% 1i64; }
+    drop put(t, "\n");
+    pass NIL;
+};
+
+// Collects what is said about all files.
+struct:Report = {
+    List<uint8>:diags;          // text, or the rows of the JSON list
+    List<uint8>:files;          // rows of the JSON list of files written
+    bool:first_diag;
+    bool:first_file;
+    int32:status;
+};
+
+func:note_diag = NIL(Report->:rep, bool:json, string:path, string:source, ShaderDiag->:d) never fails {
+    if (d.severity == DiagSeverity.Error) { if (rep.status < 1i32) { rep.status = 1i32; } }
+    if (!json) { drop put_human_diag(@rep.diags, path, source, d); pass NIL; }
+    if (!rep.first_diag) { drop put(@rep.diags, ",\n"); }
+    rep.first_diag = false;
+    drop put_json_diag(@rep.diags, path, d);
+    pass NIL;
+};
+
+// Something about a file as a whole.
+func:note_file = NIL(Report->:rep, bool:json, string:path, DiagCode:code, string:message, int32:status) never fails {
+    ShaderDiag:d = ShaderDiag{
+        severity: DiagSeverity.Error, code: code, module_idx: 0i32, line: 0i32, col: 0i32, byte_off: 0i32, span_len: 0i32, message: string_concat(message, "")
+    };
+    drop note_diag(rep, json, path, "", @d);
+    if (rep.status < status) { rep.status = status; }
+    pass NIL;
+};
+
+// --- Outputs ---------------------------------------------------------------
+
+// Writes a file, or with `--check` compares it.
+func:put_out = NIL(Command->:cmd, Report->:rep, string:name, fixed uint8[]:bytes) never fails {
+    string:path = string_concat(cmd.out_dir, name);
+    Result<cstring>:c = to_cstring(path);
+    if (c.is_error) { drop note_file(rep, cmd.json, path, DiagCode.EShdUnsupported, "not a usable file name", 2i32); pass NIL; }
+    if (cmd.check) {
+        Result<string>:have = read_file(c.value);
+        if (have.is_error) { drop note_file(rep, cmd.json, path, DiagCode.EShdCheckMismatch, "the file is missing: run npkshaderc without --check", 1i32); pass NIL; }
+        fixed uint8[]:h = string_bytes(have.value);
+        bool:same = (h.len == bytes.len);
+        int64:i = 0i64;
+        while (same && (i < h.len)) decreases (h.len - i) { if (h[i] != bytes[i]) { same = false; } i = i +% 1i64; }
+        if (!same) { drop note_file(rep, cmd.json, path, DiagCode.EShdCheckMismatch, "the file is out of date: run npkshaderc without --check", 1i32); }
+        pass NIL;
+    }
+    Result<NIL>:w = write_file(c.value, string_from_bytes(bytes.ptr, bytes.len));
+    if (w.is_error) { drop note_file(rep, cmd.json, path, DiagCode.EShdUnsupported, "the file cannot be written", 2i32); pass NIL; }
+    if (!rep.first_file) { drop put(@rep.files, ",\n"); }
+    rep.first_file = false;
+    drop put(@rep.files, "    ");
+    drop put_json_text(@rep.files, path);
+    pass NIL;
+};
+
+func:give_words = NIL(Command->:cmd, Report->:rep, string:name, List<uint32>->:words) never fails {
+    List<uint8>:b = raw list_init::<uint8>(words.count *% 4i64 +% 1i64);
+    int64:i = 0i64;
+    while (i < words.count) decreases (words.count - i) { drop put_u32(@b, (<-words)[i]); i = i +% 1i64; }
+    drop put_out(cmd, rep, name, b[0i64...b.count]);
+    pass NIL;
+};
+
+func:give_all = NIL(Command->:cmd, Report->:rep, string:name, CompiledShaderBundle->:b) never fails {
+    CompileOptions->:o = @cmd.opts;
+    if (raw has_target(o, TARGET_SPIRV16)) {
+        int64:m = 0i64;
+        while (m < b.spirv.count) decreases (b.spirv.count - m) {
+            int32:gui = b.spirv[m].gui_entry;
+            string:file = string_concat(name, ".spv");
+            if (gui >= 0i32) { file = string_concat(name, string_concat(".", string_concat(b.entries[gui => int64].name, ".spv"))); }
+            drop give_words(cmd, rep, file, @b.spirv[m].words);
+            m = m +% 1i64;
+        }
+        if (b.gui_vertex.count > 0i64) { drop give_words(cmd, rep, string_concat(name, ".vert.spv"), @b.gui_vertex); }
+    }
+    if (raw has_target(o, TARGET_NPK_SPV))      { drop put_out(cmd, rep, string_concat(o.base_name, "_spv.npk"), string_bytes(b.spv_module)); }
+    if (raw has_target(o, TARGET_NPK_REFL))     { drop put_out(cmd, rep, string_concat(o.base_name, "_refl.npk"), string_bytes(b.host_module)); }
+    if (raw has_target(o, TARGET_NPK_CPU_SIMD)) { drop put_out(cmd, rep, string_concat(o.base_name, "_cpu_fb.npk"), string_bytes(b.cpu_module)); }
+    if (raw has_target(o, TARGET_NPKSHD))       { drop put_out(cmd, rep, string_concat(name, ".npkshd"), b.npkshd[0i64...b.npkshd.count]); }
+    pass NIL;
+};
+
+func:compile_file = NIL(Command->:cmd, Report->:rep, string:path) never fails {
+    InputName:in_name = raw split_input(path);
+    Result<cstring>:c = to_cstring(path);
+    if (c.is_error) { drop note_file(rep, cmd.json, path, DiagCode.EShdImport, "not a usable file name", 2i32); pass NIL; }
+    Result<string>:text = read_file(c.value);
+    if (text.is_error) { drop note_file(rep, cmd.json, path, DiagCode.EShdImport, "the file cannot be read", 2i32); pass NIL; }
+    if (!(raw source_module_name_valid(in_name.name))) { drop note_file(rep, cmd.json, path, DiagCode.EShdImport, "the file's name is not a usable module name", 2i32); pass NIL; }
+
+    Loaded:ld = Loaded{ set: raw source_set_new(), paths: raw list_init::<string>(4i64) };
+    Result<int64>:added = source_set_add(@ld.set, in_name.name, text.value, cmd.opts.limits);
+    if (added.is_error) { drop note_file(rep, cmd.json, path, DiagCode.EShdLex, "the source is larger than 1 MiB", 1i32); pass NIL; }
+    drop list_push(@ld.paths, string_concat(path, ""));
+    drop load_imports(@ld, in_name.dir, cmd);
+
+    CompileOptions:named = raw default_compile_options(in_name.name);
+    cmd.opts.base_name = string_concat(named.base_name, "");
+    CompiledShaderBundle:b = raw compile_npksl_to_bundle(@ld.set, in_name.name, @cmd.opts);
+    int64:k = 0i64;
+    while (k < b.diags.items.count) decreases (b.diags.items.count - k) {
+        int64:m = b.diags.items[k].module_idx => int64;
+        if ((m < 0i64) || (m >= ld.paths.count)) { m = 0i64; }
+        drop note_diag(rep, cmd.json, ld.paths[m], ld.set.modules[m].source, @b.diags.items[k]);
+        k = k +% 1i64;
+    }
+    if (b.diags.truncated && (!cmd.json)) { drop put(@rep.diags, "    (more messages follow once these are dealt with)\n"); }
+    if (b.ok) { drop give_all(cmd, rep, in_name.name, @b); }
+    pass NIL;
+};
+
+// Two inputs of the same name would write the same files.
+func:names_differ = bool(Command->:cmd) never fails {
+    int64:i = 0i64;
+    while (i < cmd.files.count) decreases (cmd.files.count - i) {
+        InputName:a = raw split_input(cmd.files[i]);
+        CompileOptions:ao = raw default_compile_options(a.name);
+        int64:k = 0i64;
+        while (k < i) decreases (i - k) {
+            InputName:b = raw split_input(cmd.files[k]);
+            CompileOptions:bo = raw default_compile_options(b.name);
+            if (string_equals(ao.base_name, bo.base_name)) { drop wrong("two inputs would write the same files: ", cmd.files[i]); pass false; }
+            k = k +% 1i64;
+        }
+        i = i +% 1i64;
+    }
+    pass true;
+};
+
+func:main = int32(cstring[]:argv) {
+    Command:cmd = Command{
+        opts: raw default_compile_options("shader"), files: raw list_init::<string>(4i64), roots: raw list_init::<string>(2i64),
+        out_dir: "", check: false, json: false, quiet_exit: false
+    };
+    if (!(raw read_command(@cmd, argv))) { exit 2i32; }
+    if (cmd.quiet_exit) { exit 0i32; }
+    if (!(raw names_differ(@cmd))) { exit 2i32; }
+    Report:rep = Report{
+        diags: raw list_init::<uint8>(1024i64), files: raw list_init::<uint8>(256i64), first_diag: true, first_file: true, status: 0i32
+    };
+    int64:i = 0i64;
+    while (i < cmd.files.count) decreases (cmd.files.count - i) {
+        string:path = string_concat(cmd.files[i], "");
+        drop compile_file(@cmd, @rep, path);
+        i = i +% 1i64;
+    }
+    if (cmd.json) {
+        List<uint8>:t = raw list_init::<uint8>(1024i64);
+        drop put(@t, is (rep.status == 0i32) : "{\n  \"ok\": true,\n  \"diagnostics\": [" : "{\n  \"ok\": false,\n  \"diagnostics\": [");
+        if (!rep.first_diag) { drop put(@t, "\n"); drop put_text(@t, @rep.diags); drop put(@t, "\n  "); }
+        drop put(@t, "],\n  \"files\": [");
+        if (!rep.first_file) { drop put(@t, "\n"); drop put_text(@t, @rep.files); drop put(@t, "\n  "); }
+        drop put(@t, "]\n}\n");
+        drop say(1i32, raw to_text(@t));
+    }
+    else if (rep.diags.count > 0i64) { drop say(2i32, raw to_text(@rep.diags)); }
+    exit rep.status;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (EShdType)           { exit 220i32; },
+        (EShdLimit)          { exit 221i32; },
+        (EShdLayout)         { exit 222i32; },
+        (EShdIrInvalid)      { exit 223i32; },
+        (EShdRecursion)      { exit 224i32; },
+        (EShdPurity)         { exit 225i32; },
+        (EShdLoopBound)      { exit 226i32; },
+        (EShdUniformity)     { exit 227i32; },
+        (EShdImport)         { exit 228i32; },
+        (EShdLex)            { exit 229i32; },
+        (EShdParse)          { exit 230i32; },
+        (EShdUnsupported)    { exit 231i32; },
+        (EShdTargetDeferred) { exit 232i32; },
+        (EShdModuleTooLarge) { exit 233i32; },
+        (EShdBundleCorrupt)  { exit 235i32; },
+        (EShdCpuRange)       { exit 234i32; },
+        (CastRange)          { exit 90i32; },
+        (*)                  { exit 99i32; }
+    }
+    exit 9i32;
+};

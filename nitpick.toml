@@ -114,6 +114,21 @@ stage = "program"
 path  = "tests/wp18_driver"
 
 [[test]]
+name  = "wp20"
+stage = "program"
+path  = "tests/test_safety_passes_cve.npk"
+
+[[test]]
+name  = "wp21"
+stage = "program"
+path  = "tests/test_layout_cross_api.npk"
+
+[[test]]
+name  = "wp28"
+stage = "program"
+path  = "tests/test_reproducible_aot_builds.npk"
+
+[[test]]
 name  = "wp23"
 stage = "program"
 path  = "tests/wp23_spirv_disasm"
