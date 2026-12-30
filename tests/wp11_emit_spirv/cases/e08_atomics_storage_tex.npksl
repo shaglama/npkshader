@@ -17,7 +17,7 @@ fn put(t: texture_storage_2d<rgba8unorm, write>, c: vec2<u32>, v: f32) {
 @compute @workgroup_size(8, 8, 4)
 fn atoms(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) li: u32, @builtin(num_workgroups) nw: vec3<u32>) {
     let a = atomicAdd(&cnt.hits, 2u) + atomicSub(&cnt.hits, 1u) + atomicMax(&cnt.hits, li) + atomicMin(&cnt.hits, 9u);
-    let b = atomicAnd(&cnt.hits, 255u) | atomicOr(&cnt.hits, 1u) ^ atomicXor(&cnt.hits, 3u);
+    let b = atomicAnd(&cnt.hits, 255u) | (atomicOr(&cnt.hits, 1u) ^ atomicXor(&cnt.hits, 3u));
     let c = atomicMax(&cnt.lows, -3) + atomicMin(&cnt.lows, 4) + atomicExchange(&cnt.bins[li], 7) + atomicLoad(&cnt.lows);
     atomicStore(&cnt.bins[id.x & 3u], c);
     atomicStore(&wg_sum, a + b);

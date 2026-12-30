@@ -65,7 +65,7 @@ pub enum:AstExprKind = {
     Ident;            // mod_ident_idx (-1 if unqualified), name_ident_idx
     Unary;            // unary_op, lhs
     AddrOf;           // lhs (only permitted inside arrayLength(&s.member))
-    Binary;           // binary_op, lhs, rhs
+    Binary;           // binary_op, lhs, rhs; bool_val: it stands in parentheses
     Field;            // lhs, name_ident_idx
     Index;            // lhs, rhs
     Call;             // mod_ident_idx, name_ident_idx, args_start, args_count
@@ -223,6 +223,8 @@ pub struct:AstDecl = {
     int32:import_full_idx;     // full path if `import a::b;` (e.g. "a::b"), else -1
     int32:import_items_start;
     int32:import_items_count;
+    int32:import_slot;         // set by the resolver: the module it names, as an index into `ResolvedProgram.modules`
+    bool:import_whole;         // all of that module, not only the listed items
 
     // Const / Alias / GlobalVar fields
     AstTypeId:ty;
@@ -267,6 +269,7 @@ pub struct:ResolvedProgram = {
     List<AstModule>:modules;
     List<int32>:topo_order;         // indices into `modules` in dependency-first order
     List<int32>:src_module_indices; // parallel to `modules`: index in ShaderSourceSet
+    List<string>:names;             // the same: the name in the source table
     int32:root_idx;                 // index into `modules` (-1 on root error)
     int32:error_count;
 };
@@ -323,6 +326,20 @@ pub func:ast_tok_to_binop = BinaryOp(TokenKind:tk) pure never fails {
         (TokenKind.Percent)  { pass BinaryOp.Mod; },
         (*)                  { pass BinaryOp.Add; }
     }
+};
+
+func:is_bitwise = bool(BinaryOp:op) pure never fails {
+    pass (op == BinaryOp.BitAnd) || (op == BinaryOp.BitOr) || (op == BinaryOp.BitXor);
+};
+
+// WGSL has no order between some operators, because people read them differently: `&`, `|` and `^` go with nothing but
+// themselves, a shift takes no operator on either side, and `&&` and `||` do not mix. `child` is an operand of `op`.
+pub func:ast_needs_parentheses = bool(BinaryOp:op, BinaryOp:child) pure never fails {
+    if (raw is_bitwise(op)) { pass (child != op); }
+    if ((op == BinaryOp.Shl) || (op == BinaryOp.Shr)) { pass true; }
+    if (op == BinaryOp.LogAnd) { pass raw is_bitwise(child); }
+    if (op == BinaryOp.LogOr)  { pass (raw is_bitwise(child)) || (child == BinaryOp.LogAnd); }
+    pass false;
 };
 
 pub func:ast_is_cmp_binop = bool(BinaryOp:op) pure never fails {
@@ -808,6 +825,13 @@ func:is_addr_of_builtin = bool(string:nm) never fails {
         || string_equals(nm, "atomicOr")
         || string_equals(nm, "atomicXor")
         || string_equals(nm, "atomicExchange"));
+};
+
+// Whether `e` is an operand of `op` that would need parentheses and has none.
+func:is_bare_operand = bool(Parser->:ps, BinaryOp:op, AstExprId:e) never fails {
+    if (e.id < 0i32) { pass false; }
+    AstExpr:x = ps.ast.exprs[e.id => int64];
+    pass ((x.kind == AstExprKind.Binary) && (!x.bool_val) && (raw ast_needs_parentheses(op, x.binary_op)));
 };
 
 // State codes for the unified iterative machine:
@@ -1454,6 +1478,9 @@ func:parse_expr_or_type = EtResult(
                 cur_depth = top.depth;
                 cur_min_prec = top.saved_min_prec;
                 cur_stop_gt = top.saved_stop_gt;
+                if ((raw is_bare_operand(ps, top.binary_op, top.lhs)) || (raw is_bare_operand(ps, top.binary_op, cur_expr))) {
+                    drop parse_err(ps, diags, DiagCode.EShdParse, top.span, "this operator and the one beside it need parentheses to say which goes first, as in WGSL");
+                }
                 cur_expr = raw add_expr(ps, diags, AstExpr{
                     kind: AstExprKind.Binary, bool_val: false, u32_val: 0u32, is_min_mag: false,
                     mod_ident_idx: -1i32, name_ident_idx: -1i32,
@@ -1474,6 +1501,7 @@ func:parse_expr_or_type = EtResult(
                     drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "expected ')' closing parenthesized expression");
                 }
                 in_parens = cur_expr;
+                if (cur_expr.id >= 0i32) { if (ps.ast.exprs[cur_expr.id => int64].kind == AstExprKind.Binary) { ps.ast.exprs[cur_expr.id => int64].bool_val = true; } }
                 continue;
             }
             if (top.kind == EtFrameKind.Index) {
@@ -2704,7 +2732,7 @@ func:empty_decl = AstDecl(AstDeclKind:k, SourceSpan:sp) pure never fails {
         kind: k, name_ident_idx: -1i32, attrs: raw empty_attrs(sp),
         pruned: false, span: sp,
         import_path_idx: -1i32, import_full_idx: -1i32,
-        import_items_start: 0i32, import_items_count: 0i32,
+        import_items_start: 0i32, import_items_count: 0i32, import_slot: -1i32, import_whole: false,
         ty: NO_AST_TYPE, expr: NO_AST_EXPR, addr_space: AddressSpace.Function,
         fields_start: 0i32, fields_count: 0i32,
         params_start: 0i32, params_count: 0i32,
@@ -2803,6 +2831,7 @@ func:parse_top_level_decl = NIL(
         } else if (seg_cnt == 1i32) {
             d.import_path_idx = raw push_import_path(ps, full_path);
             d.import_full_idx = -1i32;
+            d.import_whole = true;
         } else {
             d.import_path_idx = raw push_import_path(ps, parent_path);
             d.import_full_idx = raw push_import_path(ps, full_path);
@@ -3109,9 +3138,9 @@ pub func:parse_npksl_tokens = AstModule(
             stmts: raw list_init::<AstStmt>((ts.tokens.count / 10i64) +% 16i64),
             stmt_list: raw list_init::<AstStmtId>(32i64),
             switch_cases: raw list_init::<AstSwitchCase>(8i64),
-            struct_fields: raw list_init::<AstStructField>(16i64),
-            fn_params: raw list_init::<AstFnParam>(16i64),
-            decls: raw list_init::<AstDecl>(16i64),
+            struct_fields: raw list_init::<AstStructField>(8i64),
+            fn_params: raw list_init::<AstFnParam>(8i64),
+            decls: raw list_init::<AstDecl>(4i64),
             error_count: ts.error_count
         }
     };
@@ -3391,6 +3420,7 @@ pub func:resolve_static_if_imports = ResolvedProgram(
         modules: raw list_init::<AstModule>(4i64),
         topo_order: raw list_init::<int32>(4i64),
         src_module_indices: raw list_init::<int32>(4i64),
+        names: raw list_init::<string>(4i64),
         root_idx: -1i32,
         error_count: 0i32
     };
@@ -3415,6 +3445,7 @@ pub func:resolve_static_if_imports = ResolvedProgram(
     prog.error_count = prog.error_count +% root_ast.error_count;
     drop list_push(@prog.modules, move(root_ast));
     drop list_push(@prog.src_module_indices, root_src_idx =>! int32);
+    drop list_push(@prog.names, string_concat(root_module, ""));
     prog.root_idx = 0i32;
 
     // 3-color iterative DFS: color[slot] = 1 (visiting), 2 (done).
@@ -3461,6 +3492,8 @@ pub func:resolve_static_if_imports = ResolvedProgram(
                 target_src = raw source_set_find(sources, fp);
             }
         }
+        // `import a::b;` is all of module `a::b`, or the item `b` of module `a`. A list in braces is always items.
+        bool:whole = is (decl.import_full_idx >= 0i32) : (target_src >= 0i64) : decl.import_whole;
         if ((target_src < 0i64) && (!bad_name) && (decl.import_path_idx >= 0i32)) {
             string:pp = string_concat(prog.modules[mslot => int64].import_paths[decl.import_path_idx => int64], "");
             if (!(raw source_module_name_valid(pp))) {
@@ -3482,8 +3515,10 @@ pub func:resolve_static_if_imports = ResolvedProgram(
             continue;
         }
 
+        prog.modules[mslot => int64].decls[didx].import_whole = whole;
         int32:existing = raw find_loaded_module(@prog.src_module_indices, target_src =>! int32);
         if (existing >= 0i32) {
+            prog.modules[mslot => int64].decls[didx].import_slot = existing;
             if (color[existing => int64] == 1i32) {
                 drop diag_push(diags, DiagSeverity.Error, DiagCode.EShdImport, decl.span, "cyclic module import detected");
                 prog.error_count = prog.error_count +% 1i32;
@@ -3506,6 +3541,8 @@ pub func:resolve_static_if_imports = ResolvedProgram(
         int32:new_slot = prog.modules.count =>! int32;
         drop list_push(@prog.modules, move(dep_ast));
         drop list_push(@prog.src_module_indices, target_src =>! int32);
+        drop list_push(@prog.names, string_concat(sources.modules[target_src].name, ""));
+        prog.modules[mslot => int64].decls[didx].import_slot = new_slot;
         drop list_push(@color, 1i32);
 
         ImportDfsFrame:nf = ImportDfsFrame{ mod_slot: new_slot, next_decl_idx: 0i64 };

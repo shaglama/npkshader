@@ -574,7 +574,7 @@ pub func:solve_module_layouts = ModuleLayoutPlan(
     ModuleLayoutPlan:plan = ModuleLayoutPlan{
         bundle_layout: bundle_layout,
         structs: raw list_init::<StructLayoutPlan>(8i64),
-        fields: raw list_init::<FieldLayout>(32i64),
+        fields: raw list_init::<FieldLayout>(ir.types.fields.count +% 1i64),
         globals: raw list_init::<GlobalLayoutBinding>(8i64),
         has_push_constant: false,
         push_constant_plan_idx: -1i32,

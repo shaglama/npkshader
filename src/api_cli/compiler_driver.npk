@@ -48,7 +48,7 @@ func:empty_bundle = CompiledShaderBundle(ShaderLimits:lim) never fails {
         entries: raw list_init::<BundleEntry>(2i64), spirv: raw list_init::<SpirvModule>(2i64), gui_vertex: raw list_init::<uint32>(1i64),
         bindings: raw list_init::<BundleBinding>(4i64), push_constants: raw list_init::<BundlePushConstants>(1i64),
         spv_module: "", host_module: "", cpu_module: "", npkshd: raw list_init::<uint8>(1i64),
-        kernel: AnalyzedShader{ ir: raw ir_module_init(), plan: raw empty_layout_plan(), host_module: "" }
+        kernel: AnalyzedShader{ ir: raw ir_module_sized(1i64), plan: raw empty_layout_plan(), host_module: "" }
     };
 };
 

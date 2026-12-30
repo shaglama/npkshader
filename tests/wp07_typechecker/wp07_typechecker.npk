@@ -236,6 +236,36 @@ func:test_multimodule_and_if_pruning = int32() {
 
 // --- 6. Full End-to-End Pipeline Across ALL 35 Corpus Shaders --------------
 
+// `a && f()` calls `f` only where `a` is true, and `a || f()` where it is false; without a call both sides are one value.
+func:test_short_circuit = int32() {
+    ShaderLimits:lim = SHADER_DEFAULT_LIMITS;
+    fixed string[3]:TESTS = ["w.n == 1u && more()", "w.n == 1u || more()", "w.n == 1u && w.n == 2u"];
+    int64:k = 0i64;
+    while (k < 3i64) decreases (3i64 - k) {
+        string:src = string_concat("struct W { n: u32, };\n@group(0) @binding(0) var<storage, read_write> w: W;\nfn more() -> bool { w.n += 1u; return true; }\n@compute @workgroup_size(1) fn cs() { let x = ", string_concat(TESTS[k], "; }\n"));
+        DiagList:dl = raw diag_list_new(8i64);
+        AstModule:m = relay parse_npksl_module(src, 0i32, lim, @dl);
+        NpkShaderIR:ir = relay lower_single_module(@m, lim, @dl);
+        int64:first = ir.funcs[ir.entries[0i64].func_id.id => int64].block_start => int64;
+        IrBlock:b = ir.blocks[first];
+        if (k == 2i64) {
+            if (b.term_kind != IrTermKind.TermReturn) { pass 82i32; }
+        } else {
+            if (b.term_kind != IrTermKind.TermCondBranch) { pass 80i32; }
+            IrBlockId:right = is (k == 0i64) : b.target0 : b.target1;
+            bool:called = false;
+            int64:i = 0i64;
+            while (i < ir.insts.count) decreases (ir.insts.count - i) {
+                if ((ir.insts[i].op == IrOp.Call) && (ir.insts[i].parent_block.id == right.id)) { called = true; }
+                i = i +% 1i64;
+            }
+            if ((!called) || (b.merge_blk.id != (is (k == 0i64) : b.target1.id : b.target0.id))) { pass 81i32; }
+        }
+        k = k +% 1i64;
+    }
+    pass 0i32;
+};
+
 func:test_all_35_corpus_end_to_end = int32(cstring[]:argv) {
     if (argv.len < 36i64) { pass 100i32; }
     ShaderLimits:lim = SHADER_DEFAULT_LIMITS;
@@ -333,6 +363,8 @@ func:main = int32(cstring[]:argv) {
     if (r4 != 0i32) { exit r4; }
     int32:r5 = test_multimodule_and_if_pruning() ?! EShdIrInvalid;
     if (r5 != 0i32) { exit r5; }
+    int32:r7 = test_short_circuit() ?! EShdIrInvalid;
+    if (r7 != 0i32) { exit r7; }
     if (argv.len >= 2i64) {
         int32:r6 = test_all_35_corpus_end_to_end(argv) ?! EShdIrInvalid;
         if (r6 != 0i32) { exit r6; }

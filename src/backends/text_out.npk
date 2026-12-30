@@ -49,6 +49,7 @@ pub func:to_text = string(List<uint8>->:b) never fails {
 // Appends a whole buffer.
 pub func:put_text = NIL(List<uint8>->:out, List<uint8>->:part) never fails {
     int64:n = part.count;
+    drop list_reserve(out, n);
     int64:i = 0i64;
     while (i < n) decreases (n - i) {
         uint8:c = (<-part)[i];

@@ -198,6 +198,7 @@ func:invalid_const = ConstVal() pure never fails {
 
 struct:TypeSym = {
     string:name;
+    int32:home;            // the module that declares it, as in `ResolvedProgram.modules`
     ShaderTypeId:ty;
 };
 
@@ -205,6 +206,7 @@ struct:TypeSym = {
 // which are written again wherever it is used, and which the constant folder finishes for each target.
 struct:ConstSym = {
     string:name;
+    int32:home;
     ShaderTypeId:ty;
     ConstVal:val;
     int64:code_start;      // in `const_code`; their operands count from there
@@ -214,6 +216,7 @@ struct:ConstSym = {
 
 struct:GlobalSym = {
     string:name;
+    int32:home;
     IrGlobalId:glob_id;
     AddressSpace:space;
     ShaderTypeId:ty;
@@ -252,6 +255,9 @@ struct:LoopTarget = {
     int64:seen_locals;         // names declared in the body before every `continue`
 };
 
+// What one module sees of another: all of it, or one item.
+struct:ImportEdge = { int32:from; int32:to; bool:whole; string:item; };
+
 struct:TypeChecker = {
     NpkShaderIR:ir;
     ShaderLimits:lim;
@@ -261,6 +267,9 @@ struct:TypeChecker = {
     List<IrInstId>:const_args; // and the lists of operands of their constructors and calls
     List<GlobalSym>:global_syms;
     List<FuncSym>:func_syms;
+    int32:home;                // the module that is being checked
+    List<string>:module_names;
+    List<ImportEdge>:imports;
     List<LocalBinding>:locals;
     List<LoopTarget>:loops;
     // Names whose declaration is wrong. That has been reported, so their uses are not: one mistake, one message.
@@ -275,6 +284,7 @@ struct:TypeChecker = {
     ShaderStage:cur_stage;
     IrBlockId:cur_blk;
     bool:cur_blk_term;
+    bool:in_continue;          // it is a loop's continue target, which stays one block
     int32:scope_depth;
     // Error tracking
     int64:errors;
@@ -285,9 +295,10 @@ struct:TypeChecker = {
     bool:had_recursion_err;
 };
 
-func:tc_init = TypeChecker(ShaderLimits:lim) never fails {
+// `exprs`: how many expressions there are to check.
+func:tc_init = TypeChecker(ShaderLimits:lim, int64:exprs) never fails {
     pass TypeChecker{
-        ir: raw ir_module_init(),
+        ir: raw ir_module_sized(((exprs *% 3i64) / 2i64) +% 16i64),
         lim: lim,
         type_syms: raw list_init::<TypeSym>(16i64),
         const_syms: raw list_init::<ConstSym>(16i64),
@@ -295,6 +306,9 @@ func:tc_init = TypeChecker(ShaderLimits:lim) never fails {
         const_args: raw list_init::<IrInstId>(16i64),
         global_syms: raw list_init::<GlobalSym>(16i64),
         func_syms: raw list_init::<FuncSym>(16i64),
+        home: 0i32,
+        module_names: raw list_init::<string>(1i64),
+        imports: raw list_init::<ImportEdge>(1i64),
         locals: raw list_init::<LocalBinding>(32i64),
         loops: raw list_init::<LoopTarget>(8i64),
         faulty: raw list_init::<string>(4i64),
@@ -307,6 +321,7 @@ func:tc_init = TypeChecker(ShaderLimits:lim) never fails {
         cur_stage: ShaderStage.Fragment,
         cur_blk: NO_IR_BLOCK,
         cur_blk_term: false,
+        in_continue: false,
         scope_depth: 0i32,
         errors: 0i64,
         had_type_err: false,
@@ -382,7 +397,7 @@ func:check_module_name = NIL(TypeChecker->:tc, string:nm, SourceSpan:sp, bool:is
         drop tc_err(tc, diags, DiagCode.EShdUnsupported, sp, string_concat("the name of a built-in function cannot be declared again: ", nm));
         pass NIL;
     }
-    if (((raw find_type_sym(tc, nm)).id >= 0i32) || ((raw find_const_sym(tc, nm)) >= 0i64) || ((raw find_global_sym(tc, nm)) >= 0i64) || ((raw find_func_sym(tc, nm)) >= 0i64)) {
+    if ((raw home_of(tc, nm)) >= 0i32) {
         drop tc_err(tc, diags, DiagCode.EShdType, sp, string_concat("name declared twice at module scope: ", nm));
     }
     pass NIL;
@@ -427,11 +442,30 @@ func:ast_name = string(AstModule->:m, int32:idx) never fails {
     pass string_concat(m.idents[idx => int64], "");
 };
 
+// --- Names of the Module and Imports ---------------------------------------
+//
+// All modules of a program share one namespace, so a name stands for one thing. A module sees its own declarations and
+// what it imports; the `find_*` functions find nothing else.
+
+func:sees = bool(TypeChecker->:tc, int32:home, string:nm) never fails {
+    if (home == tc.home) { pass true; }
+    int64:n = tc.imports.count;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        if ((tc.imports[i].from == tc.home) && (tc.imports[i].to == home)) {
+            if (tc.imports[i].whole) { pass true; }
+            if (string_equals(tc.imports[i].item, nm)) { pass true; }
+        }
+        i = i +% 1i64;
+    }
+    pass false;
+};
+
 func:find_type_sym = ShaderTypeId(TypeChecker->:tc, string:nm) never fails {
     int64:n = tc.type_syms.count;
     int64:i = 0i64;
     while (i < n) decreases (n - i) {
-        if (string_equals(tc.type_syms[i].name, nm)) { pass tc.type_syms[i].ty; }
+        if (string_equals(tc.type_syms[i].name, nm)) { pass is (raw sees(tc, tc.type_syms[i].home, nm)) : tc.type_syms[i].ty : NO_TYPE; }
         i = i +% 1i64;
     }
     pass NO_TYPE;
@@ -441,7 +475,7 @@ func:find_const_sym = int64(TypeChecker->:tc, string:nm) never fails {
     int64:n = tc.const_syms.count;
     int64:i = 0i64;
     while (i < n) decreases (n - i) {
-        if (string_equals(tc.const_syms[i].name, nm)) { pass i; }
+        if (string_equals(tc.const_syms[i].name, nm)) { pass is (raw sees(tc, tc.const_syms[i].home, nm)) : i : -1i64; }
         i = i +% 1i64;
     }
     pass -1i64;
@@ -451,7 +485,7 @@ func:find_global_sym = int64(TypeChecker->:tc, string:nm) never fails {
     int64:n = tc.global_syms.count;
     int64:i = 0i64;
     while (i < n) decreases (n - i) {
-        if (string_equals(tc.global_syms[i].name, nm)) { pass i; }
+        if (string_equals(tc.global_syms[i].name, nm)) { pass is (raw sees(tc, tc.global_syms[i].home, nm)) : i : -1i64; }
         i = i +% 1i64;
     }
     pass -1i64;
@@ -461,10 +495,81 @@ func:find_func_sym = int64(TypeChecker->:tc, string:nm) never fails {
     int64:n = tc.func_syms.count;
     int64:i = 0i64;
     while (i < n) decreases (n - i) {
-        if (string_equals(tc.func_syms[i].name, nm)) { pass i; }
+        if (string_equals(tc.func_syms[i].name, nm)) { pass is (raw sees(tc, tc.func_syms[i].ast_mod_idx, nm)) : i : -1i64; }
         i = i +% 1i64;
     }
     pass -1i64;
+};
+
+// The module that declares a name, imported or not; -1 if none does.
+func:home_of = int32(TypeChecker->:tc, string:nm) never fails {
+    int64:i = 0i64;
+    while (i < tc.type_syms.count) decreases (tc.type_syms.count - i) { if (string_equals(tc.type_syms[i].name, nm)) { pass tc.type_syms[i].home; } i = i +% 1i64; }
+    i = 0i64;
+    while (i < tc.const_syms.count) decreases (tc.const_syms.count - i) { if (string_equals(tc.const_syms[i].name, nm)) { pass tc.const_syms[i].home; } i = i +% 1i64; }
+    i = 0i64;
+    while (i < tc.global_syms.count) decreases (tc.global_syms.count - i) { if (string_equals(tc.global_syms[i].name, nm)) { pass tc.global_syms[i].home; } i = i +% 1i64; }
+    i = 0i64;
+    while (i < tc.func_syms.count) decreases (tc.func_syms.count - i) { if (string_equals(tc.func_syms[i].name, nm)) { pass tc.func_syms[i].ast_mod_idx; } i = i +% 1i64; }
+    pass -1i32;
+};
+
+// Whether `q` is what a module is called in front of `::`: the last part of its name.
+func:is_called = bool(string:module_name, string:q) never fails {
+    fixed uint8[]:a = string_bytes(module_name);
+    fixed uint8[]:b = string_bytes(q);
+    if (a.len < b.len) { pass false; }
+    int64:at = a.len -% b.len;
+    if (at > 0i64) { if (a[at -% 1i64] != 58u8) { pass false; } }
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) { if (a[at +% i] != b[i]) { pass false; } i = i +% 1i64; }
+    pass true;
+};
+
+// Whether `q::nm` names something: `q` a module imported here that declares `nm`, and `nm` imported from it.
+func:is_qualified = bool(TypeChecker->:tc, string:q, string:nm) never fails {
+    int32:home = raw home_of(tc, nm);
+    if ((home < 0i32) || (home == tc.home)) { pass false; }
+    if ((home => int64) >= tc.module_names.count) { pass false; }
+    pass ((raw sees(tc, home, nm)) && (raw is_called(tc.module_names[home => int64], q)));
+};
+
+// What a name that was not found is told: nothing if its declaration is wrong, else why.
+func:unknown_name = NIL(TypeChecker->:tc, AstModule->:m, int32:qualifier, int32:name, SourceSpan:sp, string:what, DiagList->:diags) never fails {
+    string:nm = raw ast_name(m, name);
+    if (raw is_faulty(tc, nm)) { pass NIL; }
+    int32:home = raw home_of(tc, nm);
+    if (qualifier < 0i32) {
+        string:msg = string_concat(what, nm);
+        if ((home >= 0i32) && (home != tc.home) && ((home => int64) < tc.module_names.count)) {
+            msg = string_concat(msg, string_concat(" (module ", string_concat(tc.module_names[home => int64], " declares it, but it is not imported here)")));
+        }
+        drop tc_err(tc, diags, DiagCode.EShdType, sp, msg);
+        pass NIL;
+    }
+    string:q = raw ast_name(m, qualifier);
+    int64:i = 0i64;
+    while (i < tc.imports.count) decreases (tc.imports.count - i) {
+        if ((tc.imports[i].from == tc.home) && (raw is_called(tc.module_names[tc.imports[i].to => int64], q))) {
+            drop tc_err(tc, diags, DiagCode.EShdType, sp, string_concat("nothing is imported from module ", string_concat(q, string_concat(" under the name ", nm))));
+            pass NIL;
+        }
+        i = i +% 1i64;
+    }
+    drop tc_err(tc, diags, DiagCode.EShdType, sp, string_concat("no module is imported here under the name ", q));
+    pass NIL;
+};
+
+// A name without a qualifier may be a local, which hides the module's.
+func:find_local_name = int64(TypeChecker->:tc, AstModule->:m, AstExpr:ex) never fails {
+    if (ex.mod_ident_idx >= 0i32) { pass -1i64; }
+    pass raw find_local(tc, raw ast_name(m, ex.name_ident_idx));
+};
+
+// Whether the qualifier in front of a name, if it has one, is right.
+func:qualifier_fits = bool(TypeChecker->:tc, AstModule->:m, int32:qualifier, int32:name) never fails {
+    if (qualifier < 0i32) { pass true; }
+    pass raw is_qualified(tc, raw ast_name(m, qualifier), raw ast_name(m, name));
 };
 
 func:find_local = int64(TypeChecker->:tc, string:nm) never fails {
@@ -506,7 +611,7 @@ func:first_not_constant = AstExprId(TypeChecker->:tc, AstModule->:m, AstExprId:r
         if (ex.kind == AstExprKind.AddrOf) { pass e; }
         if (ex.kind == AstExprKind.Ident) {
             string:nm = raw ast_name(m, ex.name_ident_idx);
-            int64:li = raw find_local(tc, nm);
+            int64:li = raw find_local_name(tc, m, ex);
             if (li >= 0i64) { if (!tc.locals[li].is_const) { pass e; } continue; }
             if ((raw find_global_sym(tc, nm)) >= 0i64) { pass e; }
             continue;
@@ -551,6 +656,41 @@ func:const_err = NIL(TypeChecker->:tc, AstModule->:m, AstExprId:root, DiagList->
     pass NIL;
 };
 
+// Whether evaluating an expression does more than give a value, or has to be done by all invocations together. Then the
+// right side of `&&` and `||` must only be evaluated where the left one says so.
+func:acts = bool(TypeChecker->:tc, AstModule->:m, AstExprId:root) never fails {
+    List<AstExprId>:todo = raw list_init::<AstExprId>(8i64);
+    drop list_push(@todo, root);
+    int64:left = (m.exprs.count +% m.expr_args.count) *% 2i64 +% 1i64;
+    while ((todo.count > 0i64) && (left > 0i64)) decreases left {
+        left = left -% 1i64;
+        AstExprId:e = raw list_pop(@todo);
+        if ((e.id < 0i32) || ((e.id => int64) >= m.exprs.count)) { continue; }
+        AstExpr:ex = m.exprs[e.id => int64];
+        if (ex.kind == AstExprKind.Call) {
+            string:nm = raw ast_name(m, ex.name_ident_idx);
+            if ((raw find_func_sym(tc, nm)) >= 0i64) { pass true; }
+            BuiltinLookup:bl = raw lookup_builtin_func(nm);
+            if (bl.found && (raw builtin_requires_uniform_cf(bl.bf))) { pass true; }
+            if (raw is_atomic_name(nm)) { pass true; }
+        }
+        int64:k = is ((ex.kind == AstExprKind.Call) || (ex.kind == AstExprKind.TypeCtor)) : (ex.args_count => int64) : 0i64;
+        while (k > 0i64) decreases k { k = k -% 1i64; drop list_push(@todo, m.expr_args[(ex.args_start => int64) +% k]); }
+        drop list_push(@todo, ex.rhs);
+        drop list_push(@todo, ex.lhs);
+    }
+    pass false;
+};
+
+func:is_atomic_name = bool(string:nm) never fails {
+    fixed uint8[]:a = string_bytes(nm);
+    fixed uint8[]:b = string_bytes("atomic");
+    if (a.len <= b.len) { pass false; }
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) { if (a[i] != b[i]) { pass false; } i = i +% 1i64; }
+    pass true;
+};
+
 #[derive(Copy)]
 struct:CeFrame = {
     AstExprId:eid;
@@ -577,8 +717,9 @@ func:conversion_type = ShaderTypeId(TypeChecker->:tc, AstModule->:m, AstExpr:ex)
         if ((ex.ctor_type.id < 0i32) || ((ex.ctor_type.id => int64) >= m.types.count)) { pass NO_TYPE; }
         AstType:at = m.types[ex.ctor_type.id => int64];
         if (at.kind == AstTypeKind.Scalar) { ty = raw type_scalar_id(at.scalar_kind); }
-        if (at.kind == AstTypeKind.Named)  { ty = raw find_type_sym(tc, raw ast_name(m, at.name_ident_idx)); }
+        if ((at.kind == AstTypeKind.Named) && (raw qualifier_fits(tc, m, at.mod_ident_idx, at.name_ident_idx))) { ty = raw find_type_sym(tc, raw ast_name(m, at.name_ident_idx)); }
     } else if (ex.kind == AstExprKind.Call) {
+        if (!(raw qualifier_fits(tc, m, ex.mod_ident_idx, ex.name_ident_idx))) { pass NO_TYPE; }
         string:nm = raw ast_name(m, ex.name_ident_idx);
         if (string_equals(nm, "i32"))       { ty = TY_I32; }
         else if (string_equals(nm, "u32"))  { ty = TY_U32; }
@@ -624,8 +765,8 @@ func:eval_const_expr = ConstVal(
             else if (ex.kind == AstExprKind.FloatLit) { cur = raw const_val(ScalarKind.F32, ex.u32_val =>! int32, false); has_val = true; }
             else if (ex.kind == AstExprKind.Ident) {
                 string:nm = raw ast_name(m, ex.name_ident_idx);
-                int64:li = raw find_local(tc, nm);
-                int64:ci = raw find_const_sym(tc, nm);
+                int64:li = raw find_local_name(tc, m, ex);
+                int64:ci = is (raw qualifier_fits(tc, m, ex.mod_ident_idx, ex.name_ident_idx)) : (raw find_const_sym(tc, nm)) : -1i64;
                 if (li >= 0i64) { if (tc.locals[li].is_const) { cur = tc.locals[li].cval; has_val = cur.valid; } }       // a local hides the module's
                 else if (ci >= 0i64) { cur = tc.const_syms[ci].val; has_val = cur.valid; }
             }
@@ -729,9 +870,9 @@ func:resolve_ast_type = ShaderTypeId(
             }
             if (at.kind == AstTypeKind.Named) {
                 string:nm = raw ast_name(m, at.name_ident_idx);
-                ShaderTypeId:found = raw find_type_sym(tc, nm);
+                ShaderTypeId:found = is (raw qualifier_fits(tc, m, at.mod_ident_idx, at.name_ident_idx)) : (raw find_type_sym(tc, nm)) : NO_TYPE;
                 if (found.id < 0i32) {
-                    if (!(raw is_faulty(tc, nm))) { drop tc_err(tc, diags, DiagCode.EShdType, at.span, string_concat("unknown type name: ", nm)); }
+                    drop unknown_name(tc, m, at.mod_ident_idx, at.name_ident_idx, at.span, "unknown type name: ", diags);
                     pass NO_TYPE;
                 }
                 cur = found;
@@ -962,7 +1103,8 @@ func:decompose_place_chain = PlaceChain(
             cur = ex.lhs;
         } else if (ex.kind == AstExprKind.Ident) {
             string:nm = raw ast_name(m, ex.name_ident_idx);
-            int64:li = raw find_local(tc, nm);
+            if (!(raw qualifier_fits(tc, m, ex.mod_ident_idx, ex.name_ident_idx))) { pass pc; }
+            int64:li = raw find_local_name(tc, m, ex);
             if (li >= 0i64) {
                 if (!tc.locals[li].is_var) { pass pc; } // immutable let/param is not an lvalue place
                 pc.ok = true;
@@ -1540,6 +1682,7 @@ enum:ExpFrameKind = {
     Unary;
     BinLhs;
     BinRhs;
+    LogicRhs;       // the right side of a `&&` or `||` that is a branch
     Field;
     IdxBase;
     IdxVal;
@@ -1646,7 +1789,11 @@ func:lower_expr = IrInstId(
             // Identifier
             if (ex.kind == AstExprKind.Ident) {
                 string:nm = raw ast_name(m, ex.name_ident_idx);
-                int64:li = raw find_local(tc, nm);
+                if (!(raw qualifier_fits(tc, m, ex.mod_ident_idx, ex.name_ident_idx))) {
+                    drop unknown_name(tc, m, ex.mod_ident_idx, ex.name_ident_idx, ex.span, "", diags);
+                    cur_val = NO_IR_INST; have_val = true; continue;
+                }
+                int64:li = raw find_local_name(tc, m, ex);
                 if (li >= 0i64) {
                     if (tc.locals[li].is_var) {
                         IrInst:ld = raw ir_blank_inst(IrOp.LocalLoad, tc.locals[li].ty, ex.span);
@@ -1682,7 +1829,7 @@ func:lower_expr = IrInstId(
                     cur_val = relay emit_inst(tc, gl);
                     have_val = true; continue;
                 }
-                if (!(raw is_faulty(tc, nm))) { drop tc_err(tc, diags, DiagCode.EShdType, ex.span, string_concat("undeclared identifier: ", nm)); }
+                drop unknown_name(tc, m, -1i32, ex.name_ident_idx, ex.span, "undeclared identifier: ", diags);
                 cur_val = NO_IR_INST; have_val = true; continue;
             }
 
@@ -1796,6 +1943,10 @@ func:lower_expr = IrInstId(
             // Call: Struct/Alias ctor OR `arrayLength(&g.rt)` OR `atomic*(&place, ...)` OR Built-in OR User fn!
             if (ex.kind == AstExprKind.Call) {
                 string:nm = raw ast_name(m, ex.name_ident_idx);
+                if (!(raw qualifier_fits(tc, m, ex.mod_ident_idx, ex.name_ident_idx))) {
+                    drop unknown_name(tc, m, ex.mod_ident_idx, ex.name_ident_idx, ex.span, "", diags);
+                    cur_val = NO_IR_INST; have_val = true; continue;
+                }
 
                 // Special built-in 1: `arrayLength(&buf.rt_member)` -> `IrOp.ArrayLength`!
                 if (string_equals(nm, "arrayLength")) {
@@ -1900,7 +2051,7 @@ func:lower_expr = IrInstId(
                 if (!bl.found) {
                     fsym = raw find_func_sym(tc, nm);
                     if (fsym < 0i64) {
-                        drop tc_err(tc, diags, DiagCode.EShdType, ex.span, string_concat("unknown function or disallowed built-in: ", nm));
+                        drop unknown_name(tc, m, -1i32, ex.name_ident_idx, ex.span, "unknown function or disallowed built-in: ", diags);
                         cur_val = NO_IR_INST; have_val = true; continue;
                     }
                     if (tc.func_syms[fsym].is_entry) {
@@ -1964,10 +2115,58 @@ func:lower_expr = IrInstId(
         }
 
         if (top.kind == ExpFrameKind.BinLhs) {
+            bool:logic = (tex.binary_op == BinaryOp.LogAnd) || (tex.binary_op == BinaryOp.LogOr);
+            if (logic && (cur_val.id >= 0i32)) { logic = (tc.ir.insts[cur_val.id => int64].ty.id == TY_BOOL.id) && (raw acts(tc, m, tex.rhs)); }
+            if (logic && tc.in_continue) {
+                drop tc_err(tc, diags, DiagCode.EShdUnsupported, top.span, "a call behind && or || is a branch, which a 'continuing' block or the update of a 'for' cannot hold; do it in the loop body");
+                logic = false;
+            }
+            if (logic && (cur_val.id >= 0i32)) {
+                // var both = lhs; if (lhs) { both = rhs; }          for `||`: if (!lhs)
+                IrLocalId:both = relay ir_func_add_local(@tc.ir, tc.cur_fn, IrLocal{ name_idx: raw ir_intern_name(@tc.ir, "both"), ty: TY_BOOL, is_immutable: false, span: top.span }, tc.lim);
+                IrInst:keep = raw ir_blank_inst(IrOp.LocalStore, TY_VOID, top.span);
+                keep.imm_i32 = both.id; keep.op0 = cur_val;
+                discard(relay emit_inst(tc, keep));
+                IrBlockId:b_right = relay ir_func_add_block(@tc.ir, tc.cur_fn, tc.lim);
+                IrBlockId:b_done  = relay ir_func_add_block(@tc.ir, tc.cur_fn, tc.lim);
+                if (tex.binary_op == BinaryOp.LogAnd) { relay ir_set_term_cond(@tc.ir, tc.cur_blk, cur_val, b_right, b_done, b_done, top.span); }
+                else                                  { relay ir_set_term_cond(@tc.ir, tc.cur_blk, cur_val, b_done, b_right, b_done, top.span); }
+                tc.cur_blk = b_right;
+                frames[fsp -% 1i64].kind = ExpFrameKind.LogicRhs;
+                frames[fsp -% 1i64].glob_sym = both.id => int64;
+                frames[fsp -% 1i64].callee_sym = b_done.id => int64;
+                have_val = false;
+                want_eid = tex.rhs;
+                continue;
+            }
             frames[fsp -% 1i64].kind = ExpFrameKind.BinRhs;
             frames[fsp -% 1i64].saved_v0 = cur_val;
             have_val = false;
             want_eid = tex.rhs;
+            continue;
+        }
+
+        if (top.kind == ExpFrameKind.LogicRhs) {
+            fsp = fsp -% 1i64;
+            IrInstId:rv = cur_val;
+            if (rv.id >= 0i32) {
+                if (tc.ir.insts[rv.id => int64].ty.id != TY_BOOL.id) {
+                    drop tc_err(tc, diags, DiagCode.EShdType, top.span, "binary operator operand type mismatch (no implicit conversions in NpkSL)");
+                    rv = NO_IR_INST;
+                }
+            }
+            if (rv.id >= 0i32) {
+                IrInst:put_it = raw ir_blank_inst(IrOp.LocalStore, TY_VOID, top.span);
+                put_it.imm_i32 = top.glob_sym =>! int32; put_it.op0 = rv;
+                discard(relay emit_inst(tc, put_it));
+            }
+            IrBlockId:b_done = IrBlockId{ id: top.callee_sym =>! int32 };
+            relay ir_set_term_branch(@tc.ir, tc.cur_blk, b_done, top.span);
+            tc.cur_blk = b_done;
+            if (rv.id < 0i32) { cur_val = NO_IR_INST; continue; }
+            IrInst:get_it = raw ir_blank_inst(IrOp.LocalLoad, TY_BOOL, top.span);
+            get_it.imm_i32 = top.glob_sym =>! int32;
+            cur_val = relay emit_inst(tc, get_it);
             continue;
         }
 
@@ -3078,7 +3277,7 @@ func:lower_func_body = NIL(
                     IrInstId:lc = relay lower_condition(tc, m, st.expr, st.span, "loop condition must have type bool", diags);
                     // Structured condition: `b_body` is unique merge dominated by `b_cond`
                     // (exact canonical-loop shape expected by `verify_ir_module` AND Pass S2!).
-                    relay ir_set_term_cond(@tc.ir, b_cond, lc, b_body, b_merge, b_body, st.span);
+                    relay ir_set_term_cond(@tc.ir, tc.cur_blk, lc, b_body, b_merge, b_body, st.span);
                 } else {
                     relay ir_set_term_loop(@tc.ir, b_hdr, b_body, b_cont, b_merge, has_mt, mt_val, false, st.span);
                 }
@@ -3219,6 +3418,7 @@ func:lower_func_body = NIL(
             while (tc.locals.count > lt.seen_locals) decreases (tc.locals.count - lt.seen_locals) { discard(raw list_pop(@tc.locals)); }
             AstStmt:lst = m.stmts[top.stmt_id.id => int64];
             tc.cur_blk = top.b_cont; tc.cur_blk_term = false;
+            tc.in_continue = true;
 
             if ((lst.kind == AstStmtKind.For) && (lst.update_stmt.id >= 0i32)) {
                 relay lower_simple_stmt(tc, m, lst.update_stmt, diags);
@@ -3247,6 +3447,7 @@ func:lower_func_body = NIL(
                 relay ir_set_term_branch(@tc.ir, tc.cur_blk, top.b_hdr, top.span);
             }
 
+            tc.in_continue = false;
             drop check_continue_block(tc, top.b_cont, diags);
             drop pop_scope(tc, top.saved_scope +% 1i32);
             tc.scope_depth = top.saved_scope;
@@ -3528,14 +3729,21 @@ func:register_const = NIL(TypeChecker->:tc, AstModule->:m, AstDecl:d, string:nm,
         pass NIL;
     }
     drop list_push(@tc.const_syms, ConstSym{
-        name: string_concat(nm, ""), ty: ty, val: cv, code_start: code, code_count: tc.const_code.count -% code, code_result: at
+        name: string_concat(nm, ""), home: tc.home, ty: ty, val: cv, code_start: code, code_count: tc.const_code.count -% code, code_result: at
     });
     pass NIL;
+};
+
+func:is_function = bool(TypeChecker->:tc, string:nm) never fails {
+    int64:i = 0i64;
+    while (i < tc.func_syms.count) decreases (tc.func_syms.count - i) { if (string_equals(tc.func_syms[i].name, nm)) { pass true; } i = i +% 1i64; }
+    pass false;
 };
 
 func:register_module_decls = NIL(
     TypeChecker->:tc, AstModule->:m, int32:mod_slot, DiagList->:diags
 ) {
+    tc.home = mod_slot;
     int64:dn = m.decls.count;
     int64:di = 0i64;
     while (di < dn) decreases (dn - di) {
@@ -3559,7 +3767,7 @@ func:register_module_decls = NIL(
             drop check_module_name(tc, nm, d.span, false, diags);
             ShaderTypeId:aty = relay resolve_ast_type(tc, m, d.ty, diags);
             if (aty.id >= 0i32) {
-                drop list_push(@tc.type_syms, TypeSym{ name: move(nm), ty: aty });
+                drop list_push(@tc.type_syms, TypeSym{ name: move(nm), home: tc.home, ty: aty });
             }
         } else if (d.kind == AstDeclKind.Struct) {
             string:snm = raw ast_name(m, d.name_ident_idx);
@@ -3619,7 +3827,7 @@ func:register_module_decls = NIL(
                 if (rs.is_error) {
                     drop tc_err(tc, diags, DiagCode.EShdLayout, d.span, "invalid struct declaration (nesting > 8, > 128 fields, or misplaced runtime array)");
                 } else {
-                    drop list_push(@tc.type_syms, TypeSym{ name: move(snm), ty: rs.value });
+                    drop list_push(@tc.type_syms, TypeSym{ name: move(snm), home: tc.home, ty: rs.value });
                 }
             }
         } else if (d.kind == AstDeclKind.GlobalVar) {
@@ -3642,12 +3850,12 @@ func:register_module_decls = NIL(
                     group: grp, binding: bnd, is_push_constant: is_pc, span: d.span
                 }, tc.lim);
                 drop list_push(@tc.global_syms, GlobalSym{
-                    name: move(gnm), glob_id: glob_id, space: d.addr_space, ty: gty
+                    name: move(gnm), home: tc.home, glob_id: glob_id, space: d.addr_space, ty: gty
                 });
             }
         } else if (d.kind == AstDeclKind.Func) {
             string:fnm = raw ast_name(m, d.name_ident_idx);
-            if ((raw find_func_sym(tc, string_concat(fnm, ""))) >= 0i64) {
+            if (raw is_function(tc, fnm)) {
                 drop tc_err(tc, diags, DiagCode.EShdType, d.span, string_concat("duplicate function name (overloading forbidden): ", fnm));
                 di = di +% 1i64; continue;
             }
@@ -3803,6 +4011,7 @@ func:lower_one_func_decl = NIL(
     bool:is_entry = tc.func_syms[fsym_idx].is_entry;
     ShaderStage:stage = tc.func_syms[fsym_idx].stage;
     int32:decl_idx = tc.func_syms[fsym_idx].ast_decl_idx;
+    tc.home = tc.func_syms[fsym_idx].ast_mod_idx;
     AstDecl:d = m.decls[decl_idx => int64];
 
     // Anchor contiguous local_start / block_start for this function right before lowering it!
@@ -3905,6 +4114,42 @@ func:tc_finalize_check = NIL(TypeChecker->:tc, DiagList->:diags) {
     pass NIL;
 };
 
+// Notes what each module imports, and checks that the items it lists are there.
+func:register_imports = NIL(TypeChecker->:tc, ResolvedProgram->:prog, DiagList->:diags) never fails {
+    int64:s = 0i64;
+    while (s < prog.modules.count) decreases (prog.modules.count - s) {
+        drop list_push(@tc.module_names, string_concat(prog.names[s], ""));
+        int64:di = 0i64;
+        while (di < prog.modules[s].decls.count) decreases (prog.modules[s].decls.count - di) {
+            AstDecl:d = prog.modules[s].decls[di];
+            di = di +% 1i64;
+            if ((d.kind != AstDeclKind.Import) || d.pruned || (d.import_slot < 0i32)) { continue; }
+            if (d.import_whole) { drop list_push(@tc.imports, ImportEdge{ from: s =>! int32, to: d.import_slot, whole: true, item: "" }); continue; }
+            int64:k = 0i64;
+            while (k < (d.import_items_count => int64)) decreases ((d.import_items_count => int64) - k) {
+                string:item = raw ast_name(@prog.modules[s], prog.modules[s].import_items[(d.import_items_start => int64) +% k]);
+                k = k +% 1i64;
+                bool:found = false;
+                int64:n = prog.modules[d.import_slot => int64].decls.count;
+                int64:j = 0i64;
+                while (j < n) decreases (n - j) {
+                    AstDecl:o = prog.modules[d.import_slot => int64].decls[j];
+                    if ((!o.pruned) && (o.kind != AstDeclKind.Import) && (string_equals(raw ast_name(@prog.modules[d.import_slot => int64], o.name_ident_idx), item))) { found = true; break; }
+                    j = j +% 1i64;
+                }
+                if (!found) {
+                    drop tc_err(tc, diags, DiagCode.EShdImport, d.span, string_concat("module ", string_concat(prog.names[d.import_slot => int64], string_concat(" does not declare ", item))));
+                    drop mark_faulty(tc, item);
+                    continue;
+                }
+                drop list_push(@tc.imports, ImportEdge{ from: s =>! int32, to: d.import_slot, whole: false, item: move(item) });
+            }
+        }
+        s = s +% 1i64;
+    }
+    pass NIL;
+};
+
 // --- Public PORT-SHD-04 Entry Points ---------------------------------------
 
 // Typechecks and lowers a multi-module `ResolvedProgram` (in `topo_order`, skipping `@if`-pruned
@@ -3914,7 +4159,11 @@ pub func:lower_and_typecheck = NpkShaderIR(
 ) {
     if (!(raw shader_limits_valid(lim))) { fail EShdLimit; }
     if (prog.error_count > 0i32) { fail EShdParse; }
-    TypeChecker:tc = raw tc_init(lim);
+    int64:exprs = 0i64;
+    int64:mi = 0i64;
+    while (mi < prog.modules.count) decreases (prog.modules.count - mi) { exprs = exprs +% prog.modules[mi].exprs.count; mi = mi +% 1i64; }
+    TypeChecker:tc = raw tc_init(lim, exprs);
+    drop register_imports(@tc, prog, diags);
 
     // Pass 1: Register all types, consts, globals, and function signatures in dependency order.
     int64:tn = prog.topo_order.count;
@@ -3944,7 +4193,7 @@ pub func:lower_single_module = NpkShaderIR(
 ) {
     if (!(raw shader_limits_valid(lim))) { fail EShdLimit; }
     if (m.error_count > 0i32) { fail EShdParse; }
-    TypeChecker:tc = raw tc_init(lim);
+    TypeChecker:tc = raw tc_init(lim, m.exprs.count);
 
     relay register_module_decls(@tc, m, 0i32, diags);
 

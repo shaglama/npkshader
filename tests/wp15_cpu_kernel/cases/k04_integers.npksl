@@ -19,7 +19,7 @@ fn ints(in_uv: vec2<f32>, rect_px: vec2<f32>, time_s: f32, params: Ints) -> vec4
         case 2u: { c = vec4<f32>(low(abs(x)), low(sign(y) * 50 + 100), low(min(x, y) + max(x, 5)), low(clamp(x, y, 900))); }
         case 3u: { c = vec4<f32>(lowu(min(u, v)), lowu(max(u, v)), lowu(clamp(u, 100u, v)), lowu(abs(u))); }
         case 4u: { c = vec4<f32>(select(0.0, 1.0, u < v), select(0.0, 1.0, u <= 3000000000u), select(0.0, 1.0, v > 5u), select(0.0, 1.0, u >= v)); }
-        case 5u: { c = vec4<f32>(f32(all(lt)), f32(any(ge)), f32(lt.x == ge.y), f32(lt.z != ge.x || !lt.y && ge.z)); }
+        case 5u: { c = vec4<f32>(f32(all(lt)), f32(any(ge)), f32(lt.x == ge.y), f32(lt.z != ge.x || (!lt.y && ge.z))); }
         case 6u: { let w = select(iv, iv.yzx, lt) * 3 + vec3<i32>(ge) - vec3<i32>(uv); c = vec4<f32>(low(w.x), low(w.y), low(w.z), low(-w.x)); }
         case 7u: { let w = (~uv & vec3<u32>(lt)) | (uv.zyx ^ vec3<u32>(255u)); c = vec4<f32>(lowu(w.x), lowu(w.y), lowu(w.z), f32(bool(y & 1))); }
         default: { c = vec4<f32>(f32(y) * 0.02 + 0.5, f32(v & 63u) / 64.0, f32(u32(in_uv.x * 200.0)) / 200.0, f32(i32(-in_uv.y * 100.0)) * 0.01 + 1.0); }

@@ -29,13 +29,13 @@ fn operators() {
     let iv = (src.i * 3 + 7 * src.i - src.i / src.i.wzyx) % (src.i + vec4<i32>(1, 2, 3, 4));
     let uv = (src.u * 3u) / src.u.yxwz + src.u % vec4<u32>(5u, 6u, 7u, 0u);
     let sh = (iv << src.u) ^ (iv >> (src.u + 40u));
-    let us = (uv << src.u) | (uv >> src.u) & ~uv;
+    let us = (uv << src.u) | ((uv >> src.u) & ~uv);
     let neg = -iv + abs(sh) * sign(sh);
 
     let lt = src.a < src.b;
     let ge = src.u >= src.u.wzyx;
     let as_f = vec4<f32>(lt) + vec4<f32>(ge);
-    let as_i = vec4<i32>(ge) + vec4<i32>(src.u) + i32(all(lt)) + i32(lt.x || ge.y && !lt.z);
+    let as_i = vec4<i32>(ge) + vec4<i32>(src.u) + i32(all(lt)) + i32(lt.x || (ge.y && !lt.z));
     let back = vec4<bool>(src.i) == vec4<bool>(src.a);
     let whole = select(src.a, src.b, any(back) != bool(src.i.x));
     let lanes = select(src.u, uv, ge != lt);

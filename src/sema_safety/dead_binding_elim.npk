@@ -220,11 +220,12 @@ func:rebuild = NIL(NpkShaderIR->:ir, Pruner->:pr, List<BlockPlan>->:plans, Shade
         funcs: raw filled_int(ir.funcs.count, -1i32), locals: raw filled_int(ir.locals.count, -1i32),
         blocks: raw filled_int(ir.blocks.count, -1i32), insts: raw filled_int(ir.insts.count, -1i32)
     };
-    List<IrFunc>:funcs = raw list_init::<IrFunc>(4i64);
-    List<IrParam>:params = raw list_init::<IrParam>(16i64);
-    List<IrLocal>:locals = raw list_init::<IrLocal>(16i64);
-    List<IrBlock>:blocks = raw list_init::<IrBlock>(16i64);
-    List<IrInst>:insts = raw list_init::<IrInst>(64i64);
+    // At most as much as there was: no list has to grow.
+    List<IrFunc>:funcs = raw list_init::<IrFunc>(ir.funcs.count +% 1i64);
+    List<IrParam>:params = raw list_init::<IrParam>(ir.params.count +% 1i64);
+    List<IrLocal>:locals = raw list_init::<IrLocal>(ir.locals.count +% 1i64);
+    List<IrBlock>:blocks = raw list_init::<IrBlock>(ir.blocks.count +% 1i64);
+    List<IrInst>:insts = raw list_init::<IrInst>(ir.insts.count +% 1i64);
 
     // 1. Contents with their old operands, and the new numbers.
     int64:nf = ir.funcs.count;
@@ -306,9 +307,9 @@ func:rebuild = NIL(NpkShaderIR->:ir, Pruner->:pr, List<BlockPlan>->:plans, Shade
     }
 
     // 2. Operands, targets and lists under the new numbers.
-    List<IrInstId>:arg_vals = raw list_init::<IrInstId>(32i64);
-    List<IrIndexStep>:index_steps = raw list_init::<IrIndexStep>(16i64);
-    List<IrSwitchCase>:switch_cases = raw list_init::<IrSwitchCase>(8i64);
+    List<IrInstId>:arg_vals = raw list_init::<IrInstId>(ir.arg_vals.count +% 1i64);
+    List<IrIndexStep>:index_steps = raw list_init::<IrIndexStep>(ir.index_steps.count +% 1i64);
+    List<IrSwitchCase>:switch_cases = raw list_init::<IrSwitchCase>(ir.switch_cases.count +% 1i64);
     int64:n = insts.count;
     int64:i = 0i64;
     while (i < n) decreases (n - i) {

@@ -89,9 +89,12 @@ func:test_full_grammar = int32() {
 func:test_precedence_and_nested_calls = int32() {
     ShaderLimits:lim = SHADER_DEFAULT_LIMITS;
     DiagList:dl = raw diag_list_new(64i64);
-    string:src = "const P: bool = 1 + 2 * 3 == 7 && !false || 4 < 5;\nfn g() -> i32 { return foo(bar(1, 2), baz(3, 4, 5)); }\n";
+    string:src = "const P: bool = (1 + 2 * 3 == 7 && !false) || 4 < 5;\nfn g() -> i32 { return foo(bar(1, 2), baz(3, 4, 5)); }\n";
     AstModule:m = relay parse_npksl_module(src, 0i32, lim, @dl);
     if ((m.error_count != 0i32) || (dl.items.count != 0i64)) { pass 20i32; }
+    DiagList:mixed = raw diag_list_new(64i64);
+    AstModule:bad = relay parse_npksl_module("const P: bool = 1 == 1 && !false || 4 < 5;\n", 0i32, lim, @mixed);
+    if ((bad.error_count != 1i32) || (mixed.items.count != 1i64)) { pass 49i32; }
 
     // Root of `P` must be LogOr (`||`)
     AstExpr:root = m.exprs[m.decls[0i64].expr.id => int64];

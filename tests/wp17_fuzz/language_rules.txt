@@ -441,6 +441,89 @@ var x = 0u;
 let b = (gid.x < 3u) == (gid.y < 3u); if b { x++; }
 }
 
+//! 4 this operator and the one beside it need parentheses to say which goes first, as in WGSL
+@compute @workgroup_size(8, 4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+let x = gid.x;
+_ = (x & 1u == 0u);
+}
+
+//! 4 this operator and the one beside it need parentheses to say which goes first, as in WGSL
+@compute @workgroup_size(8, 4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+let x = gid.x;
+_ = x + 1u << 2u;
+}
+
+//! 4 this operator and the one beside it need parentheses to say which goes first, as in WGSL
+@compute @workgroup_size(8, 4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+let x = gid.x;
+_ = x | 1u & 3u;
+}
+
+//! 4 this operator and the one beside it need parentheses to say which goes first, as in WGSL
+@compute @workgroup_size(8, 4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+let x = gid.x;
+_ = x << 1u << 2u;
+}
+
+//! 4 this operator and the one beside it need parentheses to say which goes first, as in WGSL
+@compute @workgroup_size(8, 4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+let x = gid.x;
+_ = x * 2u & 7u;
+}
+
+//! 4 this operator and the one beside it need parentheses to say which goes first, as in WGSL
+@compute @workgroup_size(8, 4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+let x = gid.x;
+_ = x < 1u || x > 2u && x != 7u;
+}
+
+//! ok
+@compute @workgroup_size(8, 4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+let x = gid.x;
+_ = ((x & 1u) == 0u) && (x | 1u | 3u) != 2u && x << 1u < 3u + 4u * x;
+_ = x < 1u || (x > 2u && x != 7u) || x == 9u;
+}
+
+//! 6 a call behind && or || is a branch, which a 'continuing' block or the update of a 'for' cannot hold; do it in the loop body
+struct W { n: u32, };
+@group(0) @binding(0) var<storage, read_write> w: W;
+fn more() -> bool { w.n += 1u; return true; }
+@compute @workgroup_size(1) fn cs() {
+var on = true;
+@max_trips(3) for (; on; on = on && more()) { }
+}
+
+//! 5 a call behind && or || is a branch, which a 'continuing' block or the update of a 'for' cannot hold; do it in the loop body
+struct W { n: u32, };
+@group(0) @binding(0) var<storage, read_write> w: W;
+fn more() -> bool { w.n += 1u; return true; }
+@compute @workgroup_size(1) fn cs() {
+@max_trips(3) loop { continuing { break if w.n > 2u || more(); } }
+}
+
+//! ok
+struct W { n: u32, };
+@group(0) @binding(0) var<storage, read_write> w: W;
+fn more() -> bool { w.n += 1u; return true; }
+@compute @workgroup_size(1) fn cs() {
+let x = w.n == 1u && more() && (w.n == 2u || more()) && !more();
+if x || (more() && w.n > 3u) { return; }
+@max_trips(4) while w.n < 9u && more() { w.n += 1u; }
+}
+
+//! 2 collective/derivative op requires uniform control flow (W3C WGSL uniformity)
+@fragment fn fs(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+if uv.x > 0.5 && dpdx(uv.y) > 0.0 { return vec4<f32>(1.0); }
+return vec4<f32>(0.0);
+}
+
 //! 4 chained comparison operators require parentheses in NpkSL/WGSL
 @compute @workgroup_size(8, 4)
 fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {

@@ -216,6 +216,11 @@ pub struct:NpkShaderIR = {
 // --- IR Construction & Mutation Helpers ------------------------------------
 
 pub func:ir_module_init = NpkShaderIR() never fails {
+    pass raw ir_module_sized(64i64);
+};
+
+// An empty module with room for `insts` instructions, for whoever can tell about how many there will be.
+pub func:ir_module_sized = NpkShaderIR(int64:insts) never fails {
     pass NpkShaderIR{
         types: raw type_arena_init(),
         names: raw list_init::<string>(16i64),
@@ -225,7 +230,7 @@ pub func:ir_module_init = NpkShaderIR() never fails {
         params: raw list_init::<IrParam>(16i64),
         locals: raw list_init::<IrLocal>(16i64),
         blocks: raw list_init::<IrBlock>(16i64),
-        insts: raw list_init::<IrInst>(64i64),
+        insts: raw list_init::<IrInst>(is (insts > 0i64) : insts : 1i64),
         arg_vals: raw list_init::<IrInstId>(32i64),
         index_steps: raw list_init::<IrIndexStep>(16i64),
         switch_cases: raw list_init::<IrSwitchCase>(8i64)

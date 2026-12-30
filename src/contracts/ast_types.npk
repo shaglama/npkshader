@@ -931,7 +931,7 @@ pub struct:DiagList = {
 pub func:diag_list_new = DiagList(int64:max_items) never fails {
     int64:cap = is (max_items <= 0i64) : 1i64 : (is (max_items > 64i64) : 64i64 : max_items);
     pass DiagList{
-        items: raw list_init::<ShaderDiag>(cap),
+        items: raw list_init::<ShaderDiag>(is (cap < 4i64) : cap : 4i64),
         max_items: cap,
         truncated: false
     };

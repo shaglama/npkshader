@@ -57,7 +57,7 @@ a2446b8acdf3c50f s4 r03_layouts
 477a8b5839f304e0 s4 k03_math
 95ca79a5f01fb861 s4 k04_integers
 d567ce1720595516 s4 k05_two_kernels
-b224ce644c0c0b2c s4 k06_same_meaning
+3b845cbad85200c5 s4 k06_same_meaning
 2cb605badfa5d16e s4 v01_ranges
 83478fb3575ad81d t3 c01_buffer_scale
 8d30f1f122329135 t3 c02_prefix_sum_workgroup
@@ -158,14 +158,14 @@ c0914e0b6f869491 s4d canvas_grid
 f026d1af32a44345 s4d gauge
 eb8f5b6b0bfa9a0c s4d shimmer
 18011c627499650a s4d sparkline
-e67ecfb43aad03af s4d e01_operators
+78471e73e4168680 s4d e01_operators
 29c8886211021944 s4d e02_block_bool
 d5ae4e17488eb7d9 s4d e03_handles
 3cbf71995c38ac15 s4d e04_dynamic_index
 f934dc8c6d161922 s4d e05_control_flow
 096b57e9137f6e8b s4d e06_discard
 715d6e138b58f68d s4d e07_derivatives
-114e1833f2f1026a s4d e08_atomics_storage_tex
+003505c9774c3ba1 s4d e08_atomics_storage_tex
 a4b01412cdf43916 s4d e09_many_entries
 d4613ddc397da6b1 s4d e10_gui_params
 4db191d3e90776f7 s4d e11_gui_plain
@@ -175,7 +175,7 @@ c9acfaaab15573c5 s4d r03_layouts
 e19dbeaa65658e1b s4d k01_control_flow
 4596ddd0fa231301 s4d k02_aggregates
 2a0b7e3d3700e04e s4d k03_math
-19f4c84f9ae74902 s4d k04_integers
+f43493771bab506c s4d k04_integers
 f77eee326de4623a s4d k05_two_kernels
-767e0e0438c56275 s4d k06_same_meaning
+3dc70a766c1ff9f6 s4d k06_same_meaning
 e3a64d34d5227f4a s4d v01_ranges
