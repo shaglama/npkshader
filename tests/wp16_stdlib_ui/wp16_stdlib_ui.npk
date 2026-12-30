@@ -1,0 +1,135 @@
+// WP-SHD-16 (PORT-SHD-12, AT-SHD-06): the embedded UI shaders, compiled from memory by every back end.
+//
+//   wp16_stdlib_ui            unit tests
+//   wp16_stdlib_ui FILE...    unit tests, then writes embedded source 0, 1, ... to the files, for
+//                             wp16_stdlib_ui.py to compare with the shaders
+mod:wp16_stdlib_ui;
+
+use "../../src/api_cli/stdlib_ui_sdf.npk".*;
+use "../../src/sema_safety/typechecker.npk".*;
+use "../../src/sema_safety/uniformity_loops.npk".*;
+use "../../src/sema_safety/bounds_arith_sanitize.npk".*;
+use "../../src/sema_safety/layout_solver.npk".*;
+use "../../src/backends/emit_spirv_1_6.npk".*;
+use "../../src/backends/emit_npk_reflection.npk".*;
+use "../../src/backends/emit_cpu_simd_fb.npk".*;
+use "../../src/backends/cpu_range.npk".*;
+
+func:test_table = int32() never fails {
+    if (STDLIB_UI_COUNT != 5i64) { pass 10i32; }
+    int64:i = 0i64;
+    while (i < STDLIB_UI_COUNT) decreases (STDLIB_UI_COUNT - i) {
+        if (string_equals(raw stdlib_ui_name(i), "") || string_equals(raw stdlib_ui_source(i), "")) { pass 11i32; }
+        i = i +% 1i64;
+    }
+    if (!string_equals(raw stdlib_ui_name(STDLIB_UI_COUNT), "") || !string_equals(raw stdlib_ui_name(-1i64), ""))     { pass 12i32; }
+    if (!string_equals(raw stdlib_ui_source(STDLIB_UI_COUNT), "") || !string_equals(raw stdlib_ui_source(-1i64), "")) { pass 13i32; }
+
+    ShaderSourceSet:ss = raw source_set_new();
+    Result<NIL>:once = stdlib_ui_add(@ss, SHADER_DEFAULT_LIMITS);
+    if (once.is_error || (ss.modules.count != STDLIB_UI_COUNT)) { pass 14i32; }
+    Result<NIL>:twice = stdlib_ui_add(@ss, SHADER_DEFAULT_LIMITS);
+    if (!twice.is_error) { pass 15i32; }
+    pass 0i32;
+};
+
+// One shader through the whole compiler, as the root module of a table that holds all of them.
+func:compile = int32(string:name, BundleLayout:bundle, DiagList->:dl) {
+    ShaderLimits:lim = SHADER_DEFAULT_LIMITS;
+    ShaderSourceSet:ss = raw source_set_new();
+    relay stdlib_ui_add(@ss, lim);
+    FeatureFlag[1]:flags = [FeatureFlag{ name: "UNUSED", enabled: false }];
+    ResolvedProgram:prog = relay resolve_static_if_imports(@ss, name, flags[0i64...1i64], lim, dl);
+    NpkShaderIR:ir = relay lower_and_typecheck(@prog, lim, dl);
+    discard(relay verify_uniformity_and_loops(@ir, lim, dl));
+    discard(relay inject_bounds_and_div_sanitizers(@ir, lim));
+    relay verify_ir_module(@ir, lim);
+
+    if (ir.entries.count != 1i64)                                                { pass 1i32; }
+    if (ir.entries[0i64].stage != ShaderStage.GuiFragment)                       { pass 2i32; }
+    if (!string_equals(ir.names[ir.entries[0i64].name_idx => int64], name))      { pass 3i32; }
+
+    // With `deny`, a value that can leave the CPU's range is an error (section 2.5: class A).
+    CpuRangeReport:rep = relay check_cpu_range(@ir, true, dl);
+    if ((rep.reports != 0i32) || (!rep.complete))                                { pass 4i32; }
+
+    ModuleLayoutPlan:plan = relay solve_module_layouts(@ir, bundle, lim, dl);
+    List<uint32>:words = relay emit_spirv_1_6_words(@ir, @plan, lim, dl);
+    if ((words.count < 100i64) || (words[0i64] != 119734787u32))                 { pass 5i32; }
+    string:refl = relay emit_nitpick_reflection_npk(@ir, @plan, "m_refl", "./q16_rt.npk", dl);
+    string:kernel = relay emit_nitpick_cpu_simd_tile_npk(@ir, "m_cpu_fb", "./q16_rt.npk", "./m_refl.npk", lim, dl);
+    if ((refl.len < 100i64) || (kernel.len < 100i64))                            { pass 6i32; }
+    pass 0i32;
+};
+
+func:test_compile = int32() never fails {
+    int64:i = 0i64;
+    while (i < STDLIB_UI_COUNT) decreases (STDLIB_UI_COUNT - i) {
+        DiagList:dl = raw diag_list_new(64i64);
+        Result<int32>:a = compile(raw stdlib_ui_name(i), BundleLayout.Scalar, @dl);
+        if (a.is_error) { pass (20i32 +% (i =>! int32)); }
+        if (a.value != 0i32) { pass (30i32 +% a.value); }
+        Result<int32>:b = compile(raw stdlib_ui_name(i), BundleLayout.Std, @dl);
+        if (b.is_error) { pass (40i32 +% (i =>! int32)); }
+        if (b.value != 0i32) { pass (50i32 +% b.value); }
+        if (dl.items.count != 0i64) { pass (60i32 +% (i =>! int32)); }
+        i = i +% 1i64;
+    }
+    pass 0i32;
+};
+
+func:write_sources = NIL(cstring[]:argv) {
+    int64:i = 1i64;
+    while (i < argv.len) decreases (argv.len - i) {
+        relay write_file(argv[i], raw stdlib_ui_source(i -% 1i64));
+        i = i +% 1i64;
+    }
+    pass NIL;
+};
+
+func:main = int32(cstring[]:argv) {
+    int32:r0 = raw test_table();
+    if (r0 != 0i32) { exit r0; }
+    int32:r1 = raw test_compile();
+    if (r1 != 0i32) { exit r1; }
+    Result<NIL>:w = write_sources(argv);
+    if (w.is_error) { exit 70i32; }
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (EShdType)           { exit 220i32; },
+        (EShdLimit)          { exit 221i32; },
+        (EShdLayout)         { exit 222i32; },
+        (EShdIrInvalid)      { exit 223i32; },
+        (EShdCpuRange)       { exit 234i32; },
+        (EShdRecursion)      { exit 224i32; },
+        (EShdPurity)         { exit 225i32; },
+        (EShdLoopBound)      { exit 226i32; },
+        (EShdUniformity)     { exit 227i32; },
+        (EShdImport)         { exit 228i32; },
+        (EShdLex)            { exit 229i32; },
+        (EShdParse)          { exit 230i32; },
+        (EShdUnsupported)    { exit 231i32; },
+        (EShdTargetDeferred) { exit 232i32; },
+        (EShdModuleTooLarge) { exit 233i32; },
+        (CastRange)          { exit 90i32; },
+        (*)                  { exit 99i32; }
+    }
+    exit 9i32;
+};

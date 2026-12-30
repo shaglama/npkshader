@@ -37,7 +37,8 @@ PROG = HERE / "wp14_npk_reflection.npk"
 GENERATOR = ROOT / "src/backends/emit_npk_reflection.npk"
 GOLDEN = ROOT / "tests/golden/refl"
 SPIRV_GOLDEN = ROOT / "tests/golden/spirv"
-SOURCES = [*sorted((ROOT / "tests/corpus").glob("*.npksl")), *sorted((ROOT / "tests/wp11_emit_spirv/cases").glob("*.npksl")),
+CORPUS = [*sorted((ROOT / "tests/corpus").glob("*.npksl")), *sorted((ROOT / "src/api_cli/stdlib_ui").glob("*.npksl"))]
+SOURCES = [*CORPUS, *sorted((ROOT / "tests/wp11_emit_spirv/cases").glob("*.npksl")),
            *sorted((HERE / "cases").glob("*.npksl"))]
 GOLDENS = ("g04_gui_bounded_loop_sdf_scalar_refl", "r02_gui_params_std_refl", "r03_layouts_std_refl")
 
@@ -149,7 +150,7 @@ def spirv_blocks(data: bytes) -> dict[tuple[int, int] | str, list[int]]:
 
 def check_against_spirv(texts: dict[str, str], offsets: dict[str, dict[str, list[int]]]) -> int:
     compared = 0
-    for shader in sorted((ROOT / "tests/corpus").glob("*.npksl")):
+    for shader in CORPUS:
         for lay in ("scalar", "std"):
             golden = SPIRV_GOLDEN / f"{shader.stem}.std.spv"
             if lay == "scalar" or not golden.is_file():
@@ -160,7 +161,7 @@ def check_against_spirv(texts: dict[str, str], offsets: dict[str, dict[str, list
                 r"^// [\w]+: (\w+)\npub fixed int64:\w+_GROUP = (\d+)i64;\npub fixed int64:\w+_BINDING = (\d+)i64;$", text, re.M)}
             push = re.search(r"^// \w+: (\w+)\npub fixed int64:\w+_PUSH_CONSTANT_BYTES", text, re.M)
             for where, want in spirv_blocks(golden.read_bytes()).items():
-                if where == "push" and shader.stem.startswith("g"):
+                if where == "push" and "@gui_fragment\n" in shader.read_text():
                     assert want == [0, 8] and re.search(r"flt32\[2\]:rect_px;.*\n    flt32:time_s;", text), module
                 else:
                     host = push[1] if where == "push" else named[where]

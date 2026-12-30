@@ -2,7 +2,7 @@
 """WP-SHD-11 (PORT-SHD-06, AT-SHD-12): verifies src/backends/emit_spirv_1_6.npk.
 
   - Builds wp11_emit_spirv.npk with scripts/build.sh and runs it at -O0 and -O2: its unit tests, then
-    every corpus shader and every shader of cases/ through the whole pipeline under both block layouts.
+    every shader of the corpus, of src/api_cli/stdlib_ui and of cases/ through the whole pipeline under both block layouts.
     The two builds must write identical files.
   - The corpus modules and the `@gui_fragment` vertex module equal the goldens in tests/golden/spirv
     (a `.std.spv` golden exists only where the `std` layout differs). After a deliberate change:
@@ -33,7 +33,7 @@ BUILD_SH = ROOT / "scripts/build.sh"
 VERIFY_NIKOS_SH = ROOT / "scripts/verify_nikos.sh"
 PROG = ROOT / "tests/wp11_emit_spirv/wp11_emit_spirv.npk"
 CASES = ROOT / "tests/wp11_emit_spirv/cases"
-CORPUS = ROOT / "tests/corpus"
+CORPUS = [*sorted((ROOT / "tests/corpus").glob("*.npksl")), *sorted((ROOT / "src/api_cli/stdlib_ui").glob("*.npksl"))]
 GOLDEN = ROOT / "tests/golden/spirv"
 EMITTER = ROOT / "src/backends/emit_spirv_1_6.npk"
 BLOCK_ORDER = ROOT / "src/backends/block_order.npk"
@@ -50,7 +50,7 @@ NAME_RE = re.compile(r'@(?:"([^"\n]+)"|([\w.$]+))')
 def emit(binary: Path, out: Path) -> dict[str, bytes]:
     """Runs the program over the corpus and the cases; returns module name -> bytes."""
     out.mkdir()
-    sources = [*sorted(CORPUS.glob("*.npksl")), *sorted(CASES.glob("*.npksl"))]
+    sources = [*CORPUS, *sorted(CASES.glob("*.npksl"))]
     args = [str(out / "gui_vertex.spv")]
     for s in sources:
         args += [str(s), str(out / f"{s.stem}.scalar.spv"), str(out / f"{s.stem}.std.spv")]
@@ -89,7 +89,7 @@ def check_rules(modules: dict[str, bytes]) -> None:
 
 def golden_files(modules: dict[str, bytes]) -> dict[str, bytes]:
     want = {"gui_vertex.spv": modules["gui_vertex.spv"]}
-    for s in sorted(CORPUS.glob("*.npksl")):
+    for s in CORPUS:
         scalar, std = modules[f"{s.stem}.scalar.spv"], modules[f"{s.stem}.std.spv"]
         want[f"{s.stem}.spv"] = scalar
         if std != scalar:
@@ -235,7 +235,7 @@ def main() -> None:
     if "-v" in os.environ.get("WP11_FLAGS", ""):
         print("\n".join(messages))
     print(
-        f"WP-SHD-11 PASS (PORT-SHD-06, AT-SHD-12): {len(modules)} SPIR-V 1.6 modules (35 corpus + {len(list(CASES.glob('*.npksl')))} feature "
+        f"WP-SHD-11 PASS (PORT-SHD-06, AT-SHD-12): {len(modules)} SPIR-V 1.6 modules ({len(CORPUS)} corpus and stdlib + {len(list(CASES.glob('*.npksl')))} feature "
         f"shaders, scalar and std layout, @gui_fragment vertex), {n_golden} goldens equal, section 2.4 rules hold, {val_note}, "
         f"{n_fns} IR funcs with 0 floats/indirect/recursion, -O0 == -O2, {len(messages)}/{len(FAULTS)} planted faults caught, {nikos_note}"
     )

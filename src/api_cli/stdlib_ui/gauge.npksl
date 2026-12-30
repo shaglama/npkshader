@@ -1,0 +1,46 @@
+// npkshader stdlib: circular progress or gauge. An arc with round ends on a track, as large as the target allows.
+//
+// The colour goes from `low_color` to `high_color` with `value`. For progress of unknown length, set `value` to
+// the share of the ring to fill and `turns_per_min` to the speed it turns at. That is a whole number so that both
+// back ends have the same angle at any time; a multiple of 15 also hides the clock's wrap after 4,096 seconds.
+struct GaugeParams {
+    @range(0.0, 1.0) track_color: vec4<f32>,        // colours: sRGB, alpha not multiplied in
+    @range(0.0, 1.0) low_color: vec4<f32>,
+    @range(0.0, 1.0) high_color: vec4<f32>,
+    @range(0.0, 1.0) value: f32,
+    @range(-360.0, 360.0) start_deg: f32,           // where the track begins, clockwise from the top
+    @range(0.0, 360.0) sweep_deg: f32,              // how far it goes, clockwise
+    @range(1.0, 1024.0) width_px: f32,              // of the arc
+    @range(-240.0, 240.0) turns_per_min: i32,       // clockwise; 0: stands still
+};
+
+// Distance to an arc of `radius` pixels around the centre: `mid` is the angle of its middle, clockwise from the
+// top, and `reach` the angle from there to either end.
+fn arc_distance(p: vec2<f32>, mid: f32, reach: f32, radius: f32) -> f32 {
+    // Turn its middle to the top, and fold the left half onto the right.
+    let q = vec2<f32>(abs(p.x * cos(mid) + p.y * sin(mid)), p.x * sin(mid) - p.y * cos(mid));
+    let tip = vec2<f32>(sin(reach), cos(reach));
+    return select(length(q - tip * radius), abs(length(p) - radius), q.x * tip.y <= q.y * tip.x);
+}
+
+@gui_fragment
+fn gauge(in_uv: vec2<f32>, rect_px: vec2<f32>, time_s: f32, params: GaugeParams) -> vec4<f32> {
+    let p = floor(in_uv * rect_px) + 0.5 - rect_px * 0.5;
+    let size = min(rect_px.x, rect_px.y);
+    let half_w = min(params.width_px, size * 0.5) * 0.5;
+    let radius = max(size * 0.5 - half_w - 1.0, 0.0);
+    // Degrees up to here, and a quotient for the radians: a fraction of a turn or a factor of 0.0175 is too coarse
+    // in Q16.16 for the rim of a large ring.
+    let turned_deg = (time_s % 60.0 * f32(params.turns_per_min)) % 60.0 * 6.0;
+    let start_angle = (params.start_deg + turned_deg) / 57.29578;
+    let half_sweep = params.sweep_deg / 114.59156;
+    let half_fill = half_sweep * params.value;
+
+    let track = saturate(half_w + 0.5 - arc_distance(p, start_angle + half_sweep, half_sweep, radius));
+    // The filled part is one pixel wider than the track, which cuts it: no track shows along its sides. An arc
+    // shorter than a pixel fades out.
+    let filled = saturate(half_w + 1.5 - arc_distance(p, start_angle + half_fill, half_fill, radius)) * saturate(half_fill * radius);
+    let color = mix(params.low_color, params.high_color, params.value);
+    let under = vec4<f32>(params.track_color.rgb * params.track_color.a, params.track_color.a);
+    return mix(under, vec4<f32>(color.rgb * color.a, color.a), filled) * track;
+}

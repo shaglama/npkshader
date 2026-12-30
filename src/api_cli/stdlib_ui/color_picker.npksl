@@ -1,0 +1,85 @@
+// npkshader stdlib: colour picker. A hue ring around a square of the chosen hue, with a cursor in each.
+//
+// HSV: the square is saturation to the right, value upwards. OKLCH: chroma 0 .. 0.325 to the right, lightness
+// upwards; where sRGB has no such colour the square fades out, so its shape shows what the hue can reach. The
+// OKLCH ring has lightness 0.74 and chroma 0.125, which every hue can reach.
+//
+// Where a pointer at `q` pixels from the centre (y upwards) is, with `size` the shorter side of the target:
+//   outer = size / 2 - 1        inner = max(outer - ring_px, 1)        side = 2 * max(inner * 0.70710678 - gap_px, 1)
+//   on the ring    inner <= length(q) <= outer         hue_deg = atan2(q.y, q.x) in degrees, modulo 360
+//   in the square  abs(q.x), abs(q.y) <= side / 2       pick = q / side + 0.5
+struct ColorPickerParams {
+    @range(0.0, 360.0) hue_deg: f32,        // counterclockwise from the right
+    @range(0.0, 1.0) space: u32,            // 0: HSV, 1: OKLCH
+    @range(0.0, 1.0) pick: vec2<f32>,       // chosen point of the square, from its lower left corner
+    @range(2.0, 512.0) ring_px: f32,        // width of the ring
+    @range(2.0, 512.0) gap_px: f32,         // between the ring and the corners of the square
+    @range(4.0, 64.0) cursor_px: f32,       // diameter of the cursors
+};
+
+// The pure colour of a hue in sixths of the circle, from -6 to 6.
+fn hue_color(sixths: f32) -> vec3<f32> {
+    return saturate(abs((sixths + vec3<f32>(6.0, 10.0, 8.0)) % 6.0 - 3.0) - 1.0);
+}
+
+// Linear sRGB of the OKLCH colour with lightness 1 and chroma `c`, whose hue is the direction `dir`. One of
+// lightness `l` and chroma `c * l` is `l * l * l` times that. A channel is below 0 where sRGB does not reach.
+fn oklch_to_linear(c: f32, dir: vec2<f32>) -> vec3<f32> {
+    let a = c * dir.x;
+    let b = c * dir.y;
+    let r = vec3<f32>(1.0 + 0.39633778 * a + 0.21580376 * b, 1.0 - 0.10556135 * a - 0.06385417 * b, 1.0 - 0.08948418 * a - 1.2914855 * b);
+    let lms = r * r * r;
+    return vec3<f32>(
+        dot(lms, vec3<f32>(4.0767417, -3.3077116, 0.23096993)),
+        dot(lms, vec3<f32>(-1.268438, 2.6097574, -0.3413194)),
+        dot(lms, vec3<f32>(-0.00419609, -0.70341861, 1.7076147)));
+}
+
+fn srgb_encode(linear_rgb: vec3<f32>) -> vec3<f32> {
+    let c = saturate(linear_rgb);
+    return select(1.055 * pow(c, vec3<f32>(0.41666667)) - 0.055, c * 12.92, c <= vec3<f32>(0.0031308));
+}
+
+@gui_fragment
+fn color_picker(in_uv: vec2<f32>, rect_px: vec2<f32>, time_s: f32, params: ColorPickerParams) -> vec4<f32> {
+    let px = floor(in_uv * rect_px) + 0.5;
+    let v = vec2<f32>(px.x - rect_px.x * 0.5, rect_px.y * 0.5 - px.y);
+    let dist = length(v);
+    let outer = max(min(rect_px.x, rect_px.y) * 0.5 - 1.0, 2.0);
+    let inner = max(outer - params.ring_px, 1.0);
+    let half_side = max(inner * 0.70710678 - params.gap_px, 1.0);
+
+    // Ring and square are at least two pixels apart, and nothing is drawn where one takes over from the other.
+    let on_ring = dist > inner - 1.0;
+    let corner = clamp(v + half_side, vec2<f32>(0.0), vec2<f32>(half_side * 2.0));     // from the lower left one
+    let sq = saturate(corner / (half_side * 2.0));
+    let hue_dir = vec2<f32>(cos(params.hue_deg / 57.29578), sin(params.hue_deg / 57.29578));
+    var rgb = vec3<f32>(0.0);
+    var shown = 1.0;
+    if params.space == 1u {
+        let l = select(sq.y, 0.74, on_ring);
+        // From the distances in pixels: near black, `sq` is too coarse for a quotient.
+        let c_by_l = select(saturate(corner.x / max(corner.y, 0.5) * 0.325), 0.125 / 0.74, on_ring);
+        let unit = oklch_to_linear(c_by_l, select(hue_dir, normalize(v), on_ring));
+        let c = unit * (l * l * l);
+        let past = max(-min(unit.r, min(unit.g, unit.b)), max(c.r, max(c.g, c.b)) - 1.0);
+        shown = 1.0 - saturate(past * min(half_side * 0.25, 25.0));
+        rgb = srgb_encode(c);
+    } else {
+        let full = hue_color(select(params.hue_deg / 60.0, atan2(v.y, v.x) * 0.95492966, on_ring));
+        rgb = mix(vec3<f32>(1.0), full, select(sq.x, 1.0, on_ring)) * select(sq.y, 1.0, on_ring);
+    }
+    let ring = saturate(outer + 0.5 - dist) * saturate(dist - inner + 0.5);
+    let square = saturate(half_side + 0.5 - max(abs(v.x), abs(v.y)));
+    let a = max(ring, square) * shown;
+
+    // Cursors: a white circle, two pixels wide, in a thin dark one.
+    let on_ring_at = hue_dir * ((inner + outer) * 0.5);
+    let in_square_at = (params.pick - 0.5) * (half_side * 2.0);
+    let r = params.cursor_px * 0.5;
+    let d = min(length(v - on_ring_at), length(v - in_square_at));
+    let white = saturate(1.5 - abs(d - r + 1.0));
+    let dark = saturate(1.0 - abs(d - r - 0.5)) * 0.6;
+    let under = vec4<f32>(rgb * a, a) * (1.0 - dark) + vec4<f32>(0.0, 0.0, 0.0, dark);
+    return under * (1.0 - white) + vec4<f32>(white);
+}

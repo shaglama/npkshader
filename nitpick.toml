@@ -99,6 +99,11 @@ stage = "program"
 path  = "tests/wp15_cpu_kernel"
 
 [[test]]
+name  = "wp16"
+stage = "program"
+path  = "tests/wp16_stdlib_ui"
+
+[[test]]
 name  = "wp33"
 stage = "program"
 path  = "tests/wp33_q16_rt"

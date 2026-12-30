@@ -1,0 +1,43 @@
+// npkshader stdlib: placeholder for content that is loading. Rows of rounded bars, or one block, with a light band
+// that sweeps across `sweeps_per_min` times a minute (a multiple of 15 hides the clock's wrap after 4,096 seconds).
+// The band is out of sight when `time_s` is 0: a host that is asked for less motion passes 0 and gets still bars.
+struct ShimmerParams {
+    @range(0.0, 1.0) base_color: vec4<f32>,         // colours: sRGB, alpha not multiplied in
+    @range(0.0, 1.0) band_color: vec4<f32>,
+    @range(0.0, 1024.0) row_px: f32,                // height of a bar; below 1: one block as large as the target
+    @range(1.0, 1024.0) gap_px: f32,                // between bars
+    @range(0.0, 512.0) radius_px: f32,              // of the corners
+    @range(0.0, 1.0) last_row: f32,                 // length of the last of several bars, as a share of the width
+    @range(0.05, 2.0) band: f32,                    // half the width of the band, as a share of the target's width
+    @range(1.0, 240.0) sweeps_per_min: i32,
+    @range(1.0, 64.0) rows: i32,
+};
+
+@gui_fragment
+fn shimmer(in_uv: vec2<f32>, rect_px: vec2<f32>, time_s: f32, params: ShimmerParams) -> vec4<f32> {
+    let px = floor(in_uv * rect_px) + 0.5;
+    let block = params.row_px < 1.0;
+    let row_h = select(params.row_px, rect_px.y, block);
+    let gap = select(params.gap_px, 2.0, block);
+
+    // Each pixel belongs to the bar whose half of the gap it is in; nothing is drawn where the next takes over.
+    let pitch = row_h + gap;
+    let y = px.y + gap * 0.5;
+    let row = i32(floor(y / pitch));
+    let rows = select(params.rows, 1, block);
+    let width = rect_px.x * select(1.0, params.last_row, rows > 1 && row == rows - 1);
+    let half_size = vec2<f32>(width, row_h) * 0.5;
+    let corner = min(params.radius_px, min(half_size.x, half_size.y));
+    let q = abs(vec2<f32>(px.x - half_size.x, y % pitch - pitch * 0.5)) - half_size + corner;
+    let d = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - corner;
+    let cover = select(0.0, saturate(0.5 - d), row < rows) * saturate(width);
+
+    // The band leans: 0.35 pixels sideways for each one down.
+    let u = (px.x + px.y * 0.35) / rect_px.x;
+    let u_end = 1.0 + rect_px.y * 0.35 / rect_px.x;
+    let centre = mix(-params.band, u_end + params.band, fract(time_s % 60.0 * f32(params.sweeps_per_min) / 60.0));
+    let light = 1.0 - smoothstep(0.0, params.band, abs(u - centre));
+    let color = mix(params.base_color, params.band_color, light);
+    let a = color.a * cover;
+    return vec4<f32>(color.rgb * a, a);
+}

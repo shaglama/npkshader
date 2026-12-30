@@ -1,0 +1,64 @@
+// npkshader stdlib: a line through up to 64 samples and the area under it, for frame times or processor load.
+//
+// `samples` is a ring buffer the host writes one value into at a time: 0 is the bottom, 1 the top, and
+// `samples[head]` the oldest. (It is `flt32[64]` on the host; four to a vector keeps it at 256 bytes under the
+// `std` layout too.) All but one of the `count` samples are visible. To scroll smoothly, let `scroll` run from 0
+// to 1 between two samples, then write the new one over the oldest, advance `head`, and start again at 0.
+// A target with less than a pixel per sample shows the newest ones.
+struct SparklineParams {
+    @range(0.0, 1.0) samples: array<vec4<f32>, 16>,
+    @range(0.0, 1.0) line_color: vec4<f32>,         // colours: sRGB, alpha not multiplied in
+    @range(0.0, 1.0) fill_color: vec4<f32>,
+    @range(0.0, 1.0) hot_color: vec4<f32>,          // of line and area above `limit`; the area keeps its own alpha
+    @range(0.0, 2.0) limit: f32,                    // for example the frame budget; above 1: no limit
+    @range(0.0, 1.0) fade: f32,                     // how much of the area's alpha is lost at the bottom
+    @range(0.0, 1.0) scroll: f32,
+    @range(0.5, 16.0) line_px: f32,
+    @range(3.0, 64.0) count: i32,
+    @range(0.0, 63.0) head: i32,
+};
+
+// Distance of the origin to the segment from `a` to `a + reach`, or a large value where a corner is nearer.
+fn beside_segment(a: vec2<f32>, reach: vec2<f32>) -> f32 {
+    let len = length(reach);
+    let along = clamp(reach / len, vec2<f32>(-1.0), vec2<f32>(1.0));
+    let s = -dot(a, along);
+    return select(16384.0, abs(a.x * along.y - a.y * along.x), s >= 0.0 && s <= len);
+}
+
+@gui_fragment
+fn sparkline(in_uv: vec2<f32>, rect_px: vec2<f32>, time_s: f32, params: SparklineParams) -> vec4<f32> {
+    let px = floor(in_uv * rect_px) + 0.5;
+    let intervals = min(params.count - 2, i32(rect_px.x));                  // between visible samples
+    let shown = f32(max(intervals, 1));
+    let step_px = rect_px.x / shown;
+    // Three segments are looked at, so the line can be as wide as two of its samples are apart.
+    let half_line = min(params.line_px * 0.5, max(step_px - 0.5, 0.5));
+    let top = half_line + 1.0;
+    let height = max(rect_px.y - top * 2.0, 1.0);
+
+    let t = params.scroll + saturate(px.x / rect_px.x) * shown;
+    let at = i32(floor(t)) + params.count - 2 - intervals;
+    var y = vec4<f32>(0.0);                         // of samples at - 1 .. at + 2, down from the top of the area
+    for (var k = 0; k < 4; k++) {
+        let i = (params.head + clamp(at + k - 1, 0, params.count - 1)) & 63;
+        y[k] = (1.0 - params.samples[i >> 2u][i & 3]) * height;
+    }
+    // Of sample `at`, from this pixel.
+    let x0 = -fract(t) * step_px;
+    let y0 = top - px.y;
+    let here = vec2<f32>(x0, y0 + y.y);
+    let next = vec2<f32>(x0 + step_px, y0 + y.z);
+    var d = min(length(here), length(next));
+    d = min(d, beside_segment(vec2<f32>(x0 - step_px, y0 + y.x), vec2<f32>(step_px, y.y - y.x)));
+    d = min(d, beside_segment(here, vec2<f32>(step_px, y.z - y.y)));
+    d = min(d, beside_segment(next, vec2<f32>(step_px, y.w - y.z)));
+
+    let above = y0 + mix(y.y, y.z, fract(t)) > 0.0;         // this pixel is above the line
+    let hot = saturate(top + (1.0 - params.limit) * height - px.y + 0.5);
+    let line_a = saturate(half_line + 0.5 - d) * mix(params.line_color.a, params.hot_color.a, hot);
+    let fill_a = saturate(0.5 + select(d, -d, above)) * params.fill_color.a * (1.0 - params.fade * px.y / rect_px.y);
+    let line_rgb = mix(params.line_color.rgb, params.hot_color.rgb, hot);
+    let fill_rgb = mix(params.fill_color.rgb, params.hot_color.rgb, hot);
+    return vec4<f32>(line_rgb * line_a, line_a) + vec4<f32>(fill_rgb * fill_a, fill_a) * (1.0 - line_a);
+}

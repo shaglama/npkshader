@@ -1,0 +1,49 @@
+// npkshader stdlib: background of a canvas that pans and zooms, with lines or dots.
+//
+// Lines lie at `origin_px + n * pitch_px` for every whole `n`; those with `n` a multiple of `major_every` are
+// major. A dot is major where both of its lines are. Below a pitch of 8 pixels the minor ones fade, and at 4
+// pixels they are gone. An `origin_px` outside the target can be reduced by `pitch_px * major_every`.
+struct CanvasGridParams {
+    @range(0.0, 1.0) background: vec4<f32>,         // colours: sRGB, alpha not multiplied in
+    @range(0.0, 1.0) minor_color: vec4<f32>,
+    @range(0.0, 1.0) major_color: vec4<f32>,
+    @range(-8192.0, 8192.0) origin_px: vec2<f32>,
+    @range(4.0, 1024.0) pitch_px: f32,
+    @range(0.25, 32.0) line_px: f32,                // width of a line, or diameter of a dot
+    @range(1.0, 1024.0) major_every: i32,
+    @range(0.0, 1.0) dots: u32,                     // 0: lines, 1: dots
+};
+
+// Share of the pixel around `d` that a line of width `w` around 0 covers.
+fn line_cover(d: vec2<f32>, w: f32) -> vec2<f32> {
+    return saturate(min(d + 0.5, vec2<f32>(w * 0.5)) - max(d - 0.5, vec2<f32>(w * -0.5)));
+}
+
+fn either(c: vec2<f32>) -> f32 { return c.x + c.y - c.x * c.y; }
+
+@gui_fragment
+fn canvas_grid(in_uv: vec2<f32>, rect_px: vec2<f32>, time_s: f32, params: CanvasGridParams) -> vec4<f32> {
+    let p = floor(in_uv * rect_px) + 0.5 - params.origin_px;
+    let rest = abs(p % params.pitch_px);
+    let d = min(rest, params.pitch_px - rest);      // to the nearest line, each way
+    let n = vec2<i32>(floor(p / params.pitch_px + 0.5));
+    let is_major = vec2<f32>(n % params.major_every == vec2<i32>(0));
+    let w = min(params.line_px, params.pitch_px * 0.5);
+
+    var minor = 0.0;
+    var major = 0.0;
+    if params.dots == 1u {
+        let dot_cover = saturate(max(w, 1.0) * 0.5 + 0.5 - length(d)) * min(w * w, 1.0);
+        major = dot_cover * is_major.x * is_major.y;
+        minor = dot_cover - major;
+    } else {
+        let c = line_cover(d, w);
+        major = either(c * is_major);
+        minor = either(c * (1.0 - is_major));
+    }
+    let minor_a = params.minor_color.a * minor * saturate(params.pitch_px * 0.25 - 1.0);
+    let major_a = params.major_color.a * major;
+    var color = vec4<f32>(params.background.rgb * params.background.a, params.background.a);
+    color = color * (1.0 - minor_a) + vec4<f32>(params.minor_color.rgb * minor_a, minor_a);
+    return color * (1.0 - major_a) + vec4<f32>(params.major_color.rgb * major_a, major_a);
+}

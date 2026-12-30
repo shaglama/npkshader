@@ -96,16 +96,16 @@ KERNELS: list[tuple[str, str, str, list]] = [
 ]
 
 
-def generate(binary: Path, out: Path) -> dict[str, str]:
-    """Runs the program over all sources; returns file stem -> text of the kernels and range reports."""
+def generate(binary: Path, out: Path, sources: list[Path] = SOURCES) -> dict[str, str]:
+    """Runs the program over the sources; returns file stem -> text of the kernels and range reports."""
     out.mkdir()
     shutil.copy2(ROOT / "src/rt/q16_rt.npk", out)
     args = []
-    for s in SOURCES:
+    for s in sources:
         args += [str(s), f"{s.stem}_refl", str(out / f"{s.stem}_refl.npk"), f"{s.stem}_cpu_fb", str(out / f"{s.stem}_cpu_fb.npk"), str(out / f"{s.stem}.ranges")]
     r = subprocess.run([str(binary), *args], capture_output=True, check=False)
     if r.returncode != 0:
-        at = SOURCES[r.returncode - 100] if 100 <= r.returncode < 100 + len(SOURCES) else None
+        at = sources[r.returncode - 100] if 100 <= r.returncode < 100 + len(sources) else None
         note = f"; {at.stem}: {(out / f'{at.stem}_cpu_fb.npk').read_text()[:300]}" if at and (out / f"{at.stem}_cpu_fb.npk").is_file() else ""
         raise AssertionError(f"{binary.name} exited {r.returncode}{note}")
     return {p.stem + ("" if p.suffix == ".npk" else p.suffix): p.read_text() for p in sorted(out.iterdir()) if p.stem != "q16_rt"}
@@ -114,9 +114,9 @@ def generate(binary: Path, out: Path) -> dict[str, str]:
 # --- Range reports -----------------------------------------------------------
 
 
-def check_ranges(texts: dict[str, str]) -> int:
+def check_ranges(texts: dict[str, str], sources: list[Path] = SOURCES) -> int:
     total = 0
-    for s in SOURCES:
+    for s in sources:
         want = list(RANGES.get(s.stem, []))
         for no, line in enumerate(s.read_text().splitlines(), 1):
             if "//~" in line and not line.startswith("//"):
@@ -139,10 +139,10 @@ def entry_points(text: str) -> list[str]:
     return re.findall(r"^pub func:eval_(\w+)_tile_q16 = NIL\($", text, re.M)
 
 
-def host_program(out: Path, texts: dict[str, str]) -> Path:
-    """host/runner.npk.in with every kernel of KERNELS, numbered in that order."""
+def host_program(out: Path, texts: dict[str, str], kernels: list[tuple[str, str, str, list]] = KERNELS) -> Path:
+    """host/runner.npk.in with every kernel of `kernels`, numbered in that order."""
     imports, calls = ["use \"./q16_rt.npk\".{EShdKernelSpan};"], []
-    for no, (source, entry, _, _) in enumerate(KERNELS):
+    for no, (source, entry, _, _) in enumerate(kernels):
         kernel, refl = texts[f"{source}_cpu_fb"], texts[f"{source}_refl"]
         entry = entry or entry_points(kernel)[0]
         imports.append(f'use "./{source}_cpu_fb.npk".{{eval_{entry}_tile_q16}};')
@@ -152,8 +152,8 @@ def host_program(out: Path, texts: dict[str, str]) -> Path:
             imports.append(f'use "./{source}_refl.npk".{{{entry}_params_to_q16, {host[1]}}};')
             params = f", raw {entry}_params_to_q16((pb.ptr =>! {host[1]}->)[0i64])"
         calls.append(f"    if (which == {no}i32) {{ relay eval_{entry}_tile_q16(dst, stride, x0, y0, w, h, rw, rh, t{params}); }}\n")
-    covered = {(s, e or entry_points(texts[f"{s}_cpu_fb"])[0]) for s, e, _, _ in KERNELS}
-    everything = {(s.stem, e) for s in SOURCES for e in entry_points(texts[f"{s.stem}_cpu_fb"])}
+    covered = {(s, e or entry_points(texts[f"{s}_cpu_fb"])[0]) for s, e, _, _ in kernels}
+    everything = {(n.removesuffix("_cpu_fb"), e) for n in texts if n.endswith("_cpu_fb") for e in entry_points(texts[n])}
     assert covered == everything, f"kernels no test runs: {sorted(everything - covered)}"
 
     failsafe = PROG.read_text()
@@ -184,10 +184,10 @@ def check_text(texts: dict[str, str]) -> None:
         assert all(int(k) < most for k in re.findall(r"\bu\[(\d+)i64\]", text)), f"{name}: reads past its parameters"
 
 
-def check_kernel_ir(ll_path: Path) -> int:
+def check_kernel_ir(ll_path: Path, n_kernels: int = len(KERNELS)) -> int:
     fns = {m[1] or m[2]: m[3] for m in FUNCTION_RE.finditer(ll_path.read_text(encoding="utf-8"))}
     kernels = {k: v for k, v in fns.items() if "_cpu_fb." in k and ".vt." not in k}
-    assert len(kernels) >= 2 * len(KERNELS), f"found {len(kernels)} kernel functions in the IR"
+    assert len(kernels) >= 2 * n_kernels, f"found {len(kernels)} kernel functions in the IR"
     check_functions(kernels, "kernel")
     for name, body in kernels.items():
         # What is left of Nitpick's checks: constant places in the parameter block, and counters that run down.
@@ -217,61 +217,72 @@ def words(values: list | None) -> bytes:
     return b"".join(struct.pack("<" + (v[0] if isinstance(v, tuple) else "f"), v[1] if isinstance(v, tuple) else v) for v in values or [])
 
 
-def render(program: Path, out: Path, texts: dict[str, str], extra: bool) -> dict[str, bytes]:
-    """Every kernel with every parameter set; image name -> BGRA8 pixels. The runner checks tiles and untouched bytes."""
-    out.mkdir()
-    jobs = []
+# (image name, number of the kernel, width, height, time_s, words of the parameters)
+Job = tuple[str, int, int, int, float, bytes]
+
+
+def all_jobs(texts: dict[str, str]) -> list[Job]:
+    """Every kernel with every parameter set, and once each on targets smaller than a group of pixels."""
+    jobs: list[Job] = []
     for no, (source, entry, cls, sets) in enumerate(KERNELS):
         for k, values in enumerate(sets):
             data = words(values)
             if cls == "C":
                 size = max(map(int, re.findall(r"^pub fixed int64:\w+_BYTES = (\d+)i64;$", texts[f"{source}_refl"], re.M)))
                 data = words([.25 + n * .125 for n in range(size // 4)])
-            params = out / f"{no}.{k}.params"
-            params.write_bytes(data or b"\0" * 4)
             sizes = [(WIDTH, HEIGHT, t) for t in ((0.0,) if cls == "X" else (0.0, 1.015625))]
-            for w, h, t in sizes + ([(3, 2, 0.5), (4, 1, 0.5)] if extra and k == 0 else []):
+            for w, h, t in sizes + ([(3, 2, 0.5), (4, 1, 0.5)] if k == 0 else []):
                 name = f"{entry or source}.{k}.{t:g}" + ("" if (w, h) == (WIDTH, HEIGHT) else f".{w}x{h}")
-                jobs.append((name, [str(no), str(w), str(h), str(int(t * 65536)), str(params), str(out / f"{name}.bgra")]))
+                jobs.append((name, no, w, h, t, data))
+    return jobs
+
+
+def render(program: Path, out: Path, jobs: list[Job]) -> dict[str, bytes]:
+    """Runs the host program over the jobs; image name -> BGRA8 pixels. It checks tiles and untouched bytes itself."""
+    out.mkdir()
     r = subprocess.run([str(program), "spans"], check=False)
     assert r.returncode == 0, f"{program.name}: tile bounds check exited {r.returncode} (see check_spans in runner.npk.in)"
 
-    def batch(part: list) -> None:
-        r = subprocess.run([str(program), *(a for _, job in part for a in job)], check=False)
-        assert r.returncode == 0, f"{program.name} exited {r.returncode} (20: wrote outside a tile, 30..35: tiles differ from the whole) on one of {[n for n, _ in part]}"
+    def batch(part: list[Job]) -> None:
+        args = []
+        for name, no, w, h, t, data in part:
+            (out / f"{name}.params").write_bytes(data or b"\0" * 4)
+            args += [str(no), str(w), str(h), str(int(t * 65536)), str(out / f"{name}.params"), str(out / f"{name}.bgra")]
+        r = subprocess.run([str(program), *args], check=False)
+        assert r.returncode == 0, f"{program.name} exited {r.returncode} (20: wrote outside a tile, 30..35: tiles differ from the whole) on one of {[job[0] for job in part]}"
 
     with ThreadPoolExecutor(max_workers=4) as pool:
-        list(pool.map(batch, [jobs[k::8] for k in range(8)]))
-    return {name: (out / f"{name}.bgra").read_bytes() for name, _ in jobs}
+        list(pool.map(batch, [part for part in (jobs[k::8] for k in range(8)) if part]))
+    return {job[0]: (out / f"{job[0]}.bgra").read_bytes() for job in jobs}
 
 
 # --- Pixels ------------------------------------------------------------------
 
 
-def compare(name: str, cls: str, gpu: bytes, cpu_bgra: bytes) -> None:
+def compare(name: str, cls: str, gpu: bytes, cpu_bgra: bytes, width: int = WIDTH, height: int = HEIGHT) -> None:
     cpu = bytearray(cpu_bgra)
     cpu[0::4], cpu[2::4] = cpu_bgra[2::4], cpu_bgra[0::4]
-    assert len(gpu) == len(cpu) == WIDTH * HEIGHT * 4, name
+    assert len(gpu) == len(cpu) == width * height * 4, name
     diff = [abs(a - b) for a, b in zip(gpu, cpu)]
     far = [k for k in range(0, len(diff), 4) if max(diff[k:k + 4]) > 3]
     square = sum(d * d for d in diff) / len(diff)
     psnr = 10 * math.log10(255 ** 2 / square) if square else 99.0
 
     def on_edge(k: int) -> bool:
-        x, y = (k // 4) % WIDTH, (k // 4) // WIDTH
-        near = [gpu[(yy * WIDTH + xx) * 4:][:4] for yy in range(max(0, y - 1), min(HEIGHT, y + 2)) for xx in range(max(0, x - 1), min(WIDTH, x + 2))]
+        x, y = (k // 4) % width, (k // 4) // width
+        near = [gpu[(yy * width + xx) * 4:(yy * width + xx) * 4 + 4] for yy in range(max(0, y - 1), min(height, y + 2)) for xx in range(max(0, x - 1), min(width, x + 2))]
         return any(max(p[c] for p in near) - min(p[c] for p in near) > 32 for c in range(4))
 
     if cls == "A":
         fine = not far and psnr >= 46.0
     elif cls == "B":
-        fine = len(far) <= 0.02 * WIDTH * HEIGHT and all(map(on_edge, far))
+        fine = len(far) <= 0.02 * width * height and all(map(on_edge, far))
     else:
         fine = max(diff) <= 1
     if not fine:
         k = (far or [max(range(len(diff)), key=diff.__getitem__) // 4 * 4])[0]
         raise AssertionError(f"{name}: class {cls} image differs from lavapipe's: {len(far)} pixels by more than 3, PSNR {psnr:.1f} dB; "
-                             f"at ({(k // 4) % WIDTH}, {(k // 4) // WIDTH}) GPU {tuple(gpu[k:k + 4])}, CPU {tuple(cpu[k:k + 4])}")
+                             f"at ({(k // 4) % width}, {(k // 4) // width}) GPU {tuple(gpu[k:k + 4])}, CPU {tuple(cpu[k:k + 4])}")
 
 
 def check_images(images: dict[str, bytes]) -> int:
@@ -352,7 +363,7 @@ def caught(item: tuple[str, str, str, str], work: Path) -> str:
         check_ranges(texts)
         check_text(texts)
         program = build_o0(host_program(copy / "out", texts), copy / "runner")
-        check_images(render(program, copy / "images", texts, extra=True))
+        check_images(render(program, copy / "images", all_jobs(texts)))
     except AssertionError as why:
         return f"{name}: {str(why).splitlines()[0][:200]}"
     raise RuntimeError(f"planted fault {name} was not caught")
@@ -380,8 +391,8 @@ def check_kernels(work: Path, quick: Path) -> tuple[dict[str, str], int, int, in
     check_text(texts)
     runner = build(host_program(work / "kernels", texts), work / "runner")
     n_fns = check_kernel_ir(Path(f"{runner}.ll"))
-    images = render(Path(f"{runner}.O0"), work / "images_o0", texts, extra=True)
-    assert render(Path(f"{runner}.O2"), work / "images_o2", texts, extra=True) == images, "kernels draw different pixels at -O0 and -O2"
+    images = render(Path(f"{runner}.O0"), work / "images_o0", all_jobs(texts))
+    assert render(Path(f"{runner}.O2"), work / "images_o2", all_jobs(texts)) == images, "kernels draw different pixels at -O0 and -O2"
     return texts, n_reports, n_fns, len(images), check_images(images)
 
 
