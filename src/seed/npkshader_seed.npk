@@ -1,9 +1,17 @@
 // Phase-0 Executable Seed & NIKOS Formal Soundness Harness for npkshader (shaglama/npkshader).
 mod:npkshader_seed;
 
-pub fixed int64:LAYOUT_SCALAR_VK14  = 1i64; // Vulkan 1.4 scalarBlockLayout (natural scalar alignment)
-pub fixed int64:LAYOUT_STD430_WGSL  = 2i64; // WGSL / std430 (vec3 align = 16, size = 12!)
-pub fixed int64:LAYOUT_HLSL_CBUFFER = 3i64; // D3D12 HLSL cbuffer (16B register rows; vectors never straddle 16B boundary!)
+pub use "../contracts/ast_types.npk".{
+    LAYOUT_SCALAR_VK14,
+    LAYOUT_STD430_WGSL,
+    LAYOUT_HLSL_CBUFFER,
+    LAYOUT_STD140,
+    EShdType,
+    EShdLimit,
+    EShdLayout,
+    EShdImport,
+    EShdLex
+};
 
 // 1. Tint/Naga-Style Runtime Array Bounds-Clamping Pass Helper (`clamp(idx, 0, len - 1)` on the signed index, so `-5` reads element 0; `len == 0` answers 0 and the caller must skip the access).
 pub func:clamp_shader_array_index = uint32(int64:raw_idx, uint32:arr_len) pure never fails {
@@ -22,8 +30,15 @@ pub func:sanitize_wgsl_sdiv_i32 = int32(int32:lhs, int32:rhs) pure never fails {
     if (r64 == 0i64) { pass lhs; }
     int64:i32_min64 = (0i64 - 2147483647i64) - 1i64;
     if ((l64 == i32_min64) && (r64 == (0i64 - 1i64))) { pass lhs; }
-    int64:quot = l64 / r64;
-    pass (quot =>! int32);
+    if (r64 > 0i64) {
+        int64:qpos = l64 / r64;
+        pass (qpos =>! int32);
+    }
+    if (r64 < 0i64) {
+        int64:qneg = l64 / r64;
+        pass (qneg =>! int32);
+    }
+    pass lhs;
 };
 
 // 3. Multi-API Host/Shader Struct Member Offset & Next-Cursor Calculator (`scalarBlockLayout` vs `WGSL/std430` vs `HLSL cbuffer`).
@@ -39,13 +54,13 @@ pub func:place_vector_member = MemberPlacement(int64:curr_off, int64:lanes, int6
     int64:n = is (lanes < 1i64) : 1i64 : (is (lanes > 4i64) : 4i64 : lanes);
     int64:byte_sz = n * 4i64;
 
-    if (layout_mode == 1i64) {
+    if (layout_mode == LAYOUT_SCALAR_VK14) {
         // Vulkan 1.4 scalarBlockLayout: vec2/vec3/vec4 of f32/i32/u32 all align to 4 bytes!
         int64:rem4 = off0 % 4i64;
         int64:a4 = is (rem4 == 0i64) : off0 : (off0 + (4i64 - rem4));
         pass MemberPlacement{ member_off: a4, next_off: a4 + byte_sz, member_align: 4i64 };
     }
-    if (layout_mode == 3i64) {
+    if (layout_mode == LAYOUT_HLSL_CBUFFER) {
         // HLSL cbuffer: 4B base alignment, BUT if `[aligned_off, aligned_off + byte_sz)` crosses a 16-byte register boundary, bump to next 16B row!
         int64:rem_c4 = off0 % 4i64;
         int64:ac = is (rem_c4 == 0i64) : off0 : (off0 + (4i64 - rem_c4));
@@ -53,7 +68,7 @@ pub func:place_vector_member = MemberPlacement(int64:curr_off, int64:lanes, int6
         int64:eff_off = is ((row_rem + byte_sz) > 16i64) : (ac + (16i64 - row_rem)) : ac;
         pass MemberPlacement{ member_off: eff_off, next_off: eff_off + byte_sz, member_align: 4i64 };
     }
-    // Default WGSL / std430: scalar=4, vec2=8, vec3=16 (size 12!), vec4=16
+    // Default WGSL / std430 / std140 vector rule: scalar=4, vec2=8, vec3=16 (size 12!), vec4=16
     int64:al = is (n == 1i64) : 4i64 : (is (n == 2i64) : 8i64 : 16i64);
     int64:rem_w = off0 % al;
     int64:aw = is (rem_w == 0i64) : off0 : (off0 + (al - rem_w));
@@ -69,32 +84,91 @@ pub func:verify_shader_safety_node = bool(bool:is_collective_op, bool:cf_is_unif
     pass true;
 };
 
+fixed uint32[64]:SEED_PROBE_ARRAY = [
+    0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32,
+    8u32, 9u32, 10u32, 11u32, 12u32, 13u32, 14u32, 15u32,
+    16u32, 17u32, 18u32, 19u32, 20u32, 21u32, 22u32, 23u32,
+    24u32, 25u32, 26u32, 27u32, 28u32, 29u32, 30u32, 31u32,
+    32u32, 33u32, 34u32, 35u32, 36u32, 37u32, 38u32, 39u32,
+    40u32, 41u32, 42u32, 43u32, 44u32, 45u32, 46u32, 47u32,
+    48u32, 49u32, 50u32, 51u32, 52u32, 53u32, 54u32, 55u32,
+    56u32, 57u32, 58u32, 59u32, 60u32, 61u32, 62u32, 63u32
+];
+
+// Full symbolic NIKOS proof entry point (AT-SHD-03): proves bounds-clamping (including a
+// real 64-element indexed load), WGSL signed division sanitization, multi-API vector layout
+// calculation (scalar, std430, HLSL cbuffer, std140, and unknown mode), and the uniformity
+// + CVE-2026-40393 safety gate SAFE across arbitrary unknown inputs.
+pub func:nikos_symbolic_seed_harness = int32(
+    int64:raw_idx,
+    uint32:arr_len,
+    int32:lhs,
+    int32:rhs,
+    int64:curr_off,
+    int64:lanes,
+    int64:layout_mode,
+    bool:is_col,
+    bool:cf_uni,
+    int64:trips,
+    int64:flds
+) never fails {
+    uint32:c64 = raw clamp_shader_array_index(raw_idx, 64u32);
+    uint32:elem = SEED_PROBE_ARRAY[c64 => int64];
+    uint32:c_any = raw clamp_shader_array_index(raw_idx, arr_len);
+
+    int32:q = raw sanitize_wgsl_sdiv_i32(lhs, rhs);
+
+    MemberPlacement:p_sc  = raw place_vector_member(curr_off, lanes, LAYOUT_SCALAR_VK14);
+    MemberPlacement:p_wg  = raw place_vector_member(curr_off, lanes, LAYOUT_STD430_WGSL);
+    MemberPlacement:p_hl  = raw place_vector_member(curr_off, lanes, LAYOUT_HLSL_CBUFFER);
+    MemberPlacement:p_140 = raw place_vector_member(curr_off, lanes, LAYOUT_STD140);
+    MemberPlacement:p_any = raw place_vector_member(curr_off, lanes, layout_mode);
+
+    bool:safe_node = raw verify_shader_safety_node(is_col, cf_uni, trips, flds);
+
+    // Keep every call result observable so LLVM cannot DCE any function before NIKOS.
+    int64:acc = (elem => int64) +% (c_any => int64) +% (q => int64)
+        +% p_sc.member_off +% p_sc.next_off +% p_sc.member_align
+        +% p_wg.member_off +% p_wg.next_off +% p_wg.member_align
+        +% p_hl.member_off +% p_hl.next_off +% p_hl.member_align
+        +% p_140.member_off +% p_140.next_off +% p_140.member_align
+        +% p_any.member_off +% p_any.next_off +% p_any.member_align
+        +% (is (safe_node) : 1i64 : 0i64);
+    if (acc == 12345678901234567i64) { pass 1i32; }
+    pass 0i32;
+};
+
 pub func:nikos_proof_harness = int32() never fails {
-    // 1. Array clamping: negative -> 0, OOB 99 on len 16 -> 15, len 0 -> 0
+    // 1. Array clamping: negative -> 0, OOB 99 on len 16 -> 15, len 0 -> 0, in-range 5 -> 5
     if ((raw clamp_shader_array_index(0i64 - 5i64, 16u32)) != 0u32) { pass 1i32; }
     if ((raw clamp_shader_array_index(99i64, 16u32)) != 15u32) { pass 2i32; }
     if ((raw clamp_shader_array_index(3i64, 0u32)) != 0u32) { pass 3i32; }
+    if ((raw clamp_shader_array_index(5i64, 16u32)) != 5u32) { pass 11i32; }
 
-    // 2. WGSL safe signed division: `42 / 0 -> 42`, `INT32_MIN / -1 -> INT32_MIN` without trap!
+    // 2. WGSL safe signed division: `42 / 0 -> 42`, `INT32_MIN / -1 -> INT32_MIN`, and normal +/- divisors
     if ((raw sanitize_wgsl_sdiv_i32(42i32, 0i32)) != 42i32) { pass 4i32; }
     int32:imin = (0i32 - 2147483647i32) - 1i32;
     if ((raw sanitize_wgsl_sdiv_i32(imin, 0i32 - 1i32)) != imin) { pass 5i32; }
+    if ((raw sanitize_wgsl_sdiv_i32(42i32, 6i32)) != 7i32) { pass 12i32; }
+    if ((raw sanitize_wgsl_sdiv_i32(42i32, 0i32 - 6i32)) != (0i32 - 7i32)) { pass 13i32; }
 
     // 3. The classic `f32` (`curr_off = 4`) followed by `vec3<f32>` (`lanes = 3`) cross-API layout test:
     // - scalarBlockLayout (1): member_off = 4, next_off = 16
     // - WGSL/std430 (2):       member_off = 16 (16B align!), next_off = 28 (12B size!)
     // - HLSL cbuffer (3):      4 + 12 == 16 <= 16 -> fits in same 16B row at member_off = 4! Whereas at curr_off = 8, 8 + 12 = 20 > 16 -> bumps to 16!
-    MemberPlacement:p_sc = raw place_vector_member(4i64, 3i64, 1i64);
+    MemberPlacement:p_sc = raw place_vector_member(4i64, 3i64, LAYOUT_SCALAR_VK14);
     if ((p_sc.member_off != 4i64) || (p_sc.next_off != 16i64)) { pass 6i32; }
-    MemberPlacement:p_wg = raw place_vector_member(4i64, 3i64, 2i64);
+    MemberPlacement:p_wg = raw place_vector_member(4i64, 3i64, LAYOUT_STD430_WGSL);
     if ((p_wg.member_off != 16i64) || (p_wg.next_off != 28i64)) { pass 7i32; }
-    MemberPlacement:p_hl_fit = raw place_vector_member(4i64, 3i64, 3i64);
-    MemberPlacement:p_hl_bump = raw place_vector_member(8i64, 3i64, 3i64);
+    MemberPlacement:p_hl_fit = raw place_vector_member(4i64, 3i64, LAYOUT_HLSL_CBUFFER);
+    MemberPlacement:p_hl_bump = raw place_vector_member(8i64, 3i64, LAYOUT_HLSL_CBUFFER);
     if ((p_hl_fit.member_off != 4i64) || (p_hl_bump.member_off != 16i64)) { pass 8i32; }
 
-    // 4. Reject collective derivative/barrier op in non-uniform control flow
+    // 4. Reject collective derivative/barrier op in non-uniform control flow, TDR loop bound, and CVE-2026-40393 >128 fields
     if (raw verify_shader_safety_node(true, false, 64i64, 8i64)) { pass 9i32; }
     if (!(raw verify_shader_safety_node(true, true, 64i64, 8i64))) { pass 10i32; }
+    if (raw verify_shader_safety_node(false, true, 65537i64, 8i64)) { pass 14i32; }
+    if (raw verify_shader_safety_node(false, true, 64i64, 129i64)) { pass 15i32; }
 
     pass 0i32;
 };
@@ -121,6 +195,11 @@ func:failsafe = int32(Error:e) {
         (Unreachable)       { exit 95i32; },
         (WildLeak)          { exit 96i32; },
         (DriverLeak)        { exit 103i32; },
+        (EShdType)          { exit 120i32; },
+        (EShdLimit)         { exit 121i32; },
+        (EShdLayout)        { exit 122i32; },
+        (EShdImport)        { exit 123i32; },
+        (EShdLex)           { exit 124i32; },
         (*)                 { exit 99i32; }
     }
     exit 9i32;

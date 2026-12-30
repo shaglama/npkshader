@@ -14,7 +14,7 @@ Date: 2026-12-27
 
 Each seed compiles with `npkc --extra-picky=no-wildx`, links and exits `0` at `-O0` and `-O2`. A NIKOS pass covers the calls the seed's harness makes with its fixed arguments; it does not cover every input or Nitpick's own traps (`IntOverflow`, `ShiftRange`, ...). See the header of `scripts/verify_seed.sh`.
 
-- `src/seed/npkshader_seed.npk`: NIKOS `0` errors, `0` warnings (`227` checks: `47` `Ok`, `180` `Unreachable`)
+- `src/seed/npkshader_seed.npk`: NIKOS `0` errors, `0` warnings (`264` checks: `56` `Ok`, `208` `Unreachable`)
 
 ## Quick Verification Command
 ```bash
