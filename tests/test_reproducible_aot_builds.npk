@@ -1,0 +1,264 @@
+// WP-SHD-28 (AT-SHD-20): the same sources and options give the same bytes, whatever else is the case.
+//
+//   test_reproducible_aot_builds                       modules that import each other, from source tables in six orders
+//   test_reproducible_aot_builds OUT.txt FILE.npksl... each file with a table of all of them, in three orders, and the
+//        memory the compiler gets filled with something else each time; OUT.txt gets one line per file: its name and the
+//        XXH64 of its `.npkshd`, of all its SPIR-V, and of its `*_spv.npk`, `*_refl.npk` and `*_cpu_fb.npk`
+//
+// tests/wp28_reproducible/wp28_reproducible.py builds it at -O0 and at -O2 and compares these files. Exit code 0, or the
+// number of the check that failed.
+mod:test_reproducible_aot_builds;
+
+use "../src/api_cli/compiler_driver.npk".*;
+use "../src/backends/text_out.npk".{put, put_int, to_text};
+
+func:text_of = string(cstring:s) never fails {
+    pass string_concat(string_from_bytes(s.ptr, s.len), "");
+};
+
+func:stem_of = string(string:path) never fails {
+    fixed uint8[]:b = string_bytes(path);
+    int64:from = 0i64;
+    int64:stop = b.len;
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        if (b[i] == 47u8) { from = i +% 1i64; stop = b.len; }
+        if ((b[i] == 46u8) && (stop == b.len)) { stop = i; }
+        i = i +% 1i64;
+    }
+    if (stop <= from) { pass string_concat("m", ""); }
+    fixed uint8[]:part = b[from...stop];
+    pass string_concat(string_from_bytes(part.ptr, part.len), "");
+};
+
+// Fills memory with `value` and gives it back, so that the lists of the next compilation begin in it.
+func:soil = NIL(uint8:value) never fails {
+    int64:size = 16i64;
+    while (size <= 1048576i64) decreases (1048577i64 - size) {
+        List<uint8>:a = raw list_init::<uint8>(size);
+        List<uint8>:b = raw list_init::<uint8>(size);
+        int64:i = 0i64;
+        while (i < size) decreases (size - i) { drop list_push(@a, value); drop list_push(@b, value); i = i +% 1i64; }
+        size = size *% 2i64;
+    }
+    pass NIL;
+};
+
+struct:Digest = { bool:ok; uint64:bundle; uint64:spirv; uint64:spv_module; uint64:host_module; uint64:cpu_module; };
+
+func:same = bool(Digest:a, Digest:b) never fails {
+    pass ((a.ok == b.ok) && (a.bundle == b.bundle) && (a.spirv == b.spirv) && (a.spv_module == b.spv_module)
+        && (a.host_module == b.host_module) && (a.cpu_module == b.cpu_module));
+};
+
+func:hash_bytes = uint64(List<uint8>->:b) never fails {
+    if (b.count == 0i64) { pass raw xxh64(string_bytes(""), 0u64); }
+    pass raw xxh64((<-b)[0i64...b.count], 0u64);
+};
+
+func:digest_of = Digest(ShaderSourceSet->:set, string:root, bool:gui, bool:debug) never fails {
+    CompileOptions:o = raw default_compile_options(root);
+    o.targets = is (gui) : 31u32 : 23u32;
+    o.debug_info = debug;
+    CompiledShaderBundle:b = raw compile_npksl_to_bundle(set, root, @o);
+    // The words of all modules one after the other, and what is said about the source, each after its length.
+    List<uint8>:all = raw list_init::<uint8>(4096i64);
+    int64:k = 0i64;
+    while (k < b.spirv.count) decreases (b.spirv.count - k) {
+        drop put(@all, b.spirv[k].constant);
+        drop put_u32(@all, b.spirv[k].words.count =>! uint32);
+        int64:w = 0i64;
+        while (w < b.spirv[k].words.count) decreases (b.spirv[k].words.count - w) { drop put_u32(@all, b.spirv[k].words[w]); w = w +% 1i64; }
+        k = k +% 1i64;
+    }
+    k = 0i64;
+    while (k < b.gui_vertex.count) decreases (b.gui_vertex.count - k) { drop put_u32(@all, b.gui_vertex[k]); k = k +% 1i64; }
+    k = 0i64;
+    while (k < b.diags.items.count) decreases (b.diags.items.count - k) {
+        drop put_int(@all, b.diags.items[k].line => int64);
+        drop put(@all, b.diags.items[k].message);
+        k = k +% 1i64;
+    }
+    pass Digest{
+        ok: b.ok, bundle: raw hash_bytes(@b.npkshd), spirv: raw hash_bytes(@all), spv_module: raw xxh64(string_bytes(b.spv_module), 0u64),
+        host_module: raw xxh64(string_bytes(b.host_module), 0u64), cpu_module: raw xxh64(string_bytes(b.cpu_module), 0u64)
+    };
+};
+
+// --- Modules that import each other ----------------------------------------
+
+// `n` modules of a small program: the root, two it imports, and one that all three import.
+func:module_name = string(int64:n) never fails {
+    if (n == 0i64) { pass "root"; }
+    if (n == 1i64) { pass "shape"; }
+    if (n == 2i64) { pass "ui::tone"; }
+    pass "base";
+};
+
+func:module_text = string(int64:n) never fails {
+    if (n == 0i64) {
+        pass "import ui::tone;\nimport shape::{ring, box, Place};\nimport base;\nstruct P { k: f32, at: Place, hue: Hue, };\n@gui_fragment fn glow(uv: vec2<f32>, r: vec2<f32>, t: f32, p: P) -> vec4<f32> {\n  return tone(ring(uv, p.at) + box(uv, p.at), p.hue) * EDGE;\n}\n@gui_fragment fn plain(uv: vec2<f32>, r: vec2<f32>, t: f32) -> vec4<f32> { return vec4<f32>(WARM * uv.x, 1.0); }\n";
+    }
+    if (n == 1i64) {
+        pass "import base;\nstruct Place { centre: vec2<f32>, size: f32, };\nfn ring(uv: vec2<f32>, at: Place) -> f32 { return abs(length(uv - at.centre) - at.size) * EDGE; }\nfn box(uv: vec2<f32>, at: Place) -> f32 { let d = abs(uv - at.centre); return max(d.x, d.y); }\n";
+    }
+    if (n == 2i64) { pass "import base;\nstruct Hue { a: f32, b: f32, };\nconst WARM = vec3<f32>(1.0, 0.8, 0.6);\nfn tone(x: f32, h: Hue) -> vec4<f32> { return vec4<f32>(WARM * clamp(x * h.a + h.b, 0.0, EDGE), 1.0); }\n"; }
+    pass "const EDGE = 0.75;\n";
+};
+
+// The table of the modules in the order of the digits of `order`, the last one first.
+func:table_of = ShaderSourceSet(int64:order, ShaderLimits:lim) never fails {
+    ShaderSourceSet:set = raw source_set_new();
+    int64:left = order;
+    int64:k = 0i64;
+    while (k < 4i64) decreases (4i64 - k) {
+        int64:n = left % 10i64;
+        Result<int64>:added = source_set_add(@set, raw module_name(n), raw module_text(n), lim);
+        if (added.is_error) { pass set; }
+        left = left / 10i64;
+        k = k +% 1i64;
+    }
+    pass set;
+};
+
+func:test_imports = int32() never fails {
+    fixed int64[6]:orders = [3210i64, 123i64, 1302i64, 2031i64, 312i64, 1230i64];
+    ShaderLimits:lim = SHADER_DEFAULT_LIMITS;
+    int32:d = 0i32;
+    while (d < 2i32) decreases (2i32 - d) {
+        ShaderSourceSet:first_table = raw table_of(orders[0i64], lim);
+        if (first_table.modules.count != 4i64) { pass 10i32; }
+        Digest:first = raw digest_of(@first_table, "root", true, (d == 1i32));
+        if (!first.ok) { pass 11i32; }
+        int64:k = 0i64;
+        while (k < 6i64) decreases (6i64 - k) {
+            drop soil(((k *% 51i64) =>! uint8));
+            ShaderSourceSet:table = raw table_of(orders[k], lim);
+            if (table.modules.count != 4i64) { pass 12i32; }
+            if (!(raw same(raw digest_of(@table, "root", true, (d == 1i32)), first))) { pass (13i32 +% d); }
+            k = k +% 1i64;
+        }
+        d = d +% 1i32;
+    }
+    // A mistake is reported the same way too. `base` alone, in a table without what the others need.
+    ShaderSourceSet:part = raw table_of(3210i64, lim);
+    Digest:wrong = raw digest_of(@part, "nothing", true, false);
+    if (wrong.ok) { pass 15i32; }
+    if (!(raw same(raw digest_of(@part, "nothing", true, false), wrong))) { pass 16i32; }
+    pass 0i32;
+};
+
+// --- The Corpus -------------------------------------------------------------
+
+func:put_hash = NIL(List<uint8>->:t, uint64:h) never fails {
+    drop put(t, " ");
+    int64:k = 0i64;
+    while (k < 16i64) decreases (16i64 - k) {
+        uint64:digit = (h >> (((15i64 -% k) *% 4i64) =>! uint64)) & 15u64;
+        drop list_push(t, (is (digit < 10u64) : (digit +% 48u64) : (digit +% 87u64)) =>! uint8);
+        k = k +% 1i64;
+    }
+    pass NIL;
+};
+
+func:has = bool(string:text, string:part) never fails {
+    fixed uint8[]:t = string_bytes(text);
+    fixed uint8[]:p = string_bytes(part);
+    int64:i = 0i64;
+    while ((i +% p.len) <= t.len) decreases (t.len - i) {
+        int64:k = 0i64;
+        while (k < p.len) decreases (p.len - k) { if (t[i +% k] != p[k]) { break; } k = k +% 1i64; }
+        if (k == p.len) { pass true; }
+        i = i +% 1i64;
+    }
+    pass false;
+};
+
+func:test_files = int32(cstring[]:argv) {
+    ShaderLimits:lim = SHADER_DEFAULT_LIMITS;
+    int64:n = argv.len -% 2i64;
+    ShaderSourceSet:forward = raw source_set_new();
+    ShaderSourceSet:backward = raw source_set_new();
+    ShaderSourceSet:mixed = raw source_set_new();
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        int64:f = 2i64 +% i;
+        int64:b = 1i64 +% (n -% i);
+        int64:m = 2i64 +% (((i *% 7i64) +% 3i64) % n);
+        discard(relay source_set_add(@forward, raw stem_of(raw text_of(argv[f])), relay read_file(argv[f]), lim));
+        discard(relay source_set_add(@backward, raw stem_of(raw text_of(argv[b])), relay read_file(argv[b]), lim));
+        if ((n % 7i64) != 0i64) { discard(relay source_set_add(@mixed, raw stem_of(raw text_of(argv[m])), relay read_file(argv[m]), lim)); }
+        else { discard(relay source_set_add(@mixed, raw stem_of(raw text_of(argv[2i64 +% ((i +% (n / 2i64)) % n)])), relay read_file(argv[2i64 +% ((i +% (n / 2i64)) % n)]), lim)); }
+        i = i +% 1i64;
+    }
+    List<uint8>:t = raw list_init::<uint8>(4096i64);
+    i = 0i64;
+    while (i < n) decreases (n - i) {
+        string:name = raw stem_of(raw text_of(argv[2i64 +% i]));
+        bool:gui = raw has(relay read_file(argv[2i64 +% i]), "@gui_fragment");
+        drop soil(0u8);
+        Digest:a = raw digest_of(@forward, name, gui, false);
+        if (!a.ok) { pass 20i32; }
+        drop soil(255u8);
+        if (!(raw same(raw digest_of(@backward, name, gui, false), a))) { pass 21i32; }
+        drop soil(165u8);
+        if (!(raw same(raw digest_of(@mixed, name, gui, false), a)))    { pass 22i32; }
+        // With debug information, which has file names and lines in it.
+        Digest:d = raw digest_of(@forward, name, gui, true);
+        if ((!d.ok) || (d.spirv == a.spirv) || (d.host_module != a.host_module) || (d.cpu_module != a.cpu_module)) { pass 23i32; }
+        if (!(raw same(raw digest_of(@mixed, name, gui, true), d)))     { pass 24i32; }
+        drop put(@t, name);
+        drop put_hash(@t, a.bundle); drop put_hash(@t, a.spirv); drop put_hash(@t, a.spv_module); drop put_hash(@t, a.host_module); drop put_hash(@t, a.cpu_module);
+        drop put_hash(@t, d.bundle); drop put_hash(@t, d.spirv);
+        drop put(@t, "\n");
+        i = i +% 1i64;
+    }
+    relay write_file(argv[1i64], raw to_text(@t));
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    int32:a = raw test_imports();
+    if (a != 0i32) { exit a; }
+    if (argv.len < 3i64) { exit 0i32; }
+    int32:b = test_files(argv) ?! EShdIrInvalid;
+    exit b;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (EShdType)           { exit 220i32; },
+        (EShdLimit)          { exit 221i32; },
+        (EShdLayout)         { exit 222i32; },
+        (EShdIrInvalid)      { exit 223i32; },
+        (EShdRecursion)      { exit 224i32; },
+        (EShdPurity)         { exit 225i32; },
+        (EShdLoopBound)      { exit 226i32; },
+        (EShdUniformity)     { exit 227i32; },
+        (EShdImport)         { exit 228i32; },
+        (EShdLex)            { exit 229i32; },
+        (EShdParse)          { exit 230i32; },
+        (EShdUnsupported)    { exit 231i32; },
+        (EShdTargetDeferred) { exit 232i32; },
+        (EShdModuleTooLarge) { exit 233i32; },
+        (EShdBundleCorrupt)  { exit 235i32; },
+        (EShdCpuRange)       { exit 234i32; },
+        (CastRange)          { exit 90i32; },
+        (*)                  { exit 99i32; }
+    }
+    exit 9i32;
+};
