@@ -2,7 +2,7 @@
 # scripts/build.sh [-o DIR] [--ir-only] [program.npk]
 # Prints the output prefix. A normal build produces PREFIX.ll, PREFIX.obligations/,
 # PREFIX.O2.ll, PREFIX.O0 and PREFIX.O2. The caller owns DIR (a fresh temporary
-# directory by default). Uses Python 3.11+ tomllib to read pinned flag arrays
+# directory by default); inside the checkout it can only be build/. Uses Python 3.11+ tomllib to read pinned flag arrays
 # from nitpick.toml without shell evaluation.
 set -euo pipefail
 export PATH="${LLVM_BIN:-/usr/lib/llvm-20/bin}:$PATH:$HOME/.local/bin"
@@ -24,7 +24,7 @@ toolchain = manifest["toolchain"]
 
 parser = argparse.ArgumentParser(prog=script.name, description="Build static Nitpick programs at -O0 and -O2.")
 parser.add_argument("source", nargs="?", type=Path, default=root / manifest["build"]["entry"])
-parser.add_argument("-o", "--out-dir", type=Path, help="output directory outside the checkout")
+parser.add_argument("-o", "--out-dir", type=Path, help="output directory: outside the checkout, or build/ in it, which git ignores")
 parser.add_argument("--ir-only", action="store_true", help="emit only LLVM IR and proof obligations")
 args = parser.parse_args(sys.argv[2:])
 
@@ -57,7 +57,7 @@ def build():
                 fail(f"{tool} needs LLVM {toolchain['llvm']}, found {version} (set LLVM_BIN)")
 
     directory = (args.out_dir or Path(tempfile.mkdtemp(prefix=manifest["project"]["name"] + "-"))).resolve()
-    if directory.is_relative_to(root):
+    if directory.is_relative_to(root) and not directory.is_relative_to(root / "build"):
         fail(f"choose an output directory outside {root}")
     directory.mkdir(parents=True, exist_ok=True)
     prefix = str(directory / source.stem)

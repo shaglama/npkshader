@@ -1,0 +1,30 @@
+// A round-ended progress badge. `progress` fills it from the left; a soft light runs along the filled part.
+struct BadgeParams {
+    @range(0.0, 1.0) fill: vec3<f32>,
+    @range(0.0, 1.0) track: vec3<f32>,
+    @range(0.0, 1.0) progress: f32,
+    @range(0.0, 64.0) margin_px: f32,
+};
+
+const EDGE = 0.5;                                   // half a pixel to each side of an edge
+
+// Distance in pixels to a box with half circles for ends; negative inside.
+fn pill(p: vec2<f32>, half_size: vec2<f32>) -> f32 {
+    let q = vec2<f32>(max(abs(p.x) - (half_size.x - half_size.y), 0.0), p.y);
+    return length(q) - half_size.y;
+}
+
+@gui_fragment
+fn badge(in_uv: vec2<f32>, rect_px: vec2<f32>, time_s: f32, params: BadgeParams) -> vec4<f32> {
+    let px = in_uv * rect_px;
+    let half_size = rect_px * 0.5 - params.margin_px;
+    let cover = saturate(EDGE - pill(px - rect_px * 0.5, half_size));
+
+    let length_px = max(2.0 * half_size.x, 1.0);
+    let along = saturate((px.x - params.margin_px) / length_px);
+    let filled = saturate((params.progress - along) * length_px + EDGE);
+    let away = along - fract(time_s * 0.5);
+    let light = 0.25 * exp(away * away * -24.0);
+    let color = mix(params.track, saturate(params.fill + light), filled);
+    return vec4<f32>(color, 1.0) * cover;           // premultiplied
+}

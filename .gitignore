@@ -1,1 +1,3 @@
 .internal
+/build/
+__pycache__/

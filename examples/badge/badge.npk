@@ -1,0 +1,72 @@
+// Draws badge.npksl on the CPU and writes badge.ppm: what an application does with the widget while there is no GPU.
+// examples/badge/run.sh puts this file beside the modules npkshaderc generates from the shader.
+mod:badge;
+
+use "./q16_rt.npk".{EShdKernelSpan};
+use "./badge_refl.npk".{BadgeParams, badge_params_to_q16};
+use "./badge_cpu_fb.npk".{eval_badge_tile_q16};
+
+fixed int32:WIDTH = 480i32;
+fixed int32:HEIGHT = 96i32;
+
+func:draw = NIL(cstring:path) {
+    // The parameters are the struct the shader declares. On the GPU its bytes go into the uniform buffer as they are.
+    BadgeParams:params = BadgeParams{
+        fill: [0.25f32, 0.55f32, 0.95f32], track: [0.2f32, 0.22f32, 0.26f32], progress: 0.65f32, margin_px: 8.0f32
+    };
+
+    // One page of pixels, blue first, as the frame buffer has them.
+    int64:stride = (WIDTH => int64) *% 4i64;
+    List<uint8>:page = raw list_init::<uint8>(stride *% (HEIGHT => int64));
+    while (page.count < (stride *% (HEIGHT => int64))) decreases ((stride *% (HEIGHT => int64)) - page.count) { drop list_push(@page, 0u8); }
+
+    // Half a second into the animation; the clock is in 1/65536 s.
+    relay eval_badge_tile_q16(page[0i64...page.count], stride, 0i32, 0i32, WIDTH, HEIGHT, WIDTH, HEIGHT, 32768i32, raw badge_params_to_q16(params));
+
+    List<uint8>:ppm = raw list_init::<uint8>(page.count);
+    fixed uint8[]:head = string_bytes("P6\n480 96\n255\n");
+    int64:i = 0i64;
+    while (i < head.len) decreases (head.len - i) { drop list_push(@ppm, head[i]); i = i + 1i64; }
+    i = 0i64;
+    while ((i + 3i64) < page.count) decreases (page.count - i) {
+        uint8:b = page[i];
+        uint8:g = page[i + 1i64];
+        uint8:r = page[i + 2i64];
+        drop list_push(@ppm, r);
+        drop list_push(@ppm, g);
+        drop list_push(@ppm, b);
+        i = i + 4i64;
+    }
+    fixed uint8[]:bytes = ppm[0i64...ppm.count];
+    relay write_file(path, string_from_bytes(bytes.ptr, bytes.len));
+    pass NIL;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 2i64) { exit 2i32; }
+    draw(argv[1i64]) ?! EShdKernelSpan;
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (CastRange)         { exit 90i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (EShdKernelSpan)    { exit 6i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

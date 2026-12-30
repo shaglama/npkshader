@@ -1,0 +1,59 @@
+// Host program of wp30_bench.py: how long each kernel of the UI shaders takes. The script fills in the places between `@`.
+//
+//   kernels ROUNDS OUT.txt PARAMS...      a line for each kernel: its number and the nanoseconds of the fastest round
+mod:kernels;
+
+@IMPORTS@
+fixed int32:SIDE = 256i32;
+
+func:draw = NIL(int32:which, uint8[]:dst, string:pb) {
+    int64:stride = 1024i64;
+    int32:t = 49152i32;
+@CALLS@    pass NIL;
+};
+
+func:number = int64(cstring:a) never fails {
+    int64:v = 0i64;
+    int64:i = 0i64;
+    while (i < a.len) decreases (a.len - i) { v = (v *% 10i64) +% ((a.ptr[i] =>! uint8) => int64) -% 48i64; i = i + 1i64; }
+    pass v;
+};
+
+func:digits = string(int64:v) never fails {
+    fixed string[10]:DIGIT = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+    string:s = "";
+    int64:x = is (v < 0i64) : 0i64 : v;
+    while (x > 0i64) decreases x { s = string_concat(DIGIT[x % 10i64], s); x = x / 10i64; }
+    pass s;
+};
+
+func:run = int32(cstring[]:argv) {
+    List<uint8>:px = raw list_init::<uint8>(262144i64);
+    while (px.count < 262144i64) decreases (262144i64 - px.count) { drop list_push(@px, 0u8); }
+    string:out = "";
+    int64:k = 3i64;
+    while (k < argv.len) decreases (argv.len - k) {
+        string:pb = relay read_file(argv[k]);
+        int64:best = 0i64;
+        int64:r = raw number(argv[1i64]);
+        while (r > 0i64) decreases r {
+            r = r - 1i64;
+            int64:t0 = mono_now();
+            relay draw((k - 3i64) =>! int32, px[0i64...px.count], pb);
+            int64:took = mono_now() -% t0;
+            if ((best == 0i64) || (took < best)) { best = took; }
+        }
+        out = string_concat(out, string_concat(raw digits(best), "\n"));
+        k = k + 1i64;
+    }
+    relay write_file(argv[2i64], out);
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 4i64) { exit 0i32; }
+    int32:r = run(argv) ?! EShdKernelSpan;
+    exit r;
+};
+
+@FAILSAFE@

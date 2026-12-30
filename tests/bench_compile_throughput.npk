@@ -1,0 +1,204 @@
+// WP-SHD-30 (AT-SHD-27): how fast the compiler and its editor check are.
+//
+//   bench_compile_throughput                             one round over a small shader, to see that it runs
+//   bench_compile_throughput ROUNDS OUT.txt FILE.npksl...
+//        writes a line for each file: its name, its lines, and the nanoseconds of the fastest round for the whole compile
+//        (SPIR-V, *_refl.npk and, for a @gui_fragment, *_cpu_fb.npk), for `check_npksl_diagnostics`, and for a pixel of
+//        its first @gui_fragment in the interpreter (0 without one); and a line `calibration 0 NS 0 0`, the fastest
+//        round of a fixed piece of work, to compare machines and loads by
+//
+// tests/wp30_bench/wp30_bench.py makes roadmap/PERF-BASELINE.md of it and compares with that.
+mod:bench_compile_throughput;
+
+use "../src/api_cli/compiler_driver.npk".*;
+use "../src/api_cli/ide_lsp_diagnostics.npk".{check_npksl_diagnostics};
+use "../src/backends/interp_q16.npk".{GuiProgram, prepare_gui_program, run_gui_program, EShdKernelSpan};
+use "../src/backends/text_out.npk".{put, put_int, to_text};
+
+func:text_of = string(cstring:s) never fails {
+    pass string_concat(string_from_bytes(s.ptr, s.len), "");
+};
+
+func:number = int64(cstring:s) never fails {
+    int64:v = 0i64;
+    int64:i = 0i64;
+    while (i < s.len) decreases (s.len - i) {
+        uint8:c = s.ptr[i] =>! uint8;
+        if ((c >= 48u8) && (c <= 57u8)) { v = v *% 10i64 +% ((c => int64) -% 48i64); }
+        i = i +% 1i64;
+    }
+    pass v;
+};
+
+func:stem_of = string(string:path) never fails {
+    fixed uint8[]:b = string_bytes(path);
+    int64:from = 0i64;
+    int64:stop = b.len;
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        if (b[i] == 47u8) { from = i +% 1i64; stop = b.len; }
+        if ((b[i] == 46u8) && (stop == b.len)) { stop = i; }
+        i = i +% 1i64;
+    }
+    if (stop <= from) { pass string_concat("m", ""); }
+    fixed uint8[]:part = b[from...stop];
+    pass string_concat(string_from_bytes(part.ptr, part.len), "");
+};
+
+func:has = bool(string:text, string:part) never fails {
+    fixed uint8[]:t = string_bytes(text);
+    fixed uint8[]:p = string_bytes(part);
+    int64:i = 0i64;
+    while ((i +% p.len) <= t.len) decreases (t.len - i) {
+        int64:k = 0i64;
+        while (k < p.len) decreases (p.len - k) { if (t[i +% k] != p[k]) { break; } k = k +% 1i64; }
+        if (k == p.len) { pass true; }
+        i = i +% 1i64;
+    }
+    pass false;
+};
+
+func:lines_of = int64(string:text) never fails {
+    fixed uint8[]:t = string_bytes(text);
+    int64:n = 0i64;
+    int64:i = 0i64;
+    while (i < t.len) decreases (t.len - i) { if (t[i] == 10u8) { n = n +% 1i64; } i = i +% 1i64; }
+    pass n;
+};
+
+// XXH64 of 256 KiB, eight times, each with the hash before as its seed.
+func:fixed_work = uint64(List<uint8>->:b) never fails {
+    uint64:h = 0u64;
+    int64:k = 0i64;
+    while (k < 8i64) decreases (8i64 - k) { h = raw xxh64((<-b)[0i64...b.count], h); k = k +% 1i64; }
+    pass h;
+};
+
+#[derive(Copy)]
+struct:Times = { int64:full; int64:check; int64:pixel; bool:ok; };
+
+// Nanoseconds per pixel of the interpreter for a 32 by 32 target, with parameters that are something.
+func:interpret = int64(CompiledShaderBundle->:b) {
+    GuiProgram:p = relay prepare_gui_program(@b.kernel.ir, 0i64);
+    List<int32>:params = raw list_init::<int32>(p.param_words +% 1i64);
+    while (params.count <= p.param_words) decreases (p.param_words +% 1i64 -% params.count) { drop list_push(@params, 16384i32 +% ((params.count =>! int32) *% 8192i32)); }
+    List<uint8>:px = raw list_init::<uint8>(4096i64);
+    while (px.count < 4096i64) decreases (4096i64 - px.count) { drop list_push(@px, 0u8); }
+    int64:t0 = mono_now();
+    relay run_gui_program(@p, px[0i64...4096i64], 128i64, 0i32, 0i32, 32i32, 32i32, 32i32, 32i32, 49152i32, params[0i64...p.param_words]);
+    pass ((mono_now() -% t0) / 1024i64);
+};
+
+func:one_round = Times(ShaderSourceSet->:set, string:name, bool:gui) never fails {
+    CompileOptions:o = raw default_compile_options(name);
+    o.targets = is (gui) : 13u32 : 5u32;
+    int64:t0 = mono_now();
+    CompiledShaderBundle:b = raw compile_npksl_to_bundle(set, name, @o);
+    int64:t1 = mono_now();
+    DiagList:d = raw check_npksl_diagnostics(set, name, @o);
+    int64:t2 = mono_now();
+    int64:pixel = 0i64;
+    if (gui && b.ok) {
+        Result<int64>:r = interpret(@b);
+        if (r.is_error) { pass Times{ full: 0i64, check: 0i64, pixel: 0i64, ok: false }; }
+        pixel = r.value;
+    }
+    pass Times{ full: t1 -% t0, check: t2 -% t1, pixel: pixel, ok: b.ok && (!(raw diag_has_errors(@d))) };
+};
+
+func:fastest = int64(int64:a, int64:b) pure never fails {
+    pass is ((a == 0i64) || (b < a)) : b : a;
+};
+
+func:measure = int32(cstring[]:argv) {
+    int64:rounds = raw number(argv[1i64]);
+    int64:files = argv.len -% 3i64;
+    List<Times>:best = raw list_init::<Times>(files +% 1i64);
+    while (best.count < files) decreases (files - best.count) { drop list_push(@best, Times{ full: 0i64, check: 0i64, pixel: 0i64, ok: true }); }
+    List<uint8>:block = raw list_init::<uint8>(262144i64);
+    while (block.count < 262144i64) decreases (262144i64 - block.count) { drop list_push(@block, (block.count & 255i64) =>! uint8); }
+    int64:calibration = 0i64;
+    uint64:sum = 0u64;
+    List<uint8>:t = raw list_init::<uint8>(4096i64);
+    int64:r = 0i64;
+    while (r < rounds) decreases (rounds - r) {
+        int64:t0 = mono_now();
+        sum = sum ^ (raw fixed_work(@block));
+        calibration = raw fastest(calibration, mono_now() -% t0);
+        int64:i = 0i64;
+        while (i < files) decreases (files - i) {
+            string:src = relay read_file(argv[3i64 +% i]);
+            string:name = raw stem_of(raw text_of(argv[3i64 +% i]));
+            bool:gui = raw has(src, "@gui_fragment");
+            int64:lines = raw lines_of(src);
+            CompileOptions:o = raw default_compile_options(name);
+            ShaderSourceSet:set = raw source_set_new();
+            discard(relay source_set_add(@set, name, src, o.limits));
+            Times:now = raw one_round(@set, name, gui);
+            if (!now.ok) { pass 10i32; }
+            best[i] = Times{ full: raw fastest(best[i].full, now.full), check: raw fastest(best[i].check, now.check), pixel: raw fastest(best[i].pixel, now.pixel), ok: true };
+            if (r == (rounds -% 1i64)) {
+                drop put(@t, name); drop put(@t, " "); drop put_int(@t, lines); drop put(@t, " ");
+                drop put_int(@t, best[i].full); drop put(@t, " "); drop put_int(@t, best[i].check); drop put(@t, " ");
+                drop put_int(@t, best[i].pixel); drop put(@t, "\n");
+            }
+            i = i +% 1i64;
+        }
+        r = r +% 1i64;
+    }
+    drop put(@t, "calibration 0 "); drop put_int(@t, calibration); drop put(@t, " 0 0\n");
+    relay write_file(argv[2i64], raw to_text(@t));
+    pass is (sum == 1u64) : 11i32 : 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len > 3i64) {
+        int32:m = measure(argv) ?! EShdIrInvalid;
+        exit m;
+    }
+    ShaderSourceSet:set = raw source_set_new();
+    CompileOptions:o = raw default_compile_options("m");
+    Result<int64>:added = source_set_add(@set, "m", "@gui_fragment fn g(uv: vec2<f32>, r: vec2<f32>, t: f32) -> vec4<f32> { return vec4<f32>(uv, sin(t), 1.0); }\n", o.limits);
+    if (added.is_error) { exit 1i32; }
+    Times:one = raw one_round(@set, "m", true);
+    exit is (one.ok && (one.full > 0i64) && (one.check > 0i64)) : 0i32 : 2i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (EShdType)           { exit 220i32; },
+        (EShdLimit)          { exit 221i32; },
+        (EShdLayout)         { exit 222i32; },
+        (EShdIrInvalid)      { exit 223i32; },
+        (EShdRecursion)      { exit 224i32; },
+        (EShdPurity)         { exit 225i32; },
+        (EShdLoopBound)      { exit 226i32; },
+        (EShdUniformity)     { exit 227i32; },
+        (EShdImport)         { exit 228i32; },
+        (EShdLex)            { exit 229i32; },
+        (EShdParse)          { exit 230i32; },
+        (EShdUnsupported)    { exit 231i32; },
+        (EShdTargetDeferred) { exit 232i32; },
+        (EShdModuleTooLarge) { exit 233i32; },
+        (EShdBundleCorrupt)  { exit 235i32; },
+        (EShdCpuRange)       { exit 234i32; },
+        (CastRange)          { exit 90i32; },
+        (EShdKernelSpan)     { exit 236i32; },
+        (*)                  { exit 99i32; }
+    }
+    exit 9i32;
+};

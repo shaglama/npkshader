@@ -5,10 +5,11 @@
     src/api_cli/stdlib_ui with every target; the bundles hash to tests/golden/bundles.txt, so they are the driver's.
   - Every option of `--help` does what it says, and every wrong command line is refused with exit code 2 and a message.
   - Imports are found beside the file and in the `-I` directories, in that order, `a::b` in `a/b.npksl`, and never outside.
+    A module sees what it imports and nothing else.
   - `--check` passes on what was written, and fails when a byte of any file changes or a file is missing.
   - Messages name the file, the line and the column and mark the place; `--diagnostics=json` is JSON with the same facts.
   - Nothing is written for a shader with an error. A file that cannot be read or written is exit code 2.
-  - Every fenced `npksl` block of README.md compiles (AT-SHD-19).
+  - Every fenced `npksl` block of README.md and docs/ compiles without a message (AT-SHD-19), and examples/badge works.
   - No float, indirect call or recursion in the IR."""
 
 from __future__ import annotations
@@ -181,6 +182,31 @@ def check_imports(tool: Tool) -> None:
         assert " error: " in tool.run("-o", "im/out", bad, code=1)[1]
     assert not (tool.home / "im/out/bad.spv").exists()
 
+    # A module sees what it imports, and nothing else; a qualifier is the last part of a module's name.
+    tool.file("im/ui/tone.npksl", "const WARM = 2.0;\nstruct Hue { a: f32, };\nfn tone(x: f32) -> f32 { return x * WARM; }\n")
+    tool.file("im/through.npksl", "import ui::tone;\nfn twice(x: f32) -> f32 { return tone(tone(x)); }\n")
+    hidden = " (module ui::tone declares it, but it is not imported here)"
+    for imports, uses, want in (
+        ("import ui::tone;", "var h: Hue; h.a = tone(WARM) + tone::tone(tone::WARM); var g: tone::Hue; g = tone::Hue(h.a);", ""),
+        ("import ui::tone;", "let WARM = 1; let x = WARM + 1; let y = tone::WARM + 1.0;", ""),
+        ("import ui::tone::{tone, WARM};", "let x = tone(WARM); let y = array<f32, i32(WARM)>(1.0, x);", ""),
+        ("import ui::tone::WARM;", "let x = tone::WARM;", ""),
+        ("import through;", "let x = twice(1.0);", ""),
+        ("import ui::tone::{WARM};", "let x = tone(1.0);", "unknown function or disallowed built-in: tone" + hidden),
+        ("import ui::tone::{WARM};", "let x = tone::tone(1.0);", "nothing is imported from module tone under the name tone"),
+        ("import ui::tone::{WARM};", "var h: Hue;", "unknown type name: Hue" + hidden),
+        ("import through;", "let x = WARM;", "undeclared identifier: WARM" + hidden),
+        ("import through;", "let x = tone::WARM;", "no module is imported here under the name tone"),
+        ("import ui::tone;", "let x = tone::max(1.0, 2.0);", "nothing is imported from module tone under the name max"),
+        ("import ui::tone;", "let x = colour::tone(1.0);", "no module is imported here under the name colour"),
+        ("import ui::tone::{cold};", "let x = cold;", "module ui::tone does not declare cold"),
+        ("import ui::tone; const WARM = 1.0;", "let x = WARM;", "name declared twice at module scope: WARM"),
+    ):
+        name = tool.file("im/scope.npksl", f"{imports}\n" + COMPUTE.replace("{ }", f"{{ {uses} }}"))
+        err = tool.run("-o", "im/out", name, code=1 if want else 0)[1]
+        got = re.findall(r" error: (.*) \[EShd\w+\]$", err, re.M)
+        assert got == ([want] if want else []), f"{imports} {uses}: {got}"
+
 
 def check_check(tool: Tool) -> int:
     a, b = tool.file("c/one.npksl", GUI), tool.file("c/two.npksl", COMPUTE)
@@ -235,14 +261,36 @@ def check_messages(tool: Tool) -> None:
     assert r.returncode == 0
 
 
-def check_readme(tool: Tool) -> int:
-    blocks = re.findall(r"^```npksl\n(.*?)^```$", (ROOT / "README.md").read_text(), re.M | re.S)
-    (tool.home / "readme").mkdir()
-    for k, block in enumerate(blocks):
-        name = tool.file(f"readme/block{k}.npksl", block)
-        gui = ",npk-cpu-simd" if "@gui_fragment" in block else ""
-        assert tool.run(ALL + gui, "-o", "readme", name) == ("", ""), f"block {k + 1} of README.md"
-    return len(blocks)
+def check_documents(tool: Tool) -> int:
+    """Every `npksl` block of the documentation compiles without a message. One that begins with the comment
+    `// NAME.npksl` is a module for the others of its page; it is compiled if it has an entry point."""
+    count = 0
+    for page in (ROOT / "README.md", *sorted((ROOT / "docs").glob("*.md"))):
+        blocks = re.findall(r"^```npksl\n(.*?)^```$", page.read_text(), re.M | re.S)
+        (tool.home / "docs" / page.stem).mkdir(parents=True)
+        names = [re.match(r"// ([\w/]+\.npksl)\n", block) for block in blocks]
+        files = [tool.file(f"docs/{page.stem}/{m[1] if m else f'block{k}.npksl'}", block) for k, (block, m) in enumerate(zip(blocks, names))]
+        for k, (name, block) in enumerate(zip(files, blocks)):
+            if not re.search(r"^@(vertex|fragment|compute|gui_fragment)\b", block, re.M):
+                assert names[k], f"block {k + 1} of {page.name} has no entry point"
+                continue
+            gui = ",npk-cpu-simd" if "@gui_fragment" in block else ""
+            assert tool.run(ALL + gui, "-o", f"docs/{page.stem}", name) == ("", ""), f"block {k + 1} of {page.name}"
+        count += len(blocks)
+    return count
+
+
+def check_example(tool: Tool) -> None:
+    """examples/badge/run.sh, as docs/FAILOVER.md says: the picture has the badge's colours where they belong."""
+    out = tool.home / "badge"
+    r = subprocess.run(["bash", str(ROOT / "examples/badge/run.sh"), str(tool.binary), str(out)], text=True, capture_output=True, check=False)
+    assert r.returncode == 0 and r.stdout.strip() == str(out / "badge.ppm"), r.stdout + r.stderr
+    data = (out / "badge.ppm").read_bytes()
+    assert data.startswith(b"P6\n480 96\n255\n") and len(data) == 14 + 480 * 96 * 3, len(data)
+
+    def pixel(x: int, y: int) -> tuple[int, ...]:
+        return tuple(data[14 + (y * 480 + x) * 3:][:3])
+    assert pixel(0, 0) == (0, 0, 0) and pixel(400, 48) == (51, 56, 66) and pixel(300, 48)[2] > 200, (pixel(0, 0), pixel(400, 48), pixel(300, 48))
 
 
 def check_all(binary: Path, home: Path) -> tuple[dict[str, bytes], int, int, int]:
@@ -252,7 +300,7 @@ def check_all(binary: Path, home: Path) -> tuple[dict[str, bytes], int, int, int
     check_imports(tool)
     n_checks = check_check(tool)
     check_messages(tool)
-    return files, n_refused, n_checks, check_readme(tool)
+    return files, n_refused, n_checks, check_documents(tool)
 
 
 def main() -> None:
@@ -263,14 +311,15 @@ def main() -> None:
         assert built.returncode == 0, built.stderr
         prefix = built.stdout.strip()
         runs = [pool.submit(check_all, Path(f"{prefix}.{level}"), work / level) for level in ("O0", "O2")]
-        (files, n_refused, n_checks, n_readme), other = runs[1].result(), runs[0].result()
+        (files, n_refused, n_checks, n_docs), other = runs[1].result(), runs[0].result()
+        check_example(Tool(Path(f"{prefix}.O2"), work / "example"))
         assert files == other[0], "-O0 and -O2 write different files"
         n_fns = emitter.check_ir(Path(f"{prefix}.ll"), ("npkshaderc_main",), 25)
         size = os.stat(f"{prefix}.O2").st_size
     print(
         f"WP-SHD-19 PASS (PORT-SHD-13, AT-SHD-19): npkshaderc writes {len(files)} files for {len(emitter.CORPUS)} shaders, the driver's and the same at -O0 and -O2, "
         f"{n_refused} wrong command lines refused, imports stay in their roots, --check notices {n_checks} changes, messages mark their place and are JSON on request, "
-        f"{n_readme} blocks of README.md compile, {n_fns} IR funcs with 0 floats/indirect/recursion, one static binary of {size // 1024} KiB"
+        f"{n_docs} shaders in the documentation compile and examples/badge draws its picture, {n_fns} IR funcs with 0 floats/indirect/recursion, one static binary of {size // 1024} KiB"
     )
 
 

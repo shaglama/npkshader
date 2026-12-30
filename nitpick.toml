@@ -134,6 +134,11 @@ stage = "program"
 path  = "tests/test_interp_kernel_bitexact.npk"
 
 [[test]]
+name  = "wp30"
+stage = "program"
+path  = "tests/bench_compile_throughput.npk"
+
+[[test]]
 name  = "wp23"
 stage = "program"
 path  = "tests/wp23_spirv_disasm"
