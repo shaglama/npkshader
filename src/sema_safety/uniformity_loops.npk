@@ -1,0 +1,1461 @@
+// PORT-SHD-04 (WP-SHD-08, AT-SHD-07 & AT-SHD-08): Mandatory IR Safety Passes S2 & S3:
+//   - Pass S2 (GPU TDR Loop-Hang Immunity): canonical-loop exact trip-count recogniser
+//     (with i32/u32 wraparound rejection), `@max_trips(N)` trip-counter & break injector
+//     (preserving structured SPIR-V OpLoopMerge / OpSelectionMerge & `verify_ir_module`),
+//     and inter-procedural worst-case `max_total_trips` budget enforcement
+//     (`16,777,216` GPU / `1,024` @gui_fragment).
+//   - Pass S3 (W3C WGSL Uniformity Lattice Verifier): inter-procedural control-flow &
+//     data-flow uniformity lattice (`Uniform` < `NonUniform`) with structured merge
+//     reconvergence, early-exit non-uniformity propagation, local-variable tainting, and
+//     rejection of collective/derivative ops (`dpdx`/`dpdy`/`fwidth`/`textureSample`/
+//     `workgroupBarrier`/`storageBarrier`) in divergent control flow.
+//
+// Zero C/C++ dependencies, zero floating-point ops, zero recursion, zero wildx.
+mod:uniformity_loops;
+
+pub use "../contracts/ast_types.npk".*;
+pub use "../contracts/shader_ir.npk".*;
+
+// --- Public Reports --------------------------------------------------------
+
+#[derive(Copy)]
+pub struct:LoopSafetyReport = {
+    int32:total_loops;
+    int32:canonical_loops;
+    int32:guarded_loops;
+    int64:max_entry_total_trips;
+};
+
+#[derive(Copy)]
+pub struct:UniformityReport = {
+    int32:checked_collective_ops;
+    int32:uniform_insts;
+    int32:nonuniform_insts;
+};
+
+#[derive(Copy)]
+pub struct:PassS2S3Report = {
+    LoopSafetyReport:loops;
+    UniformityReport:uniformity;
+};
+
+// --- Pure NIKOS-Provable Arithmetic & Lattice Helpers ----------------------
+
+pub fixed int64:TRIPS_SAT_CAP = 1000000000000i64; // 10^12 (well above max_total_trips, << i64 max)
+
+pub func:sat_add_trips = int64(int64:a, int64:b) pure never fails {
+    int64:ca = is (a < 0i64) : 0i64 : (is (a > TRIPS_SAT_CAP) : TRIPS_SAT_CAP : a);
+    int64:cb = is (b < 0i64) : 0i64 : (is (b > TRIPS_SAT_CAP) : TRIPS_SAT_CAP : b);
+    int64:sum = ca +% cb;
+    pass is (sum > TRIPS_SAT_CAP) : TRIPS_SAT_CAP : sum;
+};
+
+pub func:sat_mul_trips = int64(int64:a, int64:b) pure never fails {
+    int64:ca = is (a < 0i64) : 0i64 : (is (a > TRIPS_SAT_CAP) : TRIPS_SAT_CAP : a);
+    int64:cb = is (b < 0i64) : 0i64 : (is (b > TRIPS_SAT_CAP) : TRIPS_SAT_CAP : b);
+    if ((ca == 0i64) || (cb == 0i64)) { pass 0i64; }
+    // Avoid int64 overflow: if ca > 10^6 and cb > 10^6, product > 10^12 = TRIPS_SAT_CAP.
+    if (ca > 1000000i64) {
+        if (cb > (TRIPS_SAT_CAP / ca)) { pass TRIPS_SAT_CAP; }
+    }
+    if (cb > 1000000i64) {
+        if (ca > (TRIPS_SAT_CAP / cb)) { pass TRIPS_SAT_CAP; }
+    }
+    int64:prod = ca *% cb;
+    pass is (prod > TRIPS_SAT_CAP) : TRIPS_SAT_CAP : prod;
+};
+
+// Computes exact trip count for a canonical `for (var i: T = c0; i REL c1; i +=/-= step)`
+// loop per Section 2.2 Pass S2. Returns >= 0 exact trips if canonical and wrap-free,
+// or -1 if non-canonical (wrong direction, step <= 0, `!=` not divisible by step, or
+// induction variable would wrap i32/u32 bounds on the exiting step!).
+pub func:calc_canonical_loop_trips = int64(
+    bool:is_unsigned, int64:c0, int64:c1, BinaryOp:rel, bool:is_inc, int64:step
+) pure never fails {
+    if (step <= 0i64) { pass -1i64; }
+    int64:ty_min = is (is_unsigned) : 0i64 : ((0i64 -% 2147483647i64) -% 1i64);
+    int64:ty_max = is (is_unsigned) : 4294967295i64 : 2147483647i64;
+    if ((c0 < ty_min) || (c0 > ty_max) || (c1 < ty_min) || (c1 > ty_max)) { pass -1i64; }
+    if (step > 4294967295i64) { pass -1i64; }
+
+    if (is_inc) {
+        if (rel == BinaryOp.Lt) {
+            if (c0 >= c1) { pass 0i64; }
+            int64:diff = c1 -% c0;
+            int64:trips = ((diff -% 1i64) / step) +% 1i64;
+            // Final value after `trips` increments must not exceed ty_max (no wraparound UB/infinite loop).
+            int64:span = raw sat_mul_trips(trips, step);
+            if ((c0 +% span) > ty_max) { pass -1i64; }
+            pass trips;
+        }
+        if (rel == BinaryOp.Le) {
+            if (c0 > c1) { pass 0i64; }
+            int64:diff = c1 -% c0;
+            int64:trips = (diff / step) +% 1i64;
+            int64:span = raw sat_mul_trips(trips, step);
+            if ((c0 +% span) > ty_max) { pass -1i64; }
+            pass trips;
+        }
+        if (rel == BinaryOp.Ne) {
+            if (c0 == c1) { pass 0i64; }
+            if (c0 > c1)  { pass -1i64; }
+            int64:diff = c1 -% c0;
+            if ((diff % step) != 0i64) { pass -1i64; }
+            pass (diff / step);
+        }
+        pass -1i64;
+    }
+
+    // Decrementing loop (`i -= step` / `i--`)
+    if (rel == BinaryOp.Gt) {
+        if (c0 <= c1) { pass 0i64; }
+        int64:diff = c0 -% c1;
+        int64:trips = ((diff -% 1i64) / step) +% 1i64;
+        int64:span = raw sat_mul_trips(trips, step);
+        if ((c0 -% span) < ty_min) { pass -1i64; }
+        pass trips;
+    }
+    if (rel == BinaryOp.Ge) {
+        if (c0 < c1) { pass 0i64; }
+        int64:diff = c0 -% c1;
+        int64:trips = (diff / step) +% 1i64;
+        int64:span = raw sat_mul_trips(trips, step);
+        if ((c0 -% span) < ty_min) { pass -1i64; }
+        pass trips;
+    }
+    if (rel == BinaryOp.Ne) {
+        if (c0 == c1) { pass 0i64; }
+        if (c0 < c1)  { pass -1i64; }
+        int64:diff = c0 -% c1;
+        if ((diff % step) != 0i64) { pass -1i64; }
+        pass (diff / step);
+    }
+    pass -1i64;
+};
+
+pub func:loop_per_stage_cap = int64(bool:is_gui_stage, ShaderLimits:lim) pure never fails {
+    pass is (is_gui_stage) : lim.max_gui_loop_trips : lim.max_loop_trips;
+};
+
+pub func:total_trips_stage_cap = int64(bool:is_gui_stage, ShaderLimits:lim) pure never fails {
+    pass is (is_gui_stage) : lim.max_gui_total_trips : lim.max_total_trips;
+};
+
+// Pure uniformity lattice gate check: true iff executing `bf` under `cf_is_nonuniform` is legal.
+pub func:uniformity_builtin_allowed = bool(BuiltinFunc:bf, bool:cf_is_nonuniform) pure never fails {
+    if (cf_is_nonuniform && (raw builtin_requires_uniform_cf(bf))) { pass false; }
+    pass true;
+};
+
+// --- Small Internal Array Helpers ------------------------------------------
+
+func:zeros_i32 = List<int32>(int64:n, int32:val) never fails {
+    List<int32>:lst = raw list_init::<int32>(is (n > 0i64) : n : 1i64);
+    while (lst.count < n) decreases (n - lst.count) { drop list_push(@lst, val); }
+    pass lst;
+};
+
+func:zeros_u32 = List<uint32>(int64:n, uint32:val) never fails {
+    List<uint32>:lst = raw list_init::<uint32>(is (n > 0i64) : n : 1i64);
+    while (lst.count < n) decreases (n - lst.count) { drop list_push(@lst, val); }
+    pass lst;
+};
+
+func:zeros_i64 = List<int64>(int64:n, int64:val) never fails {
+    List<int64>:lst = raw list_init::<int64>(is (n > 0i64) : n : 1i64);
+    while (lst.count < n) decreases (n - lst.count) { drop list_push(@lst, val); }
+    pass lst;
+};
+
+// --- Contiguous Multi-Function IR Local & Block Insertion Helpers ----------
+// `verify_ir_module` requires each function's locals and blocks to occupy a contiguous
+// range in `ir.locals` / `ir.blocks`. These helpers insert into ANY function `fi` in a
+// multi-function module and remap all shifted IDs cleanly in O(N).
+
+func:insert_func_local = IrLocalId(
+    NpkShaderIR->:ir, int64:fi, IrLocal:loc, ShaderLimits:lim
+) {
+    if ((fi < 0i64) || (fi >= ir.funcs.count)) { fail EShdIrInvalid; }
+    if (ir.locals.count >= lim.max_ir_nodes) { fail EShdLimit; }
+    int64:ins_idx = (ir.funcs[fi].local_start => int64) +% (ir.funcs[fi].local_count => int64);
+    int64:old_cnt = ir.locals.count;
+
+    // Append slot and shift [ins_idx..old_cnt) right by 1.
+    drop list_push(@ir.locals, loc);
+    int64:k = old_cnt;
+    while (k > ins_idx) decreases (k - ins_idx) {
+        ir.locals[k] = ir.locals[k -% 1i64];
+        k = k -% 1i64;
+    }
+    ir.locals[ins_idx] = loc;
+
+    // Update local_start / local_count across all functions.
+    ir.funcs[fi].local_count = ir.funcs[fi].local_count +% 1i32;
+    int64:fj = 0i64;
+    while (fj < ir.funcs.count) decreases (ir.funcs.count - fj) {
+        if ((fj != fi) && ((ir.funcs[fj].local_start => int64) >= ins_idx)) {
+            ir.funcs[fj].local_start = ir.funcs[fj].local_start +% 1i32;
+        }
+        fj = fj +% 1i64;
+    }
+
+    // Shift IrLocalId references (`imm_i32 >= ins_idx`) in LocalLoad/LocalStore/LocalElemStore.
+    int64:ii = 0i64;
+    while (ii < ir.insts.count) decreases (ir.insts.count - ii) {
+        IrOp:op = ir.insts[ii].op;
+        if ((op == IrOp.LocalLoad) || (op == IrOp.LocalStore) || (op == IrOp.LocalElemStore)) {
+            if ((ir.insts[ii].imm_i32 => int64) >= ins_idx) {
+                ir.insts[ii].imm_i32 = ir.insts[ii].imm_i32 +% 1i32;
+            }
+        }
+        ii = ii +% 1i64;
+    }
+    pass IrLocalId{ id: ins_idx =>! int32 };
+};
+
+func:remap_blk_id = IrBlockId(IrBlockId:bid, int64:ins_blk) pure never fails {
+    if ((bid.id >= 0i32) && ((bid.id => int64) >= ins_blk)) {
+        pass IrBlockId{ id: bid.id +% 1i32 };
+    }
+    pass bid;
+};
+
+func:insert_func_block = IrBlockId(
+    NpkShaderIR->:ir, int64:fi, ShaderLimits:lim
+) {
+    if ((fi < 0i64) || (fi >= ir.funcs.count)) { fail EShdIrInvalid; }
+    if (ir.blocks.count >= lim.max_ir_nodes) { fail EShdLimit; }
+    int64:ins_blk = (ir.funcs[fi].block_start => int64) +% (ir.funcs[fi].block_count => int64);
+    int64:old_cnt = ir.blocks.count;
+
+    IrBlock:fresh = IrBlock{
+        parent_func: IrFuncId{ id: fi =>! int32 },
+        inst_head: NO_IR_INST,
+        inst_tail: NO_IR_INST,
+        inst_count: 0i32,
+        term_kind: IrTermKind.TermUnset,
+        term_val: NO_IR_INST,
+        target0: NO_IR_BLOCK,
+        target1: NO_IR_BLOCK,
+        merge_blk: NO_IR_BLOCK,
+        case_start: 0i32,
+        case_count: 0i32,
+        has_max_trips: false,
+        max_trips: 0i32,
+        is_canonical_loop: false,
+        term_span: NO_SPAN
+    };
+
+    drop list_push(@ir.blocks, fresh);
+    int64:k = old_cnt;
+    while (k > ins_blk) decreases (k - ins_blk) {
+        ir.blocks[k] = ir.blocks[k -% 1i64];
+        k = k -% 1i64;
+    }
+    ir.blocks[ins_blk] = fresh;
+
+    // Update block_start / block_count across all functions.
+    ir.funcs[fi].block_count = ir.funcs[fi].block_count +% 1i32;
+    int64:fj = 0i64;
+    while (fj < ir.funcs.count) decreases (ir.funcs.count - fj) {
+        if ((fj != fi) && ((ir.funcs[fj].block_start => int64) >= ins_blk)) {
+            ir.funcs[fj].block_start = ir.funcs[fj].block_start +% 1i32;
+        }
+        fj = fj +% 1i64;
+    }
+
+    // Remap all IrBlockId references >= ins_blk in blocks, instructions, and switch cases.
+    int64:bi = 0i64;
+    while (bi < ir.blocks.count) decreases (ir.blocks.count - bi) {
+        ir.blocks[bi].target0   = raw remap_blk_id(ir.blocks[bi].target0, ins_blk);
+        ir.blocks[bi].target1   = raw remap_blk_id(ir.blocks[bi].target1, ins_blk);
+        ir.blocks[bi].merge_blk = raw remap_blk_id(ir.blocks[bi].merge_blk, ins_blk);
+        bi = bi +% 1i64;
+    }
+    int64:ii = 0i64;
+    while (ii < ir.insts.count) decreases (ir.insts.count - ii) {
+        ir.insts[ii].parent_block = raw remap_blk_id(ir.insts[ii].parent_block, ins_blk);
+        ii = ii +% 1i64;
+    }
+    int64:ci = 0i64;
+    while (ci < ir.switch_cases.count) decreases (ir.switch_cases.count - ci) {
+        ir.switch_cases[ci].target = raw remap_blk_id(ir.switch_cases[ci].target, ins_blk);
+        ci = ci +% 1i64;
+    }
+    pass IrBlockId{ id: ins_blk =>! int32 };
+};
+
+// --- Stage Reachability & Topological Call-Graph Helper --------------------
+
+func:compute_stage_masks = List<uint32>(NpkShaderIR->:ir) never fails {
+    int64:fcnt = ir.funcs.count;
+    List<uint32>:masks = raw zeros_u32(fcnt, 0u32);
+    int64:ei = 0i64;
+    while (ei < ir.entries.count) decreases (ir.entries.count - ei) {
+        int64:fi = ir.entries[ei].func_id.id => int64;
+        if ((fi >= 0i64) && (fi < fcnt)) {
+            masks[fi] = masks[fi] | (raw stage_bit(ir.entries[ei].stage));
+        }
+        ei = ei +% 1i64;
+    }
+    // Iterative fixed point propagation across call edges (acyclic call graph <= 16 deep).
+    int64:iters = fcnt +% 2i64;
+    while (iters > 0i64) decreases iters {
+        iters = iters -% 1i64;
+        bool:changed = false;
+        int64:fi = 0i64;
+        while (fi < fcnt) decreases (fcnt - fi) {
+            uint32:fm = masks[fi];
+            if (fm != 0u32) {
+                int64:b0 = ir.funcs[fi].block_start => int64;
+                int64:bn = ir.funcs[fi].block_count => int64;
+                int64:rb = 0i64;
+                while (rb < bn) decreases (bn - rb) {
+                    IrInstId:cur = ir.blocks[b0 +% rb].inst_head;
+                    int64:guard = (ir.blocks[b0 +% rb].inst_count => int64) +% 1i64;
+                    while ((cur.id >= 0i32) && (guard > 0i64)) decreases guard {
+                        IrInst:ins = ir.insts[cur.id => int64];
+                        if (ins.op == IrOp.Call) {
+                            int64:ci = ins.imm_i32 => int64;
+                            if ((ci >= 0i64) && (ci < fcnt)) {
+                                uint32:nm = masks[ci] | fm;
+                                if (nm != masks[ci]) {
+                                    masks[ci] = nm;
+                                    changed = true;
+                                }
+                            }
+                        }
+                        cur = ins.next_inst;
+                        guard = guard -% 1i64;
+                    }
+                    rb = rb +% 1i64;
+                }
+            }
+            fi = fi +% 1i64;
+        }
+        if (!changed) { break; }
+    }
+    pass masks;
+};
+
+// Marks all blocks in function `fi` reachable from `start_rel` without entering any block
+// with `stop_mask[b] != 0`. Used to scope selection arms cleanly without leaking through
+// `break` / `continue` jumps into enclosing loops' merge or continue blocks.
+func:mark_region_masked = List<int32>(
+    NpkShaderIR->:ir, int64:fi, int64:start_rel, List<int32>->:stop_mask
+) never fails {
+    int64:b0 = ir.funcs[fi].block_start => int64;
+    int64:bn = ir.funcs[fi].block_count => int64;
+    List<int32>:in_reg = raw zeros_i32(bn, 0i32);
+    if ((start_rel < 0i64) || (start_rel >= bn) || ((<-stop_mask)[start_rel] != 0i32)) { pass in_reg; }
+
+    List<int32>:wl = raw list_init::<int32>(bn +% 1i64);
+    in_reg[start_rel] = 1i32;
+    drop list_push(@wl, start_rel =>! int32);
+    int64:whead = 0i64;
+    int64:guard = bn * 4i64 +% 4i64;
+
+    while ((whead < wl.count) && (guard > 0i64)) decreases guard {
+        guard = guard -% 1i64;
+        int64:u = wl[whead] => int64;
+        whead = whead +% 1i64;
+        IrBlock:blk = ir.blocks[b0 +% u];
+
+        int64:t0 = (blk.target0.id => int64) -% b0;
+        int64:t1 = (blk.target1.id => int64) -% b0;
+        if ((blk.term_kind == IrTermKind.TermBranch) || (blk.term_kind == IrTermKind.TermCondBranch)
+            || (blk.term_kind == IrTermKind.TermSwitch) || (blk.term_kind == IrTermKind.TermLoop)) {
+            if ((t0 >= 0i64) && (t0 < bn) && ((<-stop_mask)[t0] == 0i32) && (in_reg[t0] == 0i32)) {
+                in_reg[t0] = 1i32;
+                drop list_push(@wl, t0 =>! int32);
+            }
+        }
+        if (blk.term_kind == IrTermKind.TermCondBranch) {
+            if ((t1 >= 0i64) && (t1 < bn) && ((<-stop_mask)[t1] == 0i32) && (in_reg[t1] == 0i32)) {
+                in_reg[t1] = 1i32;
+                drop list_push(@wl, t1 =>! int32);
+            }
+        }
+        if (blk.term_kind == IrTermKind.TermSwitch) {
+            int64:cs = blk.case_start => int64;
+            int64:cc = blk.case_count => int64;
+            int64:ci = 0i64;
+            while (ci < cc) decreases (cc - ci) {
+                int64:ct = (ir.switch_cases[cs +% ci].target.id => int64) -% b0;
+                if ((ct >= 0i64) && (ct < bn) && ((<-stop_mask)[ct] == 0i32) && (in_reg[ct] == 0i32)) {
+                    in_reg[ct] = 1i32;
+                    drop list_push(@wl, ct =>! int32);
+                }
+                ci = ci +% 1i64;
+            }
+        }
+    }
+    pass in_reg;
+};
+
+// Marks all blocks in function `fi` reachable from `start_rel` without entering `stop_rel`.
+func:mark_region = List<int32>(
+    NpkShaderIR->:ir, int64:fi, int64:start_rel, int64:stop_rel
+) never fails {
+    int64:bn = ir.funcs[fi].block_count => int64;
+    List<int32>:sm = raw zeros_i32(bn, 0i32);
+    if ((stop_rel >= 0i64) && (stop_rel < bn)) { sm[stop_rel] = 1i32; }
+    pass raw mark_region_masked(ir, fi, start_rel, @sm);
+};
+
+// Builds the stop mask for a selection header `hdr_rel` with merge `m_rel`: stops at
+// `m_rel` AND at the merge/continue blocks of every TermLoop that encloses `hdr_rel`.
+func:selection_stop_mask = List<int32>(
+    NpkShaderIR->:ir, int64:fi, int64:hdr_rel, int64:m_rel
+) never fails {
+    int64:b0 = ir.funcs[fi].block_start => int64;
+    int64:bn = ir.funcs[fi].block_count => int64;
+    List<int32>:sm = raw zeros_i32(bn, 0i32);
+    if ((m_rel >= 0i64) && (m_rel < bn)) { sm[m_rel] = 1i32; }
+    int64:lb = 0i64;
+    while (lb < bn) decreases (bn - lb) {
+        IrBlock:lhb = ir.blocks[b0 +% lb];
+        if (lhb.term_kind == IrTermKind.TermLoop) {
+            int64:lbody = (lhb.target0.id => int64) -% b0;
+            int64:lcont = (lhb.target1.id => int64) -% b0;
+            int64:lmrg  = (lhb.merge_blk.id => int64) -% b0;
+            List<int32>:lreg = raw mark_region(ir, fi, lbody, lmrg);
+            if ((hdr_rel >= 0i64) && (hdr_rel < bn) && (lreg[hdr_rel] != 0i32)) {
+                if ((lmrg >= 0i64) && (lmrg < bn))  { sm[lmrg] = 1i32; }
+                if ((lcont >= 0i64) && (lcont < bn)) { sm[lcont] = 1i32; }
+            }
+        }
+        lb = lb +% 1i64;
+    }
+    pass sm;
+};
+
+// ===========================================================================
+// Pass S2: Canonical-Loop Recogniser, `@max_trips` Guard Injector & Budget
+// ===========================================================================
+
+#[derive(Copy)]
+struct:ConstIntVal = {
+    bool:ok;
+    bool:is_unsigned;
+    int64:val;
+};
+
+func:extract_const_int = ConstIntVal(NpkShaderIR->:ir, IrInstId:iid) never fails {
+    int64:i = iid.id => int64;
+    if ((i < 0i64) || (i >= ir.insts.count)) { pass ConstIntVal{ ok: false, is_unsigned: false, val: 0i64 }; }
+    IrInst:ins = ir.insts[i];
+    if (ins.op == IrOp.ConstI32) {
+        pass ConstIntVal{ ok: true, is_unsigned: false, val: ins.imm_i32 => int64 };
+    }
+    if (ins.op == IrOp.ConstU32) {
+        pass ConstIntVal{ ok: true, is_unsigned: true, val: ins.imm_u32 => int64 };
+    }
+    pass ConstIntVal{ ok: false, is_unsigned: false, val: 0i64 };
+};
+
+// Attempts to recognize a canonical `for (var i: T = C0; i REL C1; i +=/-= C2)` pattern
+// directly on NpkShaderIR for TermLoop header `hdr_rel` in function `fi`.
+// Returns exact trip count >= 0 if canonical, else -1.
+func:try_recognize_canonical_ir_loop = int64(
+    NpkShaderIR->:ir, int64:fi, int64:hdr_rel
+) never fails {
+    int64:b0 = ir.funcs[fi].block_start => int64;
+    int64:bn = ir.funcs[fi].block_count => int64;
+    IrBlock:hdr = ir.blocks[b0 +% hdr_rel];
+    int64:body_rel = (hdr.target0.id => int64) -% b0;
+    int64:cont_rel = (hdr.target1.id => int64) -% b0;
+    int64:merge_rel = (hdr.merge_blk.id => int64) -% b0;
+    if ((body_rel < 0i64) || (body_rel >= bn) || (cont_rel < 0i64) || (cont_rel >= bn)) { pass -1i64; }
+
+    // 1. Inspect continue block `cont_rel` for `i = i +/- C2` (`LocalLoad(loc) +/- Const -> LocalStore(loc)`).
+    IrBlock:cblk = ir.blocks[b0 +% cont_rel];
+    int32:iv_loc = -1i32;
+    bool:is_inc = true;
+    bool:is_unsigned = false;
+    int64:step_val = 0i64;
+    bool:found_step = false;
+
+    IrInstId:cur = cblk.inst_head;
+    int64:guard = (cblk.inst_count => int64) +% 1i64;
+    while ((cur.id >= 0i32) && (guard > 0i64)) decreases guard {
+        guard = guard -% 1i64;
+        IrInst:ins = ir.insts[cur.id => int64];
+        if (ins.op == IrOp.LocalStore) {
+            int64:vi = ins.op0.id => int64;
+            if ((vi >= 0i64) && (vi < ir.insts.count)) {
+                IrInst:bin = ir.insts[vi];
+                if ((bin.op == IrOp.Binary) && ((bin.binary_op == BinaryOp.Add) || (bin.binary_op == BinaryOp.Sub))) {
+                    int64:li = bin.op0.id => int64;
+                    if ((li >= 0i64) && (li < ir.insts.count)
+                        && (ir.insts[li].op == IrOp.LocalLoad)
+                        && (ir.insts[li].imm_i32 == ins.imm_i32)) {
+                        ConstIntVal:sv = raw extract_const_int(ir, bin.op1);
+                        if (sv.ok && (sv.val > 0i64)) {
+                            iv_loc = ins.imm_i32;
+                            is_inc = (bin.binary_op == BinaryOp.Add);
+                            is_unsigned = sv.is_unsigned;
+                            step_val = sv.val;
+                            found_step = true;
+                        }
+                    }
+                }
+            }
+        }
+        cur = ins.next_inst;
+    }
+    if (!found_step) { pass -1i64; }
+
+    // 2. Find unique non-backedge predecessor of `hdr_rel` and locate the last `LocalStore(iv_loc, C0)`.
+    int64:pred_rel = -1i64;
+    int32:pred_cnt = 0i32;
+    int64:rb = 0i64;
+    while (rb < bn) decreases (bn - rb) {
+        if (rb != cont_rel) {
+            IrBlock:pb = ir.blocks[b0 +% rb];
+            bool:hits = false;
+            if ((pb.term_kind == IrTermKind.TermBranch) && (((pb.target0.id => int64) -% b0) == hdr_rel)) { hits = true; }
+            if ((pb.term_kind == IrTermKind.TermCondBranch)
+                && ((((pb.target0.id => int64) -% b0) == hdr_rel) || (((pb.target1.id => int64) -% b0) == hdr_rel))) { hits = true; }
+            if (hits) { pred_rel = rb; pred_cnt = pred_cnt +% 1i32; }
+        }
+        rb = rb +% 1i64;
+    }
+    if ((pred_cnt != 1i32) || (pred_rel < 0i64)) { pass -1i64; }
+
+    bool:found_c0 = false;
+    int64:c0_val = 0i64;
+    IrBlock:pblk = ir.blocks[b0 +% pred_rel];
+    cur = pblk.inst_head;
+    guard = (pblk.inst_count => int64) +% 1i64;
+    while ((cur.id >= 0i32) && (guard > 0i64)) decreases guard {
+        guard = guard -% 1i64;
+        IrInst:ins = ir.insts[cur.id => int64];
+        if ((ins.op == IrOp.LocalStore) && (ins.imm_i32 == iv_loc)) {
+            ConstIntVal:cv = raw extract_const_int(ir, ins.op0);
+            if (cv.ok && (cv.is_unsigned == is_unsigned)) {
+                found_c0 = true;
+                c0_val = cv.val;
+            } else {
+                found_c0 = false;
+            }
+        }
+        cur = ins.next_inst;
+    }
+    if (!found_c0) { pass -1i64; }
+
+    // 3. Inspect `body_rel` terminator: must be `TermCondBranch(cond, body_inner, merge_blk)`
+    //    where `cond` is `LocalLoad(iv_loc) REL Const C1` (with false branch = `merge_rel`).
+    IrBlock:bblk = ir.blocks[b0 +% body_rel];
+    if (bblk.term_kind != IrTermKind.TermCondBranch) { pass -1i64; }
+    bool:exit_on_false = (((bblk.target1.id => int64) -% b0) == merge_rel);
+    bool:exit_on_true  = (((bblk.target0.id => int64) -% b0) == merge_rel);
+    if ((!exit_on_false) && (!exit_on_true)) { pass -1i64; }
+
+    int64:ci = bblk.term_val.id => int64;
+    if ((ci < 0i64) || (ci >= ir.insts.count)) { pass -1i64; }
+    IrInst:cmp = ir.insts[ci];
+    if (cmp.op != IrOp.Binary) { pass -1i64; }
+    int64:li = cmp.op0.id => int64;
+    if ((li < 0i64) || (li >= ir.insts.count)) { pass -1i64; }
+    if ((ir.insts[li].op != IrOp.LocalLoad) || (ir.insts[li].imm_i32 != iv_loc)) { pass -1i64; }
+    ConstIntVal:c1v = raw extract_const_int(ir, cmp.op1);
+    if ((!c1v.ok) || (c1v.is_unsigned != is_unsigned)) { pass -1i64; }
+
+    BinaryOp:rel = cmp.binary_op;
+    if (exit_on_true) {
+        // Condition is inverted (branches to merge when true) -> invert relation.
+        if (rel == BinaryOp.Ge)      { rel = BinaryOp.Lt; }
+        else if (rel == BinaryOp.Gt) { rel = BinaryOp.Le; }
+        else if (rel == BinaryOp.Le) { rel = BinaryOp.Gt; }
+        else if (rel == BinaryOp.Lt) { rel = BinaryOp.Ge; }
+        else if (rel == BinaryOp.Eq) { rel = BinaryOp.Ne; }
+        else                         { pass -1i64; }
+    }
+
+    // 4. Verify ZERO assignments to `iv_loc` anywhere in the loop region except `cont_rel`!
+    List<int32>:reg = raw mark_region(ir, fi, body_rel, merge_rel);
+    rb = 0i64;
+    while (rb < bn) decreases (bn - rb) {
+        if ((reg[rb] != 0i32) && (rb != cont_rel)) {
+            IrInstId:ic = ir.blocks[b0 +% rb].inst_head;
+            int64:ig = (ir.blocks[b0 +% rb].inst_count => int64) +% 1i64;
+            while ((ic.id >= 0i32) && (ig > 0i64)) decreases ig {
+                ig = ig -% 1i64;
+                IrInst:in0 = ir.insts[ic.id => int64];
+                if (((in0.op == IrOp.LocalStore) || (in0.op == IrOp.LocalElemStore)) && (in0.imm_i32 == iv_loc)) {
+                    pass -1i64;
+                }
+                ic = in0.next_inst;
+            }
+        }
+        rb = rb +% 1i64;
+    }
+
+    pass raw calc_canonical_loop_trips(is_unsigned, c0_val, c1v.val, rel, is_inc, step_val);
+};
+
+// Injects `_npk_trip: u32 = 0u` preheader + `if (_npk_trip >= max_trips) { break; } _npk_trip += 1u;`
+// into non-canonical bounded loop header `hdr_rel` of function `fi`, preserving ALL
+// structured SPIR-V OpLoopMerge / OpSelectionMerge and `verify_ir_module` invariants!
+func:inject_loop_trip_guard = NIL(
+    NpkShaderIR->:ir, int64:fi, int64:hdr_rel, int32:max_trips, ShaderLimits:lim
+) {
+    SourceSpan:sp = ir.blocks[(ir.funcs[fi].block_start => int64) +% hdr_rel].term_span;
+    int32:trip_name = raw ir_intern_name(ir, "_npk_trip");
+    IrLocalId:trip_loc = relay insert_func_local(ir, fi, IrLocal{
+        name_idx: trip_name, ty: TY_U32, is_immutable: false, span: sp
+    }, lim);
+
+    // Allocate 4 new blocks in function `fi`:
+    //   h_loop  : holds the original TermLoop header & instructions
+    //   b_guard : checks `_npk_trip >= max_trips` -> b_break or b_inc (merge = b_inc)
+    //   b_break : branches directly to the loop's merge block `M`
+    //   b_inc   : increments `_npk_trip += 1u` and branches to original `body_blk`
+    IrBlockId:h_loop  = relay insert_func_block(ir, fi, lim);
+    IrBlockId:b_guard = relay insert_func_block(ir, fi, lim);
+    IrBlockId:b_break = relay insert_func_block(ir, fi, lim);
+    IrBlockId:b_inc   = relay insert_func_block(ir, fi, lim);
+
+    int64:b0 = ir.funcs[fi].block_start => int64;
+    IrBlockId:h_pre = IrBlockId{ id: (b0 +% hdr_rel) =>! int32 };
+    IrBlock:orig = ir.blocks[h_pre.id => int64];
+    IrBlockId:orig_body  = orig.target0;
+    IrBlockId:orig_cont  = orig.target1;
+    IrBlockId:orig_merge = orig.merge_blk;
+
+    // 1. Move original instructions of `h_pre` into `h_loop`.
+    ir.blocks[h_loop.id => int64].inst_head  = orig.inst_head;
+    ir.blocks[h_loop.id => int64].inst_tail  = orig.inst_tail;
+    ir.blocks[h_loop.id => int64].inst_count = orig.inst_count;
+    IrInstId:cur = orig.inst_head;
+    int64:guard = (orig.inst_count => int64) +% 1i64;
+    while ((cur.id >= 0i32) && (guard > 0i64)) decreases guard {
+        guard = guard -% 1i64;
+        ir.insts[cur.id => int64].parent_block = h_loop;
+        cur = ir.insts[cur.id => int64].next_inst;
+    }
+
+    // 2. Set `h_loop` as the structured TermLoop branching to `b_guard`.
+    relay ir_set_term_loop(ir, h_loop, b_guard, orig_cont, orig_merge, true, max_trips, false, sp);
+
+    // 3. Turn `h_pre` into the loop preheader initializing `_npk_trip = 0u` -> `h_loop`.
+    ir.blocks[h_pre.id => int64].inst_head  = NO_IR_INST;
+    ir.blocks[h_pre.id => int64].inst_tail  = NO_IR_INST;
+    ir.blocks[h_pre.id => int64].inst_count = 0i32;
+    ir.blocks[h_pre.id => int64].has_max_trips = false;
+    ir.blocks[h_pre.id => int64].max_trips = 0i32;
+    ir.blocks[h_pre.id => int64].is_canonical_loop = false;
+
+    IrInst:c0_i = raw ir_blank_inst(IrOp.ConstU32, TY_U32, sp);
+    c0_i.imm_u32 = 0u32;
+    IrInstId:c0_id = relay ir_block_append_inst(ir, h_pre, c0_i, lim);
+    IrInst:st0_i = raw ir_blank_inst(IrOp.LocalStore, TY_VOID, sp);
+    st0_i.imm_i32 = trip_loc.id;
+    st0_i.op0 = c0_id;
+    discard(relay ir_block_append_inst(ir, h_pre, st0_i, lim));
+    relay ir_set_term_branch(ir, h_pre, h_loop, sp);
+
+    // 4. Redirect `orig_cont`'s back-edge from `h_pre` to `h_loop`.
+    if (ir.blocks[orig_cont.id => int64].target0.id == h_pre.id) {
+        ir.blocks[orig_cont.id => int64].target0 = h_loop;
+    }
+    if (ir.blocks[orig_cont.id => int64].target1.id == h_pre.id) {
+        ir.blocks[orig_cont.id => int64].target1 = h_loop;
+    }
+
+    // 5. Populate `b_guard`: `t = LocalLoad(_npk_trip); ge = (t >= max_trips); CondBranch(ge, b_break, b_inc, merge=b_inc)`.
+    IrInst:ld_i = raw ir_blank_inst(IrOp.LocalLoad, TY_U32, sp);
+    ld_i.imm_i32 = trip_loc.id;
+    IrInstId:t_id = relay ir_block_append_inst(ir, b_guard, ld_i, lim);
+    IrInst:lim_i = raw ir_blank_inst(IrOp.ConstU32, TY_U32, sp);
+    lim_i.imm_u32 = max_trips =>! uint32;
+    IrInstId:lim_id = relay ir_block_append_inst(ir, b_guard, lim_i, lim);
+    IrInst:ge_i = raw ir_blank_inst(IrOp.Binary, TY_BOOL, sp);
+    ge_i.binary_op = BinaryOp.Ge;
+    ge_i.op0 = t_id;
+    ge_i.op1 = lim_id;
+    IrInstId:ge_id = relay ir_block_append_inst(ir, b_guard, ge_i, lim);
+    relay ir_set_term_cond(ir, b_guard, ge_id, b_break, b_inc, b_inc, sp);
+
+    // 6. Populate `b_break`: `TermBranch(orig_merge)`.
+    relay ir_set_term_branch(ir, b_break, orig_merge, sp);
+
+    // 7. Populate `b_inc`: `_npk_trip = t + 1u; TermBranch(orig_body)`.
+    IrInst:c1_i = raw ir_blank_inst(IrOp.ConstU32, TY_U32, sp);
+    c1_i.imm_u32 = 1u32;
+    IrInstId:c1_id = relay ir_block_append_inst(ir, b_inc, c1_i, lim);
+    IrInst:add_i = raw ir_blank_inst(IrOp.Binary, TY_U32, sp);
+    add_i.binary_op = BinaryOp.Add;
+    add_i.op0 = t_id;
+    add_i.op1 = c1_id;
+    IrInstId:inc_id = relay ir_block_append_inst(ir, b_inc, add_i, lim);
+    IrInst:st1_i = raw ir_blank_inst(IrOp.LocalStore, TY_VOID, sp);
+    st1_i.imm_i32 = trip_loc.id;
+    st1_i.op0 = inc_id;
+    discard(relay ir_block_append_inst(ir, b_inc, st1_i, lim));
+    relay ir_set_term_branch(ir, b_inc, orig_body, sp);
+    pass NIL;
+};
+
+// Executes Pass S2 across the entire module: verifies/recognizes every loop bound,
+// injects `_npk_trip` TDR guards for non-canonical `@max_trips` loops, and checks
+// inter-procedural worst-case `max_total_trips` per entry point.
+pub func:verify_and_guard_loops = LoopSafetyReport(
+    NpkShaderIR->:ir, ShaderLimits:lim, DiagList->:diags
+) {
+    if (!(raw shader_limits_valid(lim))) { fail EShdLimit; }
+    List<uint32>:stage_masks = raw compute_stage_masks(ir);
+
+    LoopSafetyReport:rep = LoopSafetyReport{
+        total_loops: 0i32, canonical_loops: 0i32, guarded_loops: 0i32, max_entry_total_trips: 0i64
+    };
+    bool:had_loop_err = false;
+
+    // Step 1: Validate every loop bound & inject guards for non-canonical bounded loops.
+    int64:fcnt = ir.funcs.count;
+    int64:fi = 0i64;
+    while (fi < fcnt) decreases (fcnt - fi) {
+        bool:is_gui = ((stage_masks[fi] & STAGE_BIT_GUI_FRAGMENT) != 0u32);
+        int64:per_loop_cap = raw loop_per_stage_cap(is_gui, lim);
+
+        // Snapshot existing TermLoop headers in `fi` BEFORE injecting blocks (so we never re-guard!).
+        int64:b0 = ir.funcs[fi].block_start => int64;
+        int64:bn = ir.funcs[fi].block_count => int64;
+        List<int32>:loop_hdrs = raw list_init::<int32>(4i64);
+        int64:rb = 0i64;
+        while (rb < bn) decreases (bn - rb) {
+            if (ir.blocks[b0 +% rb].term_kind == IrTermKind.TermLoop) {
+                drop list_push(@loop_hdrs, rb =>! int32);
+            }
+            rb = rb +% 1i64;
+        }
+
+        int64:li = 0i64;
+        while (li < loop_hdrs.count) decreases (loop_hdrs.count - li) {
+            int64:hrel = loop_hdrs[li] => int64;
+            int64:hb = (ir.funcs[fi].block_start => int64) +% hrel;
+            IrBlock:lblk = ir.blocks[hb];
+            rep.total_loops = rep.total_loops +% 1i32;
+
+            // Check canonical status (either pre-marked by lowerer or recognized on IR)
+            bool:is_canon = lblk.is_canonical_loop;
+            bool:has_bound = lblk.has_max_trips;
+            int64:trips = lblk.max_trips => int64;
+
+            if ((!is_canon) && (!has_bound)) {
+                int64:rec = raw try_recognize_canonical_ir_loop(ir, fi, hrel);
+                if (rec >= 0i64) {
+                    is_canon = true;
+                    has_bound = true;
+                    trips = rec;
+                    if (trips > per_loop_cap) {
+                        drop diag_push(diags, DiagSeverity.Error, DiagCode.EShdLoopBound, lblk.term_span, "canonical loop trip count exceeds stage loop cap");
+                        had_loop_err = true;
+                    } else if (trips > 0i64) {
+                        ir.blocks[hb].is_canonical_loop = true;
+                        ir.blocks[hb].has_max_trips = true;
+                        ir.blocks[hb].max_trips = trips =>! int32;
+                    } else {
+                        ir.blocks[hb].is_canonical_loop = true;
+                        ir.blocks[hb].has_max_trips = false;
+                        ir.blocks[hb].max_trips = 0i32;
+                    }
+                }
+            }
+
+            if (is_canon) {
+                if (has_bound && ((trips <= 0i64) || (trips > per_loop_cap))) {
+                    drop diag_push(diags, DiagSeverity.Error, DiagCode.EShdLoopBound, lblk.term_span, "canonical loop trip count out of stage bounds");
+                    had_loop_err = true;
+                } else {
+                    rep.canonical_loops = rep.canonical_loops +% 1i32;
+                }
+            } else {
+                if ((!has_bound) || (trips <= 0i64)) {
+                    drop diag_push(diags, DiagSeverity.Error, DiagCode.EShdLoopBound, lblk.term_span, "non-canonical loop requires @max_trips(N) with N >= 1 (GPU TDR guard)");
+                    had_loop_err = true;
+                } else if (trips > per_loop_cap) {
+                    drop diag_push(diags, DiagSeverity.Error, DiagCode.EShdLoopBound, lblk.term_span, "@max_trips(N) exceeds stage limit (65536 GPU / 256 @gui_fragment)");
+                    had_loop_err = true;
+                } else {
+                    relay inject_loop_trip_guard(ir, fi, hrel, trips =>! int32, lim);
+                    rep.guarded_loops = rep.guarded_loops +% 1i32;
+                }
+            }
+            li = li +% 1i64;
+        }
+        fi = fi +% 1i64;
+    }
+
+    if (had_loop_err) { fail EShdLoopBound; }
+
+    // Step 2: Compute worst-case total trips per function (inter-procedural, iterative fixed point).
+    // For each function `fi`:
+    //   - For each TermLoop header `H`, find all blocks inside `H`'s body region; multiply `blk_mult[b] *= trips(H)`.
+    //   - Note: `H` itself is NOT inside its own body region, so `blk_mult[H]` is the exact product of loops strictly enclosing `H`!
+    //   - Local loop trips = sum_H (blk_mult[H] * trips(H)).
+    //   - Call trips = sum_{Call(g) in b} (blk_mult[b] * func_trips[g]).
+    List<int64>:local_trips = raw zeros_i64(fcnt, 0i64);
+    List<int32>:call_caller = raw list_init::<int32>(16i64);
+    List<int32>:call_callee = raw list_init::<int32>(16i64);
+    List<int64>:call_mult   = raw list_init::<int64>(16i64);
+
+    fi = 0i64;
+    while (fi < fcnt) decreases (fcnt - fi) {
+        int64:b0 = ir.funcs[fi].block_start => int64;
+        int64:bn = ir.funcs[fi].block_count => int64;
+        List<int64>:blk_mult = raw zeros_i64(bn, 1i64);
+
+        int64:rb = 0i64;
+        while (rb < bn) decreases (bn - rb) {
+            IrBlock:blk = ir.blocks[b0 +% rb];
+            if (blk.term_kind == IrTermKind.TermLoop) {
+                int64:t = is (blk.has_max_trips) : (blk.max_trips => int64) : 0i64;
+                int64:body_rel = (blk.target0.id => int64) -% b0;
+                int64:merge_rel = (blk.merge_blk.id => int64) -% b0;
+                List<int32>:reg = raw mark_region(ir, fi, body_rel, merge_rel);
+                int64:u = 0i64;
+                while (u < bn) decreases (bn - u) {
+                    if ((reg[u] != 0i32) && (u != rb)) {
+                        blk_mult[u] = raw sat_mul_trips(blk_mult[u], t);
+                    }
+                    u = u +% 1i64;
+                }
+            }
+            rb = rb +% 1i64;
+        }
+
+        int64:fn_local = 0i64;
+        rb = 0i64;
+        while (rb < bn) decreases (bn - rb) {
+            IrBlock:blk = ir.blocks[b0 +% rb];
+            if (blk.term_kind == IrTermKind.TermLoop) {
+                int64:t = is (blk.has_max_trips) : (blk.max_trips => int64) : 0i64;
+                fn_local = raw sat_add_trips(fn_local, raw sat_mul_trips(blk_mult[rb], t));
+            }
+            IrInstId:cur = blk.inst_head;
+            int64:guard = (blk.inst_count => int64) +% 1i64;
+            while ((cur.id >= 0i32) && (guard > 0i64)) decreases guard {
+                guard = guard -% 1i64;
+                IrInst:ins = ir.insts[cur.id => int64];
+                if (ins.op == IrOp.Call) {
+                    drop list_push(@call_caller, fi =>! int32);
+                    drop list_push(@call_callee, ins.imm_i32);
+                    drop list_push(@call_mult, blk_mult[rb]);
+                }
+                cur = ins.next_inst;
+            }
+            rb = rb +% 1i64;
+        }
+        local_trips[fi] = fn_local;
+        fi = fi +% 1i64;
+    }
+
+    // Propagate exact total trips across the acyclic call graph (converges in <= fcnt iterations).
+    List<int64>:func_trips = raw zeros_i64(fcnt, 0i64);
+    fi = 0i64;
+    while (fi < fcnt) decreases (fcnt - fi) {
+        func_trips[fi] = local_trips[fi];
+        fi = fi +% 1i64;
+    }
+    int64:iters = fcnt +% 2i64;
+    while (iters > 0i64) decreases iters {
+        iters = iters -% 1i64;
+        bool:changed = false;
+        fi = 0i64;
+        while (fi < fcnt) decreases (fcnt - fi) {
+            int64:acc = local_trips[fi];
+            int64:ci = 0i64;
+            while (ci < call_caller.count) decreases (call_caller.count - ci) {
+                if ((call_caller[ci] => int64) == fi) {
+                    int64:callee = call_callee[ci] => int64;
+                    if ((callee >= 0i64) && (callee < fcnt)) {
+                        acc = raw sat_add_trips(acc, raw sat_mul_trips(call_mult[ci], func_trips[callee]));
+                    }
+                }
+                ci = ci +% 1i64;
+            }
+            if (acc != func_trips[fi]) {
+                func_trips[fi] = acc;
+                changed = true;
+            }
+            fi = fi +% 1i64;
+        }
+        if (!changed) { break; }
+    }
+
+    // Check every entry point against its stage `max_total_trips` budget.
+    int64:ei = 0i64;
+    while (ei < ir.entries.count) decreases (ir.entries.count - ei) {
+        IrEntryPoint:ep = ir.entries[ei];
+        int64:efi = ep.func_id.id => int64;
+        if ((efi >= 0i64) && (efi < fcnt)) {
+            int64:tot = func_trips[efi];
+            if (tot > rep.max_entry_total_trips) { rep.max_entry_total_trips = tot; }
+            int64:budget = raw total_trips_stage_cap(ep.stage == ShaderStage.GuiFragment, lim);
+            if (tot > budget) {
+                drop diag_push(diags, DiagSeverity.Error, DiagCode.EShdLoopBound, ep.span, "entry-point worst-case total loop trips exceed max_total_trips budget");
+                had_loop_err = true;
+            }
+        }
+        ei = ei +% 1i64;
+    }
+
+    if (had_loop_err) { fail EShdLoopBound; }
+    pass rep;
+};
+
+// ===========================================================================
+// Pass S3: W3C WGSL Inter-Procedural Uniformity Lattice Verifier (AT-SHD-08)
+// ===========================================================================
+
+func:any_index_step_nu = bool(
+    NpkShaderIR->:ir, int32:step_start, int32:step_count, List<int32>->:inst_nu
+) never fails {
+    int64:ss = step_start => int64;
+    int64:sc = step_count => int64;
+    int64:k = 0i64;
+    while (k < sc) decreases (sc - k) {
+        IrIndexStep:st = ir.index_steps[ss +% k];
+        if (!st.is_const) {
+            int64:di = st.dyn_idx.id => int64;
+            if ((di >= 0i64) && (di < inst_nu.count) && ((<-inst_nu)[di] != 0i32)) {
+                pass true;
+            }
+        }
+        k = k +% 1i64;
+    }
+    pass false;
+};
+
+func:any_arg_nu = bool(
+    NpkShaderIR->:ir, int32:arg_start, int32:arg_count, List<int32>->:inst_nu
+) never fails {
+    int64:es = arg_start => int64;
+    int64:ec = arg_count => int64;
+    int64:k = 0i64;
+    while (k < ec) decreases (ec - k) {
+        int64:ai = ir.arg_vals[es +% k].id => int64;
+        if ((ai >= 0i64) && (ai < inst_nu.count) && ((<-inst_nu)[ai] != 0i32)) {
+            pass true;
+        }
+        k = k +% 1i64;
+    }
+    pass false;
+};
+
+func:inst_is_nu = bool(IrInstId:iid, List<int32>->:inst_nu) never fails {
+    int64:i = iid.id => int64;
+    if ((i < 0i64) || (i >= inst_nu.count)) { pass false; }
+    pass ((<-inst_nu)[i] != 0i32);
+};
+
+// Returns true iff any block inside structured region `reg` (whose expected merge is `merge_rel`)
+// executes an early exit that bypasses `merge_rel`: TermReturn, TermDiscard, or a branch to a
+// block outside `reg` other than `merge_rel` (e.g. `break`/`continue` to an enclosing loop).
+func:region_has_early_exit = bool(
+    NpkShaderIR->:ir, int64:fi, int64:hdr_rel, int64:merge_rel, List<int32>->:reg
+) never fails {
+    int64:b0 = ir.funcs[fi].block_start => int64;
+    int64:bn = ir.funcs[fi].block_count => int64;
+    int64:u = 0i64;
+    while (u < bn) decreases (bn - u) {
+        if (((<-reg)[u] != 0i32) && (u != hdr_rel)) {
+            IrBlock:blk = ir.blocks[b0 +% u];
+            if ((blk.term_kind == IrTermKind.TermReturn) || (blk.term_kind == IrTermKind.TermDiscard)) {
+                pass true;
+            }
+            if ((blk.term_kind == IrTermKind.TermBranch) || (blk.term_kind == IrTermKind.TermCondBranch)
+                || (blk.term_kind == IrTermKind.TermSwitch)) {
+                int64:t0 = (blk.target0.id => int64) -% b0;
+                if ((t0 >= 0i64) && (t0 < bn) && (t0 != merge_rel) && ((<-reg)[t0] == 0i32)) {
+                    pass true;
+                }
+            }
+            if (blk.term_kind == IrTermKind.TermCondBranch) {
+                int64:t1 = (blk.target1.id => int64) -% b0;
+                if ((t1 >= 0i64) && (t1 < bn) && (t1 != merge_rel) && ((<-reg)[t1] == 0i32)) {
+                    pass true;
+                }
+            }
+            if (blk.term_kind == IrTermKind.TermSwitch) {
+                int64:cs = blk.case_start => int64;
+                int64:cc = blk.case_count => int64;
+                int64:ci = 0i64;
+                while (ci < cc) decreases (cc - ci) {
+                    int64:ct = (ir.switch_cases[cs +% ci].target.id => int64) -% b0;
+                    if ((ct >= 0i64) && (ct < bn) && (ct != merge_rel) && ((<-reg)[ct] == 0i32)) {
+                        pass true;
+                    }
+                    ci = ci +% 1i64;
+                }
+            }
+        }
+        u = u +% 1i64;
+    }
+    pass false;
+};
+
+// Executes Pass S3 across the entire module: builds the inter-procedural control-flow
+// & data-flow uniformity lattice (`0 = Uniform`, `1 = NonUniform`), annotates uniform
+// SSA values with `IR_FLAG_UNIFORM_VALUE`, and rejects any collective/derivative op
+// reachable under NonUniform control flow with `EShdUniformity`.
+pub func:verify_uniformity = UniformityReport(
+    NpkShaderIR->:ir, ShaderLimits:lim, DiagList->:diags
+) {
+    if (!(raw shader_limits_valid(lim))) { fail EShdLimit; }
+
+    int64:fcnt = ir.funcs.count;
+    int64:bcnt = ir.blocks.count;
+    int64:icnt = ir.insts.count;
+    int64:lcnt = ir.locals.count;
+    int64:pcnt = ir.params.count;
+
+    // Lattice arrays (monotonic 0 -> 1)
+    List<int32>:cf_nu       = raw zeros_i32(bcnt, 0i32);
+    List<int32>:loop_iter_nu = raw zeros_i32(bcnt, 0i32); // header becomes NU on iter >= 2 without tainting post-loop merge
+    List<int32>:inst_nu     = raw zeros_i32(icnt, 0i32);
+    List<int32>:local_nu    = raw zeros_i32(lcnt, 0i32);
+    List<int32>:param_nu    = raw zeros_i32(pcnt, 0i32);
+    List<int32>:fn_entry_nu = raw zeros_i32(fcnt, 0i32);
+    List<int32>:fn_ret_nu   = raw zeros_i32(fcnt, 0i32);
+
+    // Seed entry-point parameter uniformity sources per Section 2.2 Pass S3:
+    // ONLY `@builtin(workgroup_id)` and `@builtin(num_workgroups)` are Uniform entry inputs;
+    // every other `@builtin` and every `@location` input is NonUniform!
+    int64:fi = 0i64;
+    while (fi < fcnt) decreases (fcnt - fi) {
+        IrFunc:f = ir.funcs[fi];
+        if (f.is_entry) {
+            int64:ps = f.param_start => int64;
+            int64:pc = f.param_count => int64;
+            int64:k = 0i64;
+            while (k < pc) decreases (pc - k) {
+                IrParam:pm = ir.params[ps +% k];
+                bool:is_uni_src = (pm.builtin != BuiltinKind.None) && (raw builtin_is_uniform_source(pm.builtin));
+                if (!is_uni_src) {
+                    param_nu[ps +% k] = 1i32;
+                }
+                k = k +% 1i64;
+            }
+        }
+        fi = fi +% 1i64;
+    }
+
+    // Monotonic fixed-point iteration over control flow, data flow, locals, and inter-procedural calls.
+    int64:fp_cap = (bcnt +% icnt +% fcnt +% 8i64) * 2i64;
+    while (fp_cap > 0i64) decreases fp_cap {
+        fp_cap = fp_cap -% 1i64;
+        bool:changed = false;
+
+        fi = 0i64;
+        while (fi < fcnt) decreases (fcnt - fi) {
+            IrFunc:f = ir.funcs[fi];
+            int64:b0 = f.block_start => int64;
+            int64:bn = f.block_count => int64;
+
+            // Propagate function-entry NonUniform CF from callers to block 0 of `f`.
+            if ((bn > 0i64) && (fn_entry_nu[fi] != 0i32) && (cf_nu[b0] == 0i32)) {
+                cf_nu[b0] = 1i32;
+                changed = true;
+            }
+
+            // Pre-identify loop continue blocks AND structured merge blocks in `f`.
+            // Merge blocks receive their control-flow uniformity strictly from their owning
+            // structured header's reconvergence rule, not from an arm's closing TermBranch!
+            List<int32>:cont_to_hdr = raw zeros_i32(bn, -1i32);
+            List<int32>:is_merge_blk = raw zeros_i32(bn, 0i32);
+            int64:rb = 0i64;
+            while (rb < bn) decreases (bn - rb) {
+                IrBlock:sb = ir.blocks[b0 +% rb];
+                if (sb.term_kind == IrTermKind.TermLoop) {
+                    int64:crel = (sb.target1.id => int64) -% b0;
+                    if ((crel >= 0i64) && (crel < bn)) { cont_to_hdr[crel] = rb =>! int32; }
+                }
+                rb = rb +% 1i64;
+            }
+            rb = 0i64;
+            while (rb < bn) decreases (bn - rb) {
+                IrBlock:sb = ir.blocks[b0 +% rb];
+                if ((sb.term_kind == IrTermKind.TermLoop) || (sb.term_kind == IrTermKind.TermSwitch)
+                    || ((sb.term_kind == IrTermKind.TermCondBranch) && (cont_to_hdr[rb] < 0i32))) {
+                    int64:mrel = (sb.merge_blk.id => int64) -% b0;
+                    if ((mrel >= 0i64) && (mrel < bn)) { is_merge_blk[mrel] = 1i32; }
+                }
+                rb = rb +% 1i64;
+            }
+
+            // Evaluate instructions and terminators in every block of `f`.
+            rb = 0i64;
+            while (rb < bn) decreases (bn - rb) {
+                int64:bi = b0 +% rb;
+                IrBlock:blk = ir.blocks[bi];
+                bool:b_nu = (cf_nu[bi] != 0i32);
+                bool:b_eff_nu = b_nu || (loop_iter_nu[bi] != 0i32);
+
+                // 1. Data-flow transfer over instructions in `blk`.
+                IrInstId:cur = blk.inst_head;
+                int64:iguard = (blk.inst_count => int64) +% 1i64;
+                while ((cur.id >= 0i32) && (iguard > 0i64)) decreases iguard {
+                    iguard = iguard -% 1i64;
+                    int64:ii = cur.id => int64;
+                    IrInst:ins = ir.insts[ii];
+                    bool:v_nu = false;
+
+                    pick (ins.op) {
+                        (IrOp.ConstBool) { v_nu = false; },
+                        (IrOp.ConstI32)  { v_nu = false; },
+                        (IrOp.ConstU32)  { v_nu = false; },
+                        (IrOp.ConstF32)  { v_nu = false; },
+                        (IrOp.ConstZero) { v_nu = false; },
+                        (IrOp.ArrayLength) { v_nu = false; },
+                        (IrOp.Param) {
+                            int64:pi = (f.param_start => int64) +% (ins.imm_i32 => int64);
+                            if ((pi >= 0i64) && (pi < pcnt) && (param_nu[pi] != 0i32)) { v_nu = true; }
+                        },
+                        (IrOp.LocalLoad) {
+                            int64:li = ins.imm_i32 => int64;
+                            if ((li >= 0i64) && (li < lcnt) && (local_nu[li] != 0i32)) { v_nu = true; }
+                        },
+                        (IrOp.LocalStore) {
+                            int64:li = ins.imm_i32 => int64;
+                            if ((li >= 0i64) && (li < lcnt)) {
+                                if ((b_eff_nu || (raw inst_is_nu(ins.op0, @inst_nu))) && (local_nu[li] == 0i32)) {
+                                    local_nu[li] = 1i32;
+                                    changed = true;
+                                }
+                            }
+                        },
+                        (IrOp.LocalElemStore) {
+                            int64:li = ins.imm_i32 => int64;
+                            if ((li >= 0i64) && (li < lcnt)) {
+                                bool:s_nu = b_eff_nu || (raw inst_is_nu(ins.op0, @inst_nu))
+                                    || (raw any_index_step_nu(ir, ins.extra_start, ins.extra_count, @inst_nu));
+                                if (s_nu && (local_nu[li] == 0i32)) {
+                                    local_nu[li] = 1i32;
+                                    changed = true;
+                                }
+                            }
+                        },
+                        (IrOp.GlobalLoad) {
+                            int64:gi = ins.imm_i32 => int64;
+                            if ((gi >= 0i64) && (gi < ir.globals.count)) {
+                                AddressSpace:gsp = ir.globals[gi].space;
+                                if ((gsp == AddressSpace.StorageReadWrite) || (gsp == AddressSpace.Workgroup)) {
+                                    v_nu = true;
+                                }
+                            }
+                        },
+                        (IrOp.GlobalElemLoad) {
+                            int64:gi = ins.imm_i32 => int64;
+                            if ((gi >= 0i64) && (gi < ir.globals.count)) {
+                                AddressSpace:gsp = ir.globals[gi].space;
+                                if ((gsp == AddressSpace.StorageReadWrite) || (gsp == AddressSpace.Workgroup)) {
+                                    v_nu = true;
+                                }
+                            }
+                            if (raw any_index_step_nu(ir, ins.extra_start, ins.extra_count, @inst_nu)) {
+                                v_nu = true;
+                            }
+                        },
+                        (IrOp.GlobalStore)     { },
+                        (IrOp.GlobalElemStore) { },
+                        (IrOp.AtomicOp)        { v_nu = true; },
+                        (IrOp.FieldExtract)    { v_nu = raw inst_is_nu(ins.op0, @inst_nu); },
+                        (IrOp.ElemExtractConst){ v_nu = raw inst_is_nu(ins.op0, @inst_nu); },
+                        (IrOp.Swizzle)         { v_nu = raw inst_is_nu(ins.op0, @inst_nu); },
+                        (IrOp.Unary)           { v_nu = raw inst_is_nu(ins.op0, @inst_nu); },
+                        (IrOp.Cast)            { v_nu = raw inst_is_nu(ins.op0, @inst_nu); },
+                        (IrOp.ElemExtract)     { v_nu = (raw inst_is_nu(ins.op0, @inst_nu)) || (raw inst_is_nu(ins.op1, @inst_nu)); },
+                        (IrOp.VectorInsert)    { v_nu = (raw inst_is_nu(ins.op0, @inst_nu)) || (raw inst_is_nu(ins.op1, @inst_nu)); },
+                        (IrOp.Binary)          { v_nu = (raw inst_is_nu(ins.op0, @inst_nu)) || (raw inst_is_nu(ins.op1, @inst_nu)); },
+                        (IrOp.Select)          { v_nu = (raw inst_is_nu(ins.op0, @inst_nu)) || (raw inst_is_nu(ins.op1, @inst_nu)) || (raw inst_is_nu(ins.op2, @inst_nu)); },
+                        (IrOp.Construct)       { v_nu = raw any_arg_nu(ir, ins.extra_start, ins.extra_count, @inst_nu); },
+                        (IrOp.Call) {
+                            int64:callee = ins.imm_i32 => int64;
+                            if ((callee >= 0i64) && (callee < fcnt)) {
+                                if (b_eff_nu && (fn_entry_nu[callee] == 0i32)) {
+                                    fn_entry_nu[callee] = 1i32;
+                                    changed = true;
+                                }
+                                int64:cps = ir.funcs[callee].param_start => int64;
+                                int64:es = ins.extra_start => int64;
+                                int64:ec = ins.extra_count => int64;
+                                int64:ak = 0i64;
+                                while (ak < ec) decreases (ec - ak) {
+                                    if ((raw inst_is_nu(ir.arg_vals[es +% ak], @inst_nu)) && (param_nu[cps +% ak] == 0i32)) {
+                                        param_nu[cps +% ak] = 1i32;
+                                        changed = true;
+                                    }
+                                    ak = ak +% 1i64;
+                                }
+                                if (fn_ret_nu[callee] != 0i32) { v_nu = true; }
+                            }
+                        },
+                        (IrOp.BuiltinCall) {
+                            // Quad derivatives vary per invocation even from uniform inputs? No: dpdx(uniform) is 0,
+                            // but conservatively treating derivative results as NonUniform matches WGSL §13.3!
+                            if ((ins.builtin_fn == BuiltinFunc.Dpdx) || (ins.builtin_fn == BuiltinFunc.Dpdy)
+                                || (ins.builtin_fn == BuiltinFunc.Fwidth) || (ins.builtin_fn == BuiltinFunc.DpdxCoarse)
+                                || (ins.builtin_fn == BuiltinFunc.DpdyCoarse) || (ins.builtin_fn == BuiltinFunc.FwidthCoarse)
+                                || (ins.builtin_fn == BuiltinFunc.DpdxFine) || (ins.builtin_fn == BuiltinFunc.DpdyFine)
+                                || (ins.builtin_fn == BuiltinFunc.FwidthFine)) {
+                                v_nu = true;
+                            } else {
+                                v_nu = raw any_arg_nu(ir, ins.extra_start, ins.extra_count, @inst_nu);
+                            }
+                        }
+                    }
+
+                    if (v_nu && (inst_nu[ii] == 0i32)) {
+                        inst_nu[ii] = 1i32;
+                        changed = true;
+                    }
+                    cur = ins.next_inst;
+                }
+
+                // 2. Structured control-flow uniformity propagation on `blk`'s terminator.
+                if (blk.term_kind == IrTermKind.TermReturn) {
+                    if ((b_nu || (raw inst_is_nu(blk.term_val, @inst_nu))) && (fn_ret_nu[fi] == 0i32)) {
+                        fn_ret_nu[fi] = 1i32;
+                        changed = true;
+                    }
+                } else if (blk.term_kind == IrTermKind.TermBranch) {
+                    int64:t0 = blk.target0.id => int64;
+                    int64:t0_rel = t0 -% b0;
+                    if (b_eff_nu && (t0_rel >= 0i64) && (t0_rel < bn)
+                        && (is_merge_blk[t0_rel] == 0i32) && (cf_nu[t0] == 0i32)) {
+                        cf_nu[t0] = 1i32;
+                        changed = true;
+                    }
+                } else if (blk.term_kind == IrTermKind.TermCondBranch) {
+                    bool:cond_nu = raw inst_is_nu(blk.term_val, @inst_nu);
+                    if (cont_to_hdr[rb] >= 0i32) {
+                        // Loop continue latch: if latch cond or block CF is NonUniform, back-edge target
+                        // becomes NonUniform on iter >= 2 (`loop_iter_nu`), tainting the loop body without
+                        // falsely tainting the post-loop merge block when no early return escaped!
+                        if (b_eff_nu || cond_nu) {
+                            int64:hdr_bi = b0 +% (cont_to_hdr[rb] => int64);
+                            if (loop_iter_nu[hdr_bi] == 0i32) {
+                                loop_iter_nu[hdr_bi] = 1i32;
+                                changed = true;
+                            }
+                        }
+                    } else {
+                        // Structured selection (`if` / `else`):
+                        int64:m_rel = (blk.merge_blk.id => int64) -% b0;
+                        int64:t0_rel = (blk.target0.id => int64) -% b0;
+                        int64:t1_rel = (blk.target1.id => int64) -% b0;
+                        if (b_nu || cond_nu) {
+                            // Mark every block strictly inside both arms (stopping at `m_rel` and
+                            // any enclosing loop's merge/continue block so `break`/`continue` does
+                            // not leak into the post-loop merge!) as NonUniform.
+                            List<int32>:sm = raw selection_stop_mask(ir, fi, rb, m_rel);
+                            List<int32>:reg0 = raw mark_region_masked(ir, fi, t0_rel, @sm);
+                            List<int32>:reg1 = raw mark_region_masked(ir, fi, t1_rel, @sm);
+                            List<int32>:reg_both = raw zeros_i32(bn, 0i32);
+                            int64:u = 0i64;
+                            while (u < bn) decreases (bn - u) {
+                                if ((reg0[u] != 0i32) || (reg1[u] != 0i32)) {
+                                    reg_both[u] = 1i32;
+                                    if (cf_nu[b0 +% u] == 0i32) {
+                                        cf_nu[b0 +% u] = 1i32;
+                                        changed = true;
+                                    }
+                                }
+                                u = u +% 1i64;
+                            }
+                            // Merge block `m_rel` reconverges to Uniform ONLY if `b_nu == false` AND
+                            // NO arm has an early exit (`return`/`discard`/`break`/`continue`) bypassing `m_rel`!
+                            if ((m_rel >= 0i64) && (m_rel < bn)) {
+                                bool:merge_nu = b_nu || (raw region_has_early_exit(ir, fi, rb, m_rel, @reg_both));
+                                if (merge_nu && (cf_nu[b0 +% m_rel] == 0i32)) {
+                                    cf_nu[b0 +% m_rel] = 1i32;
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                } else if (blk.term_kind == IrTermKind.TermSwitch) {
+                    bool:sel_nu = raw inst_is_nu(blk.term_val, @inst_nu);
+                    int64:m_rel = (blk.merge_blk.id => int64) -% b0;
+                    if (b_nu || sel_nu) {
+                        List<int32>:sm = raw selection_stop_mask(ir, fi, rb, m_rel);
+                        List<int32>:reg_all = raw zeros_i32(bn, 0i32);
+                        int64:def_rel = (blk.target0.id => int64) -% b0;
+                        List<int32>:rd = raw mark_region_masked(ir, fi, def_rel, @sm);
+                        int64:u = 0i64;
+                        while (u < bn) decreases (bn - u) {
+                            if (rd[u] != 0i32) { reg_all[u] = 1i32; }
+                            u = u +% 1i64;
+                        }
+                        int64:cs = blk.case_start => int64;
+                        int64:cc = blk.case_count => int64;
+                        int64:ci = 0i64;
+                        while (ci < cc) decreases (cc - ci) {
+                            int64:ct_rel = (ir.switch_cases[cs +% ci].target.id => int64) -% b0;
+                            List<int32>:rc = raw mark_region_masked(ir, fi, ct_rel, @sm);
+                            u = 0i64;
+                            while (u < bn) decreases (bn - u) {
+                                if (rc[u] != 0i32) { reg_all[u] = 1i32; }
+                                u = u +% 1i64;
+                            }
+                            ci = ci +% 1i64;
+                        }
+                        u = 0i64;
+                        while (u < bn) decreases (bn - u) {
+                            if ((reg_all[u] != 0i32) && (cf_nu[b0 +% u] == 0i32)) {
+                                cf_nu[b0 +% u] = 1i32;
+                                changed = true;
+                            }
+                            u = u +% 1i64;
+                        }
+                        if ((m_rel >= 0i64) && (m_rel < bn)) {
+                            bool:merge_nu = b_nu || (raw region_has_early_exit(ir, fi, rb, m_rel, @reg_all));
+                            if (merge_nu && (cf_nu[b0 +% m_rel] == 0i32)) {
+                                cf_nu[b0 +% m_rel] = 1i32;
+                                changed = true;
+                            }
+                        }
+                    }
+                } else if (blk.term_kind == IrTermKind.TermLoop) {
+                    int64:body_rel = (blk.target0.id => int64) -% b0;
+                    int64:cont_rel = (blk.target1.id => int64) -% b0;
+                    int64:m_rel = (blk.merge_blk.id => int64) -% b0;
+                    List<int32>:lreg = raw mark_region(ir, fi, body_rel, m_rel);
+                    // Check if any block in the loop body (excluding header `rb` itself) branches
+                    // to `m_rel` (loop break!), `cont_rel`, or escapes the loop under NonUniform CF.
+                    bool:loop_has_nu_break_or_cont = false;
+                    bool:loop_has_nu_return = false;
+                    int64:u = 0i64;
+                    while (u < bn) decreases (bn - u) {
+                        if ((lreg[u] != 0i32) && (u != rb)) {
+                            IrBlock:lb = ir.blocks[b0 +% u];
+                            bool:lu_nu = (cf_nu[b0 +% u] != 0i32);
+                            if ((lb.term_kind == IrTermKind.TermReturn) || (lb.term_kind == IrTermKind.TermDiscard)) {
+                                if (lu_nu) { loop_has_nu_return = true; loop_has_nu_break_or_cont = true; }
+                            } else if (lb.term_kind == IrTermKind.TermBranch) {
+                                int64:t0 = (lb.target0.id => int64) -% b0;
+                                if (lu_nu && (t0 >= 0i64) && (t0 < bn)) {
+                                    if ((t0 == m_rel) || (t0 == cont_rel)) {
+                                        loop_has_nu_break_or_cont = true;
+                                    } else if (lreg[t0] == 0i32) {
+                                        loop_has_nu_return = true;
+                                        loop_has_nu_break_or_cont = true;
+                                    }
+                                }
+                            } else if (lb.term_kind == IrTermKind.TermCondBranch) {
+                                bool:e_nu = lu_nu || (raw inst_is_nu(lb.term_val, @inst_nu));
+                                int64:t0 = (lb.target0.id => int64) -% b0;
+                                int64:t1 = (lb.target1.id => int64) -% b0;
+                                if (e_nu) {
+                                    if ((t0 >= 0i64) && (t0 < bn)) {
+                                        if ((t0 == m_rel) || (t0 == cont_rel)) { loop_has_nu_break_or_cont = true; }
+                                        else if (lreg[t0] == 0i32) { loop_has_nu_return = true; loop_has_nu_break_or_cont = true; }
+                                    }
+                                    if ((t1 >= 0i64) && (t1 < bn)) {
+                                        if ((t1 == m_rel) || (t1 == cont_rel)) { loop_has_nu_break_or_cont = true; }
+                                        else if (lreg[t1] == 0i32) { loop_has_nu_return = true; loop_has_nu_break_or_cont = true; }
+                                    }
+                                }
+                            }
+                        }
+                        u = u +% 1i64;
+                    }
+                    // If the loop header is NonUniform OR any break/continue/latch inside is NonUniform,
+                    // the entire loop body (and header on iterations >= 2 via `loop_iter_nu`) executes
+                    // under NonUniform CF — do NOT set `cf_nu[b0 +% rb]` (loop entry uniformity) so
+                    // post-loop merge `m_rel` reconverges unless `b_nu` or `loop_has_nu_return`!
+                    if (b_eff_nu || loop_has_nu_break_or_cont) {
+                        if (loop_iter_nu[bi] == 0i32) { loop_iter_nu[bi] = 1i32; changed = true; }
+                        u = 0i64;
+                        while (u < bn) decreases (bn - u) {
+                            if ((lreg[u] != 0i32) && (u != rb) && (cf_nu[b0 +% u] == 0i32)) {
+                                cf_nu[b0 +% u] = 1i32;
+                                changed = true;
+                            }
+                            u = u +% 1i64;
+                        }
+                    }
+                    // After the loop (`m_rel`): reconverges unless `b_nu` (loop entry) was NonUniform OR
+                    // a non-uniform `return`/`discard` escaped the loop!
+                    if ((m_rel >= 0i64) && (m_rel < bn)) {
+                        if ((b_nu || loop_has_nu_return) && (cf_nu[b0 +% m_rel] == 0i32)) {
+                            cf_nu[b0 +% m_rel] = 1i32;
+                            changed = true;
+                        }
+                    }
+                }
+                rb = rb +% 1i64;
+            }
+            fi = fi +% 1i64;
+        }
+        if (!changed) { break; }
+    }
+
+    // Final audit pass: annotate IR_FLAG_UNIFORM_VALUE on live instructions and reject
+    // any collective/derivative BuiltinCall reachable under NonUniform control flow!
+    UniformityReport:rep = UniformityReport{
+        checked_collective_ops: 0i32, uniform_insts: 0i32, nonuniform_insts: 0i32
+    };
+    bool:had_uni_err = false;
+
+    fi = 0i64;
+    while (fi < fcnt) decreases (fcnt - fi) {
+        int64:b0 = ir.funcs[fi].block_start => int64;
+        int64:bn = ir.funcs[fi].block_count => int64;
+        int64:rb = 0i64;
+        while (rb < bn) decreases (bn - rb) {
+            int64:bi = b0 +% rb;
+            bool:b_nu = (cf_nu[bi] != 0i32) || (loop_iter_nu[bi] != 0i32);
+            IrInstId:cur = ir.blocks[bi].inst_head;
+            int64:iguard = (ir.blocks[bi].inst_count => int64) +% 1i64;
+            while ((cur.id >= 0i32) && (iguard > 0i64)) decreases iguard {
+                iguard = iguard -% 1i64;
+                int64:ii = cur.id => int64;
+                IrInst:ins = ir.insts[ii];
+                if (inst_nu[ii] == 0i32) {
+                    ir.insts[ii].flags = ins.flags | IR_FLAG_UNIFORM_VALUE;
+                    rep.uniform_insts = rep.uniform_insts +% 1i32;
+                } else {
+                    ir.insts[ii].flags = ins.flags & (~IR_FLAG_UNIFORM_VALUE);
+                    rep.nonuniform_insts = rep.nonuniform_insts +% 1i32;
+                }
+                if ((ins.op == IrOp.BuiltinCall) && (raw builtin_requires_uniform_cf(ins.builtin_fn))) {
+                    rep.checked_collective_ops = rep.checked_collective_ops +% 1i32;
+                    if (!(raw uniformity_builtin_allowed(ins.builtin_fn, b_nu))) {
+                        drop diag_push(diags, DiagSeverity.Error, DiagCode.EShdUniformity, ins.span, "collective/derivative op requires uniform control flow (W3C WGSL uniformity)");
+                        had_uni_err = true;
+                    }
+                }
+                cur = ins.next_inst;
+            }
+            rb = rb +% 1i64;
+        }
+        fi = fi +% 1i64;
+    }
+
+    if (had_uni_err) { fail EShdUniformity; }
+    pass rep;
+};
+
+// --- Combined PORT-SHD-04 Entry Point (Pass S2 + Pass S3) ------------------
+
+// Runs Pass S3 (Uniformity) BEFORE Pass S2 mutates loop CFGs (so injected `_npk_trip`
+// loop guards don't introduce false non-uniform exits, AND uniformity sees the user's
+// true loop control flow!), then runs Pass S2 (Loop bounds, TDR guard injection & budget).
+//Wait: verify both orderings!
+// Running Pass S3 BEFORE Pass S2 guarantees:
+//   - Any uniform canonical or `@max_trips` loop stays Uniform for barriers/derivatives
+//     (and `_npk_trip` is strictly uniform anyway: init 0u, inc +1u, cmp max_trips!).
+//   - Even better: running Pass S2 then Pass S3 ALSO works because `_npk_trip` is Uniform!
+//   We run Pass S2 first, then Pass S3 on the post-S2 IR so Pass S3 ALSO proves the
+//   S2-guarded IR uniform and annotates all newly-injected guard instructions!
+pub func:verify_uniformity_and_loops = PassS2S3Report(
+    NpkShaderIR->:ir, ShaderLimits:lim, DiagList->:diags
+) {
+    LoopSafetyReport:lr = relay verify_and_guard_loops(ir, lim, diags);
+    UniformityReport:ur = relay verify_uniformity(ir, lim, diags);
+    pass PassS2S3Report{ loops: lr, uniformity: ur };
+};

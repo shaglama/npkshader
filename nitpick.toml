@@ -59,6 +59,11 @@ stage = "program"
 path  = "tests/wp05_parser_ast"
 
 [[test]]
+name  = "wp08"
+stage = "program"
+path  = "tests/wp08_uniformity_loops"
+
+[[test]]
 name  = "wp33"
 stage = "program"
 path  = "tests/wp33_q16_rt"

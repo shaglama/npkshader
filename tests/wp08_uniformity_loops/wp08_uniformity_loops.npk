@@ -1,0 +1,708 @@
+// WP-SHD-08 (PORT-SHD-04, AT-SHD-07 & AT-SHD-08): Tests Pass S2 (canonical-loop
+// recognition, `@max_trips` TDR guard injection preserving `verify_ir_module`, multi-func
+// local/block shifting, inter-procedural `max_total_trips` budget) and Pass S3 (W3C WGSL
+// inter-procedural control-flow & data-flow uniformity lattice, structured reconvergence,
+// early-exit taint, local-variable taint, and collective/derivative op rejection).
+mod:wp08_uniformity_loops;
+
+use "../../src/sema_safety/uniformity_loops.npk".*;
+
+// --- Helpers for Building Valid Structured NpkShaderIR Fixtures ------------
+
+func:emit_cu32 = IrInstId(NpkShaderIR->:ir, IrBlockId:b, uint32:v, ShaderLimits:lim) {
+    IrInst:i = raw ir_blank_inst(IrOp.ConstU32, TY_U32, NO_SPAN);
+    i.imm_u32 = v;
+    pass relay ir_block_append_inst(ir, b, i, lim);
+};
+
+func:emit_ci32 = IrInstId(NpkShaderIR->:ir, IrBlockId:b, int32:v, ShaderLimits:lim) {
+    IrInst:i = raw ir_blank_inst(IrOp.ConstI32, TY_I32, NO_SPAN);
+    i.imm_i32 = v;
+    pass relay ir_block_append_inst(ir, b, i, lim);
+};
+
+func:emit_cf32 = IrInstId(NpkShaderIR->:ir, IrBlockId:b, uint32:bits, ShaderLimits:lim) {
+    IrInst:i = raw ir_blank_inst(IrOp.ConstF32, TY_F32, NO_SPAN);
+    i.imm_u32 = bits;
+    pass relay ir_block_append_inst(ir, b, i, lim);
+};
+
+func:emit_cbool = IrInstId(NpkShaderIR->:ir, IrBlockId:b, bool:v, ShaderLimits:lim) {
+    IrInst:i = raw ir_blank_inst(IrOp.ConstBool, TY_BOOL, NO_SPAN);
+    i.imm_i32 = is (v) : 1i32 : 0i32;
+    pass relay ir_block_append_inst(ir, b, i, lim);
+};
+
+func:emit_bin = IrInstId(
+    NpkShaderIR->:ir, IrBlockId:b, BinaryOp:op, ShaderTypeId:ty,
+    IrInstId:a, IrInstId:c, ShaderLimits:lim
+) {
+    IrInst:i = raw ir_blank_inst(IrOp.Binary, ty, NO_SPAN);
+    i.binary_op = op; i.op0 = a; i.op1 = c;
+    pass relay ir_block_append_inst(ir, b, i, lim);
+};
+
+func:emit_loc_load = IrInstId(
+    NpkShaderIR->:ir, IrBlockId:b, IrLocalId:loc, ShaderTypeId:ty, ShaderLimits:lim
+) {
+    IrInst:i = raw ir_blank_inst(IrOp.LocalLoad, ty, NO_SPAN);
+    i.imm_i32 = loc.id;
+    pass relay ir_block_append_inst(ir, b, i, lim);
+};
+
+func:emit_loc_store = IrInstId(
+    NpkShaderIR->:ir, IrBlockId:b, IrLocalId:loc, IrInstId:val, ShaderLimits:lim
+) {
+    IrInst:i = raw ir_blank_inst(IrOp.LocalStore, TY_VOID, NO_SPAN);
+    i.imm_i32 = loc.id; i.op0 = val;
+    pass relay ir_block_append_inst(ir, b, i, lim);
+};
+
+func:emit_builtin_1 = IrInstId(
+    NpkShaderIR->:ir, IrBlockId:b, BuiltinFunc:bf, ShaderTypeId:ty, IrInstId:arg, ShaderLimits:lim
+) {
+    IrInstId[1]:av = [arg];
+    int32:es = relay ir_append_args(ir, av[0i64...1i64], lim);
+    IrInst:i = raw ir_blank_inst(IrOp.BuiltinCall, ty, NO_SPAN);
+    i.builtin_fn = bf; i.extra_start = es; i.extra_count = 1i32;
+    pass relay ir_block_append_inst(ir, b, i, lim);
+};
+
+func:emit_builtin_0 = IrInstId(
+    NpkShaderIR->:ir, IrBlockId:b, BuiltinFunc:bf, ShaderTypeId:ty, ShaderLimits:lim
+) {
+    IrInst:i = raw ir_blank_inst(IrOp.BuiltinCall, ty, NO_SPAN);
+    i.builtin_fn = bf; i.extra_start = 0i32; i.extra_count = 0i32;
+    pass relay ir_block_append_inst(ir, b, i, lim);
+};
+
+// --- Test 1: Canonical Loop Trip-Count Calculator (all 10 cases + wraparound) ---
+
+func:test_canonical_trip_calc = int32() never fails {
+    // Signed i32 ascending
+    if ((raw calc_canonical_loop_trips(false, 0i64, 10i64, BinaryOp.Lt, true, 1i64)) != 10i64) { pass 1i32; }
+    if ((raw calc_canonical_loop_trips(false, 0i64, 10i64, BinaryOp.Lt, true, 3i64)) != 4i64)  { pass 2i32; }
+    if ((raw calc_canonical_loop_trips(false, 0i64, 10i64, BinaryOp.Le, true, 2i64)) != 6i64)  { pass 3i32; }
+    if ((raw calc_canonical_loop_trips(false, 0i64, 10i64, BinaryOp.Ne, true, 2i64)) != 5i64)  { pass 4i32; }
+    if ((raw calc_canonical_loop_trips(false, 0i64, 10i64, BinaryOp.Ne, true, 3i64)) != -1i64) { pass 5i32; } // not divisible!
+    if ((raw calc_canonical_loop_trips(false, 10i64, 5i64, BinaryOp.Lt, true, 1i64)) != 0i64)  { pass 6i32; } // 0 trips
+    // Signed i32 descending
+    if ((raw calc_canonical_loop_trips(false, 10i64, 0i64, BinaryOp.Gt, false, 1i64)) != 10i64) { pass 7i32; }
+    if ((raw calc_canonical_loop_trips(false, 10i64, 0i64, BinaryOp.Ge, false, 2i64)) != 6i64)  { pass 8i32; }
+    if ((raw calc_canonical_loop_trips(false, 10i64, 0i64, BinaryOp.Ne, false, 5i64)) != 2i64)  { pass 9i32; }
+    if ((raw calc_canonical_loop_trips(false, 10i64, 0i64, BinaryOp.Ne, false, 3i64)) != -1i64) { pass 10i32; }
+    // Wrong direction / step <= 0
+    if ((raw calc_canonical_loop_trips(false, 0i64, 10i64, BinaryOp.Gt, true, 1i64)) != -1i64)  { pass 11i32; }
+    if ((raw calc_canonical_loop_trips(false, 0i64, 10i64, BinaryOp.Lt, true, 0i64)) != -1i64)  { pass 12i32; }
+    // Wraparound infinite-loop traps (all four relations: Lt, Le, Gt, Ge)!
+    if ((raw calc_canonical_loop_trips(true, 10i64, 0i64, BinaryOp.Ge, false, 1i64)) != -1i64)          { pass 13i32; } // u32 i>=0; i-- wraps!
+    if ((raw calc_canonical_loop_trips(true, 4294967290i64, 4294967295i64, BinaryOp.Le, true, 1i64)) != -1i64) { pass 14i32; } // u32 i<=UINT_MAX wraps!
+    if ((raw calc_canonical_loop_trips(false, 2147483640i64, 2147483647i64, BinaryOp.Le, true, 1i64)) != -1i64) { pass 15i32; } // i32 i<=INT_MAX wraps!
+    if ((raw calc_canonical_loop_trips(true, 10i64, 0i64, BinaryOp.Gt, false, 3i64)) != -1i64)          { pass 16i32; } // u32 i=10; i>0; i-=3 underflows (1u-3u)!
+    if ((raw calc_canonical_loop_trips(true, 4294967290i64, 4294967295i64, BinaryOp.Lt, true, 10i64)) != -1i64) { pass 17i32; } // u32 i<UINT_MAX; i+=10 wraps!
+    // Valid u32 descending `i > 0u; i--` -> stops at 0 without underflow!
+    if ((raw calc_canonical_loop_trips(true, 10i64, 0i64, BinaryOp.Gt, false, 1i64)) != 10i64) { pass 18i32; }
+    pass 0i32;
+};
+
+// --- Test 2: IR Canonical Loop Recognition vs Mutated Induction Variable ---
+
+func:build_ir_for_loop = NpkShaderIR(bool:mutate_iv_in_body, ShaderLimits:lim) {
+    NpkShaderIR:ir = raw ir_module_init();
+    int32:fn_nm = raw ir_intern_name(@ir, "cs_canon");
+    IrFuncId:fid = relay ir_add_func(@ir, fn_nm, TY_VOID, NO_SPAN, lim);
+    IrLocalId:iv = relay ir_func_add_local(@ir, fid, IrLocal{
+        name_idx: raw ir_intern_name(@ir, "i"), ty: TY_U32, is_immutable: false, span: NO_SPAN
+    }, lim);
+
+    IrBlockId:b_entry = relay ir_func_add_block(@ir, fid, lim);
+    IrBlockId:b_hdr   = relay ir_func_add_block(@ir, fid, lim);
+    IrBlockId:b_cond  = relay ir_func_add_block(@ir, fid, lim);
+    IrBlockId:b_body  = relay ir_func_add_block(@ir, fid, lim);
+    IrBlockId:b_cont  = relay ir_func_add_block(@ir, fid, lim);
+    IrBlockId:b_merge = relay ir_func_add_block(@ir, fid, lim);
+
+    // entry: i = 0u; goto hdr
+    IrInstId:c0 = relay emit_cu32(@ir, b_entry, 0u32, lim);
+    discard(relay emit_loc_store(@ir, b_entry, iv, c0, lim));
+    relay ir_set_term_branch(@ir, b_entry, b_hdr, NO_SPAN);
+
+    // hdr: TermLoop(body=b_cond, cont=b_cont, merge=b_merge) — NOT pre-marked canonical!
+    relay ir_set_term_loop(@ir, b_hdr, b_cond, b_cont, b_merge, false, 0i32, false, NO_SPAN);
+
+    // b_cond: if (i < 16u) goto b_body else b_merge (merge = b_body? No, structured: if !(i < 16u) break -> b_break/b_body, or CondBranch(i < 16u, b_body, b_merge, merge=b_body))
+    // Wait: for verify_ir_module, b_cond's merge_blk must be unique and dominated by b_cond -> use b_body as merge_blk? No, b_merge is owned by b_hdr!
+    // Use b_cond -> CondBranch(lt, b_body, b_merge, merge=b_body) where b_body is unique merge!
+    IrInstId:li = relay emit_loc_load(@ir, b_cond, iv, TY_U32, lim);
+    IrInstId:c16 = relay emit_cu32(@ir, b_cond, 16u32, lim);
+    IrInstId:lt = relay emit_bin(@ir, b_cond, BinaryOp.Lt, TY_BOOL, li, c16, lim);
+    relay ir_set_term_cond(@ir, b_cond, lt, b_body, b_merge, b_body, NO_SPAN);
+
+    // b_body: optionally corrupt `i = 0u;` inside body -> breaks canonicality!
+    if (mutate_iv_in_body) {
+        IrInstId:cz = relay emit_cu32(@ir, b_body, 0u32, lim);
+        discard(relay emit_loc_store(@ir, b_body, iv, cz, lim));
+    }
+    relay ir_set_term_branch(@ir, b_body, b_cont, NO_SPAN);
+
+    // b_cont: i = i + 2u; goto b_hdr
+    IrInstId:li2 = relay emit_loc_load(@ir, b_cont, iv, TY_U32, lim);
+    IrInstId:c2 = relay emit_cu32(@ir, b_cont, 2u32, lim);
+    IrInstId:nxt = relay emit_bin(@ir, b_cont, BinaryOp.Add, TY_U32, li2, c2, lim);
+    discard(relay emit_loc_store(@ir, b_cont, iv, nxt, lim));
+    relay ir_set_term_branch(@ir, b_cont, b_hdr, NO_SPAN);
+
+    // b_merge: return
+    relay ir_set_term_return(@ir, b_merge, NO_IR_INST, NO_SPAN);
+
+    relay ir_add_entry_point(@ir, IrEntryPoint{
+        func_id: fid, stage: ShaderStage.Compute, name_idx: fn_nm,
+        wg_x: 1u32, wg_y: 1u32, wg_z: 1u32, gui_params_global: NO_IR_GLOBAL, span: NO_SPAN
+    }, lim);
+    pass ir;
+};
+
+func:test_pass_s2_loops_and_guard_injection = int32() {
+    ShaderLimits:lim = SHADER_DEFAULT_LIMITS;
+
+    // 2a. Canonical loop recognized directly on IR -> 8 trips (0..16 step 2), 0 guards injected, verify_ir_module passes!
+    NpkShaderIR:ir_c = relay build_ir_for_loop(false, lim);
+    relay verify_ir_module(@ir_c, lim);
+    DiagList:dlc = raw diag_list_new(64i64);
+    PassS2S3Report:rc = relay verify_uniformity_and_loops(@ir_c, lim, @dlc);
+    relay verify_ir_module(@ir_c, lim);
+    if ((rc.loops.canonical_loops != 1i32) || (rc.loops.guarded_loops != 0i32)
+        || (rc.loops.max_entry_total_trips != 8i64)) { pass 20i32; }
+
+    // 2b. Mutated IV in body -> NOT canonical -> fails EShdLoopBound!
+    NpkShaderIR:ir_bad = relay build_ir_for_loop(true, lim);
+    relay verify_ir_module(@ir_bad, lim);
+    DiagList:dlb = raw diag_list_new(64i64);
+    Result<PassS2S3Report>:rb = verify_uniformity_and_loops(@ir_bad, lim, @dlb);
+    if ((!rb.is_error) || (dlb.items.count <= 0i64) || (dlb.items[0i64].code != DiagCode.EShdLoopBound)) { pass 21i32; }
+
+    // 2c. Multi-function module where fn0 (NOT last function!) has a `@max_trips(64)` infinite loop
+    //     and fn1 has its own locals & blocks -> Pass S2 injects `_npk_trip` & 4 blocks into fn0,
+    //     shifts fn1's local_start/block_start, and `verify_ir_module` passes 100%!
+    NpkShaderIR:ir_g = raw ir_module_init();
+    int32:nm0 = raw ir_intern_name(@ir_g, "helper_loop");
+    IrFuncId:f0 = relay ir_add_func(@ir_g, nm0, TY_U32, NO_SPAN, lim);
+    IrLocalId:cnt_loc = relay ir_func_add_local(@ir_g, f0, IrLocal{
+        name_idx: raw ir_intern_name(@ir_g, "cnt"), ty: TY_U32, is_immutable: false, span: NO_SPAN
+    }, lim);
+    IrBlockId:f0_e = relay ir_func_add_block(@ir_g, f0, lim);
+    IrBlockId:f0_h = relay ir_func_add_block(@ir_g, f0, lim);
+    IrBlockId:f0_b = relay ir_func_add_block(@ir_g, f0, lim);
+    IrBlockId:f0_c = relay ir_func_add_block(@ir_g, f0, lim);
+    IrBlockId:f0_m = relay ir_func_add_block(@ir_g, f0, lim);
+    IrInstId:z0 = relay emit_cu32(@ir_g, f0_e, 0u32, lim);
+    discard(relay emit_loc_store(@ir_g, f0_e, cnt_loc, z0, lim));
+    relay ir_set_term_branch(@ir_g, f0_e, f0_h, NO_SPAN);
+    relay ir_set_term_loop(@ir_g, f0_h, f0_b, f0_c, f0_m, true, 64i32, false, NO_SPAN);
+    IrInstId:cv = relay emit_loc_load(@ir_g, f0_b, cnt_loc, TY_U32, lim);
+    IrInstId:c1 = relay emit_cu32(@ir_g, f0_b, 1u32, lim);
+    IrInstId:cv1 = relay emit_bin(@ir_g, f0_b, BinaryOp.Add, TY_U32, cv, c1, lim);
+    discard(relay emit_loc_store(@ir_g, f0_b, cnt_loc, cv1, lim));
+    relay ir_set_term_branch(@ir_g, f0_b, f0_c, NO_SPAN);
+    relay ir_set_term_branch(@ir_g, f0_c, f0_h, NO_SPAN);
+    IrInstId:rv = relay emit_loc_load(@ir_g, f0_m, cnt_loc, TY_U32, lim);
+    relay ir_set_term_return(@ir_g, f0_m, rv, NO_SPAN);
+
+    // Second function `cs_entry` (after `f0` in arena!) calls `f0` inside an outer `@max_trips(10)` loop
+    int32:nm1 = raw ir_intern_name(@ir_g, "cs_entry");
+    IrFuncId:f1 = relay ir_add_func(@ir_g, nm1, TY_VOID, NO_SPAN, lim);
+    IrLocalId:f1_loc = relay ir_func_add_local(@ir_g, f1, IrLocal{
+        name_idx: raw ir_intern_name(@ir_g, "acc"), ty: TY_U32, is_immutable: false, span: NO_SPAN
+    }, lim);
+    IrBlockId:f1_e = relay ir_func_add_block(@ir_g, f1, lim);
+    IrBlockId:f1_h = relay ir_func_add_block(@ir_g, f1, lim);
+    IrBlockId:f1_b = relay ir_func_add_block(@ir_g, f1, lim);
+    IrBlockId:f1_c = relay ir_func_add_block(@ir_g, f1, lim);
+    IrBlockId:f1_m = relay ir_func_add_block(@ir_g, f1, lim);
+    IrInstId:fz0 = relay emit_cu32(@ir_g, f1_e, 0u32, lim);
+    discard(relay emit_loc_store(@ir_g, f1_e, f1_loc, fz0, lim));
+    relay ir_set_term_branch(@ir_g, f1_e, f1_h, NO_SPAN);
+    relay ir_set_term_loop(@ir_g, f1_h, f1_b, f1_c, f1_m, true, 10i32, false, NO_SPAN);
+    IrInst:call_i = raw ir_blank_inst(IrOp.Call, TY_U32, NO_SPAN);
+    call_i.imm_i32 = f0.id; call_i.extra_start = 0i32; call_i.extra_count = 0i32;
+    IrInstId:call_r = relay ir_block_append_inst(@ir_g, f1_b, call_i, lim);
+    discard(relay emit_loc_store(@ir_g, f1_b, f1_loc, call_r, lim));
+    relay ir_set_term_branch(@ir_g, f1_b, f1_c, NO_SPAN);
+    relay ir_set_term_branch(@ir_g, f1_c, f1_h, NO_SPAN);
+    relay ir_set_term_return(@ir_g, f1_m, NO_IR_INST, NO_SPAN);
+    relay ir_add_entry_point(@ir_g, IrEntryPoint{
+        func_id: f1, stage: ShaderStage.Compute, name_idx: nm1,
+        wg_x: 1u32, wg_y: 1u32, wg_z: 1u32, gui_params_global: NO_IR_GLOBAL, span: NO_SPAN
+    }, lim);
+
+    relay verify_ir_module(@ir_g, lim);
+    DiagList:dlg = raw diag_list_new(64i64);
+    PassS2S3Report:rg = relay verify_uniformity_and_loops(@ir_g, lim, @dlg);
+    relay verify_ir_module(@ir_g, lim);
+    // Total trips for cs_entry: outer 10 + 10 * 64 = 650; 2 guarded loops injected!
+    if ((rg.loops.guarded_loops != 2i32) || (rg.loops.max_entry_total_trips != 650i64)) { pass 22i32; }
+    // Verify fn0 gained 1 local (`_npk_trip`) and 4 blocks (9 total) and fn1 shifted cleanly!
+    if ((ir_g.funcs[0i64].local_count != 2i32) || (ir_g.funcs[0i64].block_count != 9i32)) { pass 23i32; }
+    if ((ir_g.funcs[1i64].local_start != 2i32) || (ir_g.funcs[1i64].block_start != 9i32)) { pass 24i32; }
+    pass 0i32;
+};
+
+// --- Test 3: Stage Loop Caps & Inter-Procedural `max_total_trips` Budget ---
+
+func:test_total_trips_budgets = int32() {
+    ShaderLimits:lim = SHADER_DEFAULT_LIMITS;
+
+    // 3a. @gui_fragment loop 16 calling helper with loop 64 -> 16 + 16*64 = 1040 > 1024 -> FAIL EShdLoopBound!
+    //     vs loop 16 calling helper with loop 63 -> 16 + 16*63 = 1024 <= 1024 -> PASS!
+    int32:inner_try = 64i32;
+    while (inner_try >= 63i32) decreases (inner_try -% 62i32) {
+        NpkShaderIR:ir = raw ir_module_init();
+        IrFuncId:fh = relay ir_add_func(@ir, raw ir_intern_name(@ir, "sub_loop"), TY_VOID, NO_SPAN, lim);
+        IrBlockId:he = relay ir_func_add_block(@ir, fh, lim);
+        IrBlockId:hh = relay ir_func_add_block(@ir, fh, lim);
+        IrBlockId:hb = relay ir_func_add_block(@ir, fh, lim);
+        IrBlockId:hc = relay ir_func_add_block(@ir, fh, lim);
+        IrBlockId:hm = relay ir_func_add_block(@ir, fh, lim);
+        relay ir_set_term_branch(@ir, he, hh, NO_SPAN);
+        relay ir_set_term_loop(@ir, hh, hb, hc, hm, true, inner_try, true, NO_SPAN);
+        relay ir_set_term_branch(@ir, hb, hc, NO_SPAN);
+        relay ir_set_term_branch(@ir, hc, hh, NO_SPAN);
+        relay ir_set_term_return(@ir, hm, NO_IR_INST, NO_SPAN);
+
+        int32:enm = raw ir_intern_name(@ir, "ui_frag");
+        IrFuncId:fe = relay ir_add_func(@ir, enm, TY_VEC4_F32, NO_SPAN, lim);
+        IrBlockId:ee = relay ir_func_add_block(@ir, fe, lim);
+        IrBlockId:eh = relay ir_func_add_block(@ir, fe, lim);
+        IrBlockId:eb = relay ir_func_add_block(@ir, fe, lim);
+        IrBlockId:ec = relay ir_func_add_block(@ir, fe, lim);
+        IrBlockId:em = relay ir_func_add_block(@ir, fe, lim);
+        relay ir_set_term_branch(@ir, ee, eh, NO_SPAN);
+        relay ir_set_term_loop(@ir, eh, eb, ec, em, true, 16i32, true, NO_SPAN);
+        IrInst:ci = raw ir_blank_inst(IrOp.Call, TY_VOID, NO_SPAN);
+        ci.imm_i32 = fh.id; ci.extra_start = 0i32; ci.extra_count = 0i32;
+        discard(relay ir_block_append_inst(@ir, eb, ci, lim));
+        relay ir_set_term_branch(@ir, eb, ec, NO_SPAN);
+        relay ir_set_term_branch(@ir, ec, eh, NO_SPAN);
+        IrInstId:zv = relay ir_block_append_inst(@ir, em, raw ir_blank_inst(IrOp.ConstZero, TY_VEC4_F32, NO_SPAN), lim);
+        relay ir_set_term_return(@ir, em, zv, NO_SPAN);
+        relay ir_add_entry_point(@ir, IrEntryPoint{
+            func_id: fe, stage: ShaderStage.GuiFragment, name_idx: enm,
+            wg_x: 1u32, wg_y: 1u32, wg_z: 1u32, gui_params_global: NO_IR_GLOBAL, span: NO_SPAN
+        }, lim);
+
+        relay verify_ir_module(@ir, lim);
+        DiagList:dl = raw diag_list_new(64i64);
+        Result<PassS2S3Report>:r = verify_uniformity_and_loops(@ir, lim, @dl);
+        if (inner_try == 64i32) {
+            if ((!r.is_error) || (dl.items.count <= 0i64) || (dl.items[0i64].code != DiagCode.EShdLoopBound)) { pass 30i32; }
+        } else {
+            if (r.is_error) { pass 31i32; }
+            if (r.value.loops.max_entry_total_trips != 1024i64) { pass 31i32; }
+        }
+        inner_try = inner_try -% 1i32;
+    }
+
+    // 3b. @compute 3-deep nested 256 x 256 x 256 -> 16,843,008 > 16,777,216 -> FAIL EShdLoopBound!
+    NpkShaderIR:ir3 = raw ir_module_init();
+    int32:nm3 = raw ir_intern_name(@ir3, "cs_cube");
+    IrFuncId:f3 = relay ir_add_func(@ir3, nm3, TY_VOID, NO_SPAN, lim);
+    IrBlockId:e0 = relay ir_func_add_block(@ir3, f3, lim);
+    IrBlockId:h1 = relay ir_func_add_block(@ir3, f3, lim);
+    IrBlockId:h2 = relay ir_func_add_block(@ir3, f3, lim);
+    IrBlockId:h3 = relay ir_func_add_block(@ir3, f3, lim);
+    IrBlockId:b3 = relay ir_func_add_block(@ir3, f3, lim);
+    IrBlockId:c3 = relay ir_func_add_block(@ir3, f3, lim);
+    IrBlockId:m3 = relay ir_func_add_block(@ir3, f3, lim);
+    IrBlockId:c2 = relay ir_func_add_block(@ir3, f3, lim);
+    IrBlockId:m2 = relay ir_func_add_block(@ir3, f3, lim);
+    IrBlockId:c1 = relay ir_func_add_block(@ir3, f3, lim);
+    IrBlockId:m1 = relay ir_func_add_block(@ir3, f3, lim);
+
+    relay ir_set_term_branch(@ir3, e0, h1, NO_SPAN);
+    relay ir_set_term_loop(@ir3, h1, h2, c1, m1, true, 256i32, true, NO_SPAN);
+    relay ir_set_term_loop(@ir3, h2, h3, c2, m2, true, 256i32, true, NO_SPAN);
+    relay ir_set_term_loop(@ir3, h3, b3, c3, m3, true, 256i32, true, NO_SPAN);
+    relay ir_set_term_branch(@ir3, b3, c3, NO_SPAN);
+    relay ir_set_term_branch(@ir3, c3, h3, NO_SPAN);
+    relay ir_set_term_branch(@ir3, m3, c2, NO_SPAN);
+    relay ir_set_term_branch(@ir3, c2, h2, NO_SPAN);
+    relay ir_set_term_branch(@ir3, m2, c1, NO_SPAN);
+    relay ir_set_term_branch(@ir3, c1, h1, NO_SPAN);
+    relay ir_set_term_return(@ir3, m1, NO_IR_INST, NO_SPAN);
+    relay ir_add_entry_point(@ir3, IrEntryPoint{
+        func_id: f3, stage: ShaderStage.Compute, name_idx: nm3,
+        wg_x: 1u32, wg_y: 1u32, wg_z: 1u32, gui_params_global: NO_IR_GLOBAL, span: NO_SPAN
+    }, lim);
+    relay verify_ir_module(@ir3, lim);
+    DiagList:dl3 = raw diag_list_new(64i64);
+    Result<PassS2S3Report>:r3 = verify_uniformity_and_loops(@ir3, lim, @dl3);
+    if ((!r3.is_error) || (dl3.items.count <= 0i64) || (dl3.items[0i64].code != DiagCode.EShdLoopBound)) { pass 32i32; }
+    pass 0i32;
+};
+
+// --- Test 4: Pass S3 Uniformity Lattice (AT-SHD-08) ------------------------
+
+// Builds a fragment/compute shader with a collective op (`bf`) placed inside:
+//   mode 0: divergent `if (loc_param > 0)` (must FAIL)
+//   mode 1: uniform `if (wg_id.x > 0u)` (must PASS)
+//   mode 2: merge block after divergent `if/else` with NO early return (must PASS: reconverges!)
+//   mode 3: merge block after divergent `if` WITH early `return` (must FAIL!)
+//   mode 4: divergent `switch (loc_i32)` case (must FAIL)
+//   mode 5: divergent `@max_trips(8) while (loc_i32 > 0)` body (must FAIL)
+//   mode 6: merge block AFTER divergent `@max_trips(8) while` with NO early return (must PASS: reconverges!)
+func:run_uniformity_case = bool(BuiltinFunc:bf, int32:mode, ShaderLimits:lim) {
+    NpkShaderIR:ir = raw ir_module_init();
+    bool:is_barrier = (bf == BuiltinFunc.WorkgroupBarrier) || (bf == BuiltinFunc.StorageBarrier);
+    ShaderStage:stg = is (is_barrier) : ShaderStage.Compute : ShaderStage.Fragment;
+    int32:fn_nm = raw ir_intern_name(@ir, "entry_uni");
+    IrFuncId:fid = relay ir_add_func(@ir, fn_nm, TY_VOID, NO_SPAN, lim);
+
+    // Param 0: NonUniform (`@location(0) i32` or `@builtin(local_invocation_index) u32`)
+    // Param 1: Uniform (`@builtin(workgroup_id) vec3<u32>`)
+    discard(relay ir_func_add_param(@ir, fid, IrParam{
+        name_idx: raw ir_intern_name(@ir, "nu_in"), ty: TY_I32,
+        has_location: (!is_barrier), location: 0i32,
+        builtin: is (is_barrier) : BuiltinKind.LocalInvocationIndex : BuiltinKind.None,
+        interp: InterpMode.Flat, has_blend_src: false, blend_src: 0i32, span: NO_SPAN
+    }, lim));
+    discard(relay ir_func_add_param(@ir, fid, IrParam{
+        name_idx: raw ir_intern_name(@ir, "uni_wg"), ty: TY_VEC3_U32,
+        has_location: false, location: 0i32, builtin: BuiltinKind.WorkgroupId,
+        interp: InterpMode.Flat, has_blend_src: false, blend_src: 0i32, span: NO_SPAN
+    }, lim));
+
+    IrBlockId:b_ent = relay ir_func_add_block(@ir, fid, lim);
+    IrInst:p0_i = raw ir_blank_inst(IrOp.Param, TY_I32, NO_SPAN); p0_i.imm_i32 = 0i32;
+    IrInstId:p0 = relay ir_block_append_inst(@ir, b_ent, p0_i, lim);
+    IrInst:p1_i = raw ir_blank_inst(IrOp.Param, TY_VEC3_U32, NO_SPAN); p1_i.imm_i32 = 1i32;
+    IrInstId:p1 = relay ir_block_append_inst(@ir, b_ent, p1_i, lim);
+    IrInstId:c0 = relay emit_ci32(@ir, b_ent, 0i32, lim);
+    IrInstId:nu_cond = relay emit_bin(@ir, b_ent, BinaryOp.Gt, TY_BOOL, p0, c0, lim);
+    IrInst:p1x_i = raw ir_blank_inst(IrOp.ElemExtractConst, TY_U32, NO_SPAN); p1x_i.op0 = p1; p1x_i.imm_i32 = 0i32;
+    IrInstId:p1x = relay ir_block_append_inst(@ir, b_ent, p1x_i, lim);
+    IrInstId:cu0 = relay emit_cu32(@ir, b_ent, 0u32, lim);
+    IrInstId:uni_cond = relay emit_bin(@ir, b_ent, BinaryOp.Gt, TY_BOOL, p1x, cu0, lim);
+    IrInstId:farg = relay emit_cf32(@ir, b_ent, 1065353216u32, lim); // 1.0f
+
+    IrBlockId:op_blk = NO_IR_BLOCK;
+    if ((mode == 0i32) || (mode == 1i32) || (mode == 2i32) || (mode == 3i32)) {
+        IrBlockId:bt = relay ir_func_add_block(@ir, fid, lim);
+        IrBlockId:be = relay ir_func_add_block(@ir, fid, lim);
+        IrBlockId:bm = relay ir_func_add_block(@ir, fid, lim);
+        IrInstId:cond = is (mode == 1i32) : uni_cond : nu_cond;
+        relay ir_set_term_cond(@ir, b_ent, cond, bt, be, bm, NO_SPAN);
+        if (mode == 3i32) {
+            relay ir_set_term_return(@ir, bt, NO_IR_INST, NO_SPAN);
+        } else {
+            relay ir_set_term_branch(@ir, bt, bm, NO_SPAN);
+        }
+        relay ir_set_term_branch(@ir, be, bm, NO_SPAN);
+        relay ir_set_term_return(@ir, bm, NO_IR_INST, NO_SPAN);
+        op_blk = is ((mode == 0i32) || (mode == 1i32)) : bt : bm;
+    } else if (mode == 4i32) {
+        IrBlockId:bc0 = relay ir_func_add_block(@ir, fid, lim);
+        IrBlockId:bdf = relay ir_func_add_block(@ir, fid, lim);
+        IrBlockId:bm  = relay ir_func_add_block(@ir, fid, lim);
+        IrSwitchCase[1]:scs = [IrSwitchCase{ val_bits: 0i32, target: bc0 }];
+        relay ir_set_term_switch(@ir, b_ent, p0, bdf, bm, scs[0i64...1i64], NO_SPAN, lim);
+        relay ir_set_term_branch(@ir, bc0, bm, NO_SPAN);
+        relay ir_set_term_branch(@ir, bdf, bm, NO_SPAN);
+        relay ir_set_term_return(@ir, bm, NO_IR_INST, NO_SPAN);
+        op_blk = bc0;
+    } else {
+        // mode 5 (inside divergent loop) or mode 6 (merge after divergent loop)
+        IrBlockId:lh = relay ir_func_add_block(@ir, fid, lim);
+        IrBlockId:lb = relay ir_func_add_block(@ir, fid, lim);
+        IrBlockId:lc = relay ir_func_add_block(@ir, fid, lim);
+        IrBlockId:lm = relay ir_func_add_block(@ir, fid, lim);
+        relay ir_set_term_branch(@ir, b_ent, lh, NO_SPAN);
+        relay ir_set_term_loop(@ir, lh, lb, lc, lm, true, 8i32, false, NO_SPAN);
+        relay ir_set_term_branch(@ir, lb, lc, NO_SPAN);
+        // Divergent latch `break if !nu_cond`
+        relay ir_set_term_cond(@ir, lc, nu_cond, lh, lm, NO_IR_BLOCK, NO_SPAN);
+        relay ir_set_term_return(@ir, lm, NO_IR_INST, NO_SPAN);
+        op_blk = is (mode == 5i32) : lb : lm;
+    }
+
+    if (is_barrier) {
+        discard(relay emit_builtin_0(@ir, op_blk, bf, TY_VOID, lim));
+    } else {
+        discard(relay emit_builtin_1(@ir, op_blk, bf, TY_F32, farg, lim));
+    }
+
+    relay ir_add_entry_point(@ir, IrEntryPoint{
+        func_id: fid, stage: stg, name_idx: fn_nm,
+        wg_x: 1u32, wg_y: 1u32, wg_z: 1u32, gui_params_global: NO_IR_GLOBAL, span: NO_SPAN
+    }, lim);
+    relay verify_ir_module(@ir, lim);
+
+    DiagList:dl = raw diag_list_new(64i64);
+    Result<PassS2S3Report>:r = verify_uniformity_and_loops(@ir, lim, @dl);
+    if (!r.is_error) { relay verify_ir_module(@ir, lim); }
+    pass (!r.is_error);
+};
+
+func:test_pass_s3_uniformity = int32() {
+    ShaderLimits:lim = SHADER_DEFAULT_LIMITS;
+
+    // Every AT-SHD-08 collective op MUST fail in divergent if (mode 0), switch (mode 4), and loop (mode 5)!
+    fixed BuiltinFunc[6]:ops = [
+        BuiltinFunc.Dpdx, BuiltinFunc.Dpdy, BuiltinFunc.Fwidth,
+        BuiltinFunc.TextureSample, BuiltinFunc.WorkgroupBarrier, BuiltinFunc.StorageBarrier
+    ];
+    int64:oi = 0i64;
+    while (oi < 6i64) decreases (6i64 - oi) {
+        BuiltinFunc:bf = ops[oi];
+        if (relay run_uniformity_case(bf, 0i32, lim))  { pass (40i32 +% (oi =>! int32)); } // divergent if -> MUST FAIL
+        if (!(relay run_uniformity_case(bf, 1i32, lim))) { pass (50i32 +% (oi =>! int32)); } // uniform if -> MUST PASS
+        if (relay run_uniformity_case(bf, 4i32, lim))  { pass (60i32 +% (oi =>! int32)); } // divergent switch -> MUST FAIL
+        if (relay run_uniformity_case(bf, 5i32, lim))  { pass (70i32 +% (oi =>! int32)); } // divergent loop -> MUST FAIL
+        oi = oi +% 1i64;
+    }
+
+    // Reconvergence & early-exit tests:
+    // mode 2: merge after divergent if/else (no return) -> MUST PASS
+    if (!(relay run_uniformity_case(BuiltinFunc.WorkgroupBarrier, 2i32, lim))) { pass 80i32; }
+    // mode 3: merge after divergent if WITH early return -> MUST FAIL
+    if (relay run_uniformity_case(BuiltinFunc.WorkgroupBarrier, 3i32, lim))    { pass 81i32; }
+    // mode 6: merge after divergent loop (no return) -> MUST PASS
+    if (!(relay run_uniformity_case(BuiltinFunc.WorkgroupBarrier, 6i32, lim))) { pass 82i32; }
+
+    // Test 4b: Local-variable taint (`if (nu) { x = 1; } if (x > 0) { workgroupBarrier(); }`) -> MUST FAIL!
+    NpkShaderIR:ir_loc = raw ir_module_init();
+    int32:lnm = raw ir_intern_name(@ir_loc, "cs_loc_taint");
+    IrFuncId:lf = relay ir_add_func(@ir_loc, lnm, TY_VOID, NO_SPAN, lim);
+    discard(relay ir_func_add_param(@ir_loc, lf, IrParam{
+        name_idx: raw ir_intern_name(@ir_loc, "tid"), ty: TY_U32,
+        has_location: false, location: 0i32, builtin: BuiltinKind.LocalInvocationIndex,
+        interp: InterpMode.Flat, has_blend_src: false, blend_src: 0i32, span: NO_SPAN
+    }, lim));
+    IrLocalId:xloc = relay ir_func_add_local(@ir_loc, lf, IrLocal{
+        name_idx: raw ir_intern_name(@ir_loc, "x"), ty: TY_U32, is_immutable: false, span: NO_SPAN
+    }, lim);
+    IrBlockId:le  = relay ir_func_add_block(@ir_loc, lf, lim);
+    IrBlockId:lt1 = relay ir_func_add_block(@ir_loc, lf, lim);
+    IrBlockId:lf1 = relay ir_func_add_block(@ir_loc, lf, lim);
+    IrBlockId:lm1 = relay ir_func_add_block(@ir_loc, lf, lim);
+    IrBlockId:lt2 = relay ir_func_add_block(@ir_loc, lf, lim);
+    IrBlockId:lf2 = relay ir_func_add_block(@ir_loc, lf, lim);
+    IrBlockId:lm2 = relay ir_func_add_block(@ir_loc, lf, lim);
+
+    IrInst:tp_i = raw ir_blank_inst(IrOp.Param, TY_U32, NO_SPAN); tp_i.imm_i32 = 0i32;
+    IrInstId:thr_id = relay ir_block_append_inst(@ir_loc, le, tp_i, lim);
+    IrInstId:u0 = relay emit_cu32(@ir_loc, le, 0u32, lim);
+    discard(relay emit_loc_store(@ir_loc, le, xloc, u0, lim));
+    IrInstId:c1 = relay emit_bin(@ir_loc, le, BinaryOp.Gt, TY_BOOL, thr_id, u0, lim);
+    relay ir_set_term_cond(@ir_loc, le, c1, lt1, lf1, lm1, NO_SPAN);
+    IrInstId:u1 = relay emit_cu32(@ir_loc, lt1, 1u32, lim);
+    discard(relay emit_loc_store(@ir_loc, lt1, xloc, u1, lim)); // store in divergent arm taints xloc!
+    relay ir_set_term_branch(@ir_loc, lt1, lm1, NO_SPAN);
+    relay ir_set_term_branch(@ir_loc, lf1, lm1, NO_SPAN);
+
+    IrInstId:xv = relay emit_loc_load(@ir_loc, lm1, xloc, TY_U32, lim);
+    IrInstId:c2 = relay emit_bin(@ir_loc, lm1, BinaryOp.Gt, TY_BOOL, xv, u0, lim);
+    relay ir_set_term_cond(@ir_loc, lm1, c2, lt2, lf2, lm2, NO_SPAN);
+    discard(relay emit_builtin_0(@ir_loc, lt2, BuiltinFunc.WorkgroupBarrier, TY_VOID, lim));
+    relay ir_set_term_branch(@ir_loc, lt2, lm2, NO_SPAN);
+    relay ir_set_term_branch(@ir_loc, lf2, lm2, NO_SPAN);
+    relay ir_set_term_return(@ir_loc, lm2, NO_IR_INST, NO_SPAN);
+    relay ir_add_entry_point(@ir_loc, IrEntryPoint{
+        func_id: lf, stage: ShaderStage.Compute, name_idx: lnm,
+        wg_x: 1u32, wg_y: 1u32, wg_z: 1u32, gui_params_global: NO_IR_GLOBAL, span: NO_SPAN
+    }, lim);
+    relay verify_ir_module(@ir_loc, lim);
+    DiagList:dll = raw diag_list_new(64i64);
+    Result<PassS2S3Report>:rl = verify_uniformity_and_loops(@ir_loc, lim, @dll);
+    if ((!rl.is_error) || (dll.items.count <= 0i64) || (dll.items[0i64].code != DiagCode.EShdUniformity)) { pass 83i32; }
+
+    // Test 4c: Inter-procedural uniformity (divergent caller calls helper containing `workgroupBarrier` -> MUST FAIL!)
+    NpkShaderIR:ir_ip = raw ir_module_init();
+    IrFuncId:hfn = relay ir_add_func(@ir_ip, raw ir_intern_name(@ir_ip, "do_barrier"), TY_VOID, NO_SPAN, lim);
+    IrBlockId:hb0 = relay ir_func_add_block(@ir_ip, hfn, lim);
+    discard(relay emit_builtin_0(@ir_ip, hb0, BuiltinFunc.WorkgroupBarrier, TY_VOID, lim));
+    relay ir_set_term_return(@ir_ip, hb0, NO_IR_INST, NO_SPAN);
+
+    int32:cnm = raw ir_intern_name(@ir_ip, "cs_caller");
+    IrFuncId:cfn = relay ir_add_func(@ir_ip, cnm, TY_VOID, NO_SPAN, lim);
+    discard(relay ir_func_add_param(@ir_ip, cfn, IrParam{
+        name_idx: raw ir_intern_name(@ir_ip, "tid"), ty: TY_U32,
+        has_location: false, location: 0i32, builtin: BuiltinKind.LocalInvocationIndex,
+        interp: InterpMode.Flat, has_blend_src: false, blend_src: 0i32, span: NO_SPAN
+    }, lim));
+    IrBlockId:ce = relay ir_func_add_block(@ir_ip, cfn, lim);
+    IrBlockId:ct = relay ir_func_add_block(@ir_ip, cfn, lim);
+    IrBlockId:cf = relay ir_func_add_block(@ir_ip, cfn, lim);
+    IrBlockId:cm = relay ir_func_add_block(@ir_ip, cfn, lim);
+    IrInst:cp_i = raw ir_blank_inst(IrOp.Param, TY_U32, NO_SPAN); cp_i.imm_i32 = 0i32;
+    IrInstId:ctid = relay ir_block_append_inst(@ir_ip, ce, cp_i, lim);
+    IrInstId:cu0 = relay emit_cu32(@ir_ip, ce, 0u32, lim);
+    IrInstId:ccond = relay emit_bin(@ir_ip, ce, BinaryOp.Gt, TY_BOOL, ctid, cu0, lim);
+    relay ir_set_term_cond(@ir_ip, ce, ccond, ct, cf, cm, NO_SPAN);
+    IrInst:cl = raw ir_blank_inst(IrOp.Call, TY_VOID, NO_SPAN);
+    cl.imm_i32 = hfn.id; cl.extra_start = 0i32; cl.extra_count = 0i32;
+    discard(relay ir_block_append_inst(@ir_ip, ct, cl, lim));
+    relay ir_set_term_branch(@ir_ip, ct, cm, NO_SPAN);
+    relay ir_set_term_branch(@ir_ip, cf, cm, NO_SPAN);
+    relay ir_set_term_return(@ir_ip, cm, NO_IR_INST, NO_SPAN);
+    relay ir_add_entry_point(@ir_ip, IrEntryPoint{
+        func_id: cfn, stage: ShaderStage.Compute, name_idx: cnm,
+        wg_x: 1u32, wg_y: 1u32, wg_z: 1u32, gui_params_global: NO_IR_GLOBAL, span: NO_SPAN
+    }, lim);
+    relay verify_ir_module(@ir_ip, lim);
+    DiagList:dlip = raw diag_list_new(64i64);
+    Result<PassS2S3Report>:rip = verify_uniformity_and_loops(@ir_ip, lim, @dlip);
+    if ((!rip.is_error) || (dlip.items.count <= 0i64) || (dlip.items[0i64].code != DiagCode.EShdUniformity)) { pass 84i32; }
+
+    // Test 4d: Load from `var<storage, read_write>` is NonUniform -> branch + barrier MUST FAIL!
+    NpkShaderIR:ir_rw = raw ir_module_init();
+    StructFieldMeta[1]:flds = [StructFieldMeta{
+        name_idx: 0i32, ty: TY_U32, has_range: false, range_lo_bits: 0u32, range_hi_bits: 0u32,
+        has_location: false, location: 0i32, builtin: BuiltinKind.None, interp: InterpMode.Flat,
+        has_blend_src: false, blend_src: 0i32, span: NO_SPAN
+    }];
+    ShaderTypeId:st_ty = relay type_register_struct(@ir_rw.types, 0i32, flds[0i64...1i64], NO_SPAN, lim);
+    IrGlobalId:rw_g = relay ir_add_global(@ir_rw, IrGlobal{
+        name_idx: raw ir_intern_name(@ir_rw, "rw_buf"), space: AddressSpace.StorageReadWrite,
+        ty: st_ty, has_binding: true, group: 0u32, binding: 0u32, is_push_constant: false, span: NO_SPAN
+    }, lim);
+    int32:rwnm = raw ir_intern_name(@ir_rw, "cs_rw");
+    IrFuncId:rwf = relay ir_add_func(@ir_rw, rwnm, TY_VOID, NO_SPAN, lim);
+    IrBlockId:re = relay ir_func_add_block(@ir_rw, rwf, lim);
+    IrBlockId:rt = relay ir_func_add_block(@ir_rw, rwf, lim);
+    IrBlockId:rf = relay ir_func_add_block(@ir_rw, rwf, lim);
+    IrBlockId:rm = relay ir_func_add_block(@ir_rw, rwf, lim);
+    IrIndexStep[1]:steps = [IrIndexStep{ is_const: true, const_idx: 0i32, dyn_idx: NO_IR_INST }];
+    int32:ss = relay ir_append_index_steps(@ir_rw, steps[0i64...1i64], lim);
+    IrInst:gl = raw ir_blank_inst(IrOp.GlobalElemLoad, TY_U32, NO_SPAN);
+    gl.imm_i32 = rw_g.id; gl.extra_start = ss; gl.extra_count = 1i32;
+    IrInstId:gv = relay ir_block_append_inst(@ir_rw, re, gl, lim);
+    IrInstId:rz = relay emit_cu32(@ir_rw, re, 0u32, lim);
+    IrInstId:rcond = relay emit_bin(@ir_rw, re, BinaryOp.Gt, TY_BOOL, gv, rz, lim);
+    relay ir_set_term_cond(@ir_rw, re, rcond, rt, rf, rm, NO_SPAN);
+    discard(relay emit_builtin_0(@ir_rw, rt, BuiltinFunc.WorkgroupBarrier, TY_VOID, lim));
+    relay ir_set_term_branch(@ir_rw, rt, rm, NO_SPAN);
+    relay ir_set_term_branch(@ir_rw, rf, rm, NO_SPAN);
+    relay ir_set_term_return(@ir_rw, rm, NO_IR_INST, NO_SPAN);
+    relay ir_add_entry_point(@ir_rw, IrEntryPoint{
+        func_id: rwf, stage: ShaderStage.Compute, name_idx: rwnm,
+        wg_x: 1u32, wg_y: 1u32, wg_z: 1u32, gui_params_global: NO_IR_GLOBAL, span: NO_SPAN
+    }, lim);
+    relay verify_ir_module(@ir_rw, lim);
+    DiagList:dlrw = raw diag_list_new(64i64);
+    Result<PassS2S3Report>:rrw = verify_uniformity_and_loops(@ir_rw, lim, @dlrw);
+    if ((!rrw.is_error) || (dlrw.items.count <= 0i64) || (dlrw.items[0i64].code != DiagCode.EShdUniformity)) { pass 85i32; }
+
+    // Test 4e: Direct `GlobalLoad` from `var<workgroup>` is NonUniform -> branch + barrier MUST FAIL!
+    NpkShaderIR:ir_wg = raw ir_module_init();
+    IrGlobalId:wg_g = relay ir_add_global(@ir_wg, IrGlobal{
+        name_idx: raw ir_intern_name(@ir_wg, "wg_flag"), space: AddressSpace.Workgroup,
+        ty: TY_U32, has_binding: false, group: 0u32, binding: 0u32, is_push_constant: false, span: NO_SPAN
+    }, lim);
+    int32:wgnm = raw ir_intern_name(@ir_wg, "cs_wg");
+    IrFuncId:wgf = relay ir_add_func(@ir_wg, wgnm, TY_VOID, NO_SPAN, lim);
+    IrBlockId:we = relay ir_func_add_block(@ir_wg, wgf, lim);
+    IrBlockId:wt = relay ir_func_add_block(@ir_wg, wgf, lim);
+    IrBlockId:wf = relay ir_func_add_block(@ir_wg, wgf, lim);
+    IrBlockId:wm = relay ir_func_add_block(@ir_wg, wgf, lim);
+    IrInst:wgl = raw ir_blank_inst(IrOp.GlobalLoad, TY_U32, NO_SPAN);
+    wgl.imm_i32 = wg_g.id;
+    IrInstId:wgv = relay ir_block_append_inst(@ir_wg, we, wgl, lim);
+    IrInstId:wz = relay emit_cu32(@ir_wg, we, 0u32, lim);
+    IrInstId:wcond = relay emit_bin(@ir_wg, we, BinaryOp.Gt, TY_BOOL, wgv, wz, lim);
+    relay ir_set_term_cond(@ir_wg, we, wcond, wt, wf, wm, NO_SPAN);
+    discard(relay emit_builtin_0(@ir_wg, wt, BuiltinFunc.WorkgroupBarrier, TY_VOID, lim));
+    relay ir_set_term_branch(@ir_wg, wt, wm, NO_SPAN);
+    relay ir_set_term_branch(@ir_wg, wf, wm, NO_SPAN);
+    relay ir_set_term_return(@ir_wg, wm, NO_IR_INST, NO_SPAN);
+    relay ir_add_entry_point(@ir_wg, IrEntryPoint{
+        func_id: wgf, stage: ShaderStage.Compute, name_idx: wgnm,
+        wg_x: 1u32, wg_y: 1u32, wg_z: 1u32, gui_params_global: NO_IR_GLOBAL, span: NO_SPAN
+    }, lim);
+    relay verify_ir_module(@ir_wg, lim);
+    DiagList:dlwg = raw diag_list_new(64i64);
+    Result<PassS2S3Report>:rwg = verify_uniformity_and_loops(@ir_wg, lim, @dlwg);
+    if ((!rwg.is_error) || (dlwg.items.count <= 0i64) || (dlwg.items[0i64].code != DiagCode.EShdUniformity)) { pass 86i32; }
+    pass 0i32;
+};
+
+// --- NIKOS Formal Soundness Harnesses (Concrete & Full Symbolic) -----------
+
+pub func:nikos_proof_harness = int32() never fails {
+    if ((raw test_canonical_trip_calc()) != 0i32) { pass 1i32; }
+    if ((raw sat_add_trips(100i64, 200i64)) != 300i64) { pass 2i32; }
+    if ((raw sat_mul_trips(65536i64, 65536i64)) != 4294967296i64) { pass 3i32; }
+    if ((raw sat_mul_trips(1000000000i64, 1000000000i64)) != TRIPS_SAT_CAP) { pass 4i32; }
+    if ((raw loop_per_stage_cap(true, SHADER_DEFAULT_LIMITS)) != 256i64) { pass 5i32; }
+    if ((raw total_trips_stage_cap(true, SHADER_DEFAULT_LIMITS)) != 1024i64) { pass 6i32; }
+    if (raw uniformity_builtin_allowed(BuiltinFunc.Dpdx, true)) { pass 7i32; }
+    if (!(raw uniformity_builtin_allowed(BuiltinFunc.Dpdx, false))) { pass 8i32; }
+    if (raw uniformity_builtin_allowed(BuiltinFunc.WorkgroupBarrier, true)) { pass 9i32; }
+    if (!(raw uniformity_builtin_allowed(BuiltinFunc.Sin, true))) { pass 10i32; }
+    pass 0i32;
+};
+
+// Full symbolic NIKOS proof entry point: proves every division/modulo/saturation/lattice
+// check in Pass S2 & S3 core arithmetic SAFE over completely arbitrary unknown inputs.
+pub func:nikos_symbolic_s2_s3_harness = int32(
+    bool:is_u, int64:c0, int64:c1, bool:is_inc, int64:step, int64:a, int64:b, bool:is_gui, bool:cf_nu
+) never fails {
+    int64:t1 = raw calc_canonical_loop_trips(is_u, c0, c1, BinaryOp.Lt, is_inc, step);
+    int64:t2 = raw calc_canonical_loop_trips(is_u, c0, c1, BinaryOp.Le, is_inc, step);
+    int64:t3 = raw calc_canonical_loop_trips(is_u, c0, c1, BinaryOp.Gt, is_inc, step);
+    int64:t4 = raw calc_canonical_loop_trips(is_u, c0, c1, BinaryOp.Ge, is_inc, step);
+    int64:t5 = raw calc_canonical_loop_trips(is_u, c0, c1, BinaryOp.Ne, is_inc, step);
+    int64:sa = raw sat_add_trips(a, b);
+    int64:sm = raw sat_mul_trips(a, b);
+    int64:lc = raw loop_per_stage_cap(is_gui, SHADER_DEFAULT_LIMITS);
+    int64:tc = raw total_trips_stage_cap(is_gui, SHADER_DEFAULT_LIMITS);
+    bool:u1 = raw uniformity_builtin_allowed(BuiltinFunc.Dpdx, cf_nu);
+    bool:u2 = raw uniformity_builtin_allowed(BuiltinFunc.WorkgroupBarrier, cf_nu);
+    int64:acc = t1 +% t2 +% t3 +% t4 +% t5 +% sa +% sm +% lc +% tc
+        +% (is (u1) : 1i64 : 0i64) +% (is (u2) : 2i64 : 0i64);
+    if (acc == 12345678901234567i64) { pass 1i32; }
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 0i64) { exit 2i32; }
+    int32:r0 = raw nikos_proof_harness();
+    if (r0 != 0i32) { exit r0; }
+    int32:r1 = test_pass_s2_loops_and_guard_injection() ?! EShdIrInvalid;
+    if (r1 != 0i32) { exit r1; }
+    int32:r2 = test_total_trips_budgets() ?! EShdIrInvalid;
+    if (r2 != 0i32) { exit r2; }
+    int32:r3 = test_pass_s3_uniformity() ?! EShdIrInvalid;
+    if (r3 != 0i32) { exit r3; }
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (EShdType)          { exit 120i32; },
+        (EShdLimit)         { exit 121i32; },
+        (EShdLayout)        { exit 122i32; },
+        (EShdIrInvalid)     { exit 123i32; },
+        (EShdRecursion)     { exit 124i32; },
+        (EShdPurity)        { exit 125i32; },
+        (EShdLoopBound)     { exit 126i32; },
+        (EShdUniformity)    { exit 127i32; },
+        (EShdImport)        { exit 128i32; },
+        (EShdLex)           { exit 129i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};
