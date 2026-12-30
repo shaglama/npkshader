@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# scripts/ci.sh — npkshader full gate driver.
+# Runs the Phase-0 seed and every landed WP suite.
+# NIKOS is required locally; set NPKSHADER_ALLOW_NO_NIKOS=1 on hosted runners where IKOS/NIKOS
+# is not installed (all -O0/-O2 functional, contract, and LLVM IR checks still run).
+set -euo pipefail
+repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$repo"
+
+allow_no_nikos="${NPKSHADER_ALLOW_NO_NIKOS:-0}"
+has_nikos=0
+if command -v "${IKOS_PP:-ikos-pp}" >/dev/null 2>&1 && command -v "${IKOS_ANALYZER:-ikos-analyzer}" >/dev/null 2>&1; then
+    has_nikos=1
+fi
+if (( ! has_nikos )) && [[ "$allow_no_nikos" != "1" ]]; then
+    echo "[ci] FAIL: ikos-pp / ikos-analyzer not found (set NPKSHADER_ALLOW_NO_NIKOS=1 on hosted runners)" >&2
+    exit 1
+fi
+
+run_step() {
+    local idx="$1" total="$2" label="$3"
+    shift 3
+    echo "=== [$idx/$total] $label ==="
+    "$@"
+}
+
+TOTAL=2
+if (( has_nikos )); then
+    run_step 1 "$TOTAL" "Phase-0 seed (AT-SHD-03)" bash scripts/verify_seed.sh --require-nikos
+else
+    run_step 1 "$TOTAL" "Phase-0 seed (NIKOS skipped)" bash scripts/verify_seed.sh
+fi
+run_step 2 "$TOTAL" "WP-SHD-01 contracts & AT-SHD-01" python3 -B tests/wp01_ast_types/wp01_ast_types.py
+
+if (( has_nikos )); then
+    echo "[ci] $TOTAL/$TOTAL GATES GREEN"
+else
+    echo "[ci] $TOTAL/$TOTAL GATES GREEN (NIKOS skipped via NPKSHADER_ALLOW_NO_NIKOS=1)"
+fi

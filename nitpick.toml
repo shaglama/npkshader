@@ -37,3 +37,18 @@ lld-flags     = ["-static"]
 name  = "seed"
 stage = "program"
 path  = "src/seed"
+
+[[test]]
+name  = "wp01"
+stage = "program"
+path  = "tests/wp01_ast_types"
+
+# Same solver build and deterministic profile as the Nitpick toolchain.
+[verify]
+z3         = true
+z3-version = "4.16.0"
+z3-sha256  = "9a1657b3169fc8e60f1447ab11c0f26c3bae915b020485f19c8e4138c069bc3c"
+z3-options = ["smt.random_seed=0", "sat.random_seed=0", "rlimit=20000000", "lp.dio=false"]
+
+[verify.nikos]
+domain = "var-pack-dbm-congruence"

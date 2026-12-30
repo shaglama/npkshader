@@ -1,0 +1,1063 @@
+// PORT-SHD-01 (WP-SHD-01): Core NpkSL / WGSL shader language types, limits,
+// diagnostics, source-table contracts, closed built-in table, and type arena.
+// Zero C/C++ dependencies, zero floating-point ops, zero recursion, zero DEF-235
+// reserved-word collisions.
+mod:ast_types;
+
+// --- Public Error Contracts (EShd*) ----------------------------------------
+
+pub error:EShdUnsupported;      // construct outside NpkSL v1 subset
+pub error:EShdLex;              // invalid UTF-8, NUL byte, preprocessor #, bad literal, >max_source_bytes
+pub error:EShdParse;            // syntax error, AST depth > max_ast_depth
+pub error:EShdImport;           // missing module, cyclic import, unsafe module name
+pub error:EShdType;             // type mismatch, implicit numeric promotion, bad arity
+pub error:EShdRecursion;        // call-graph cycle or call depth > max_call_depth
+pub error:EShdPurity;           // @gui_fragment purity violation (textures, atomics, barriers, derivatives, discard)
+pub error:EShdUniformity;       // Pass S3: collective/derivative op in non-uniform control flow
+pub error:EShdLoopBound;        // Pass S2: missing canonical bound / @max_trips or >max_total_trips
+pub error:EShdLimit;            // exceeds ShaderLimits (e.g. >128 struct fields CVE-2026-40393, >256/128B push)
+pub error:EShdLayout;           // invalid block layout or non-host-shareable block member
+pub error:EShdIrInvalid;        // verify_ir_module invariant violation (CVE-2026-14423 class)
+pub error:EShdModuleTooLarge;   // SPIR-V exceeds 4,194,303 IDs or 1,048,576 words
+pub error:EShdTargetDeferred;   // deferred Wave F2 target requested (msl / hlsl)
+pub error:EShdCpuRange;         // WShdCpuRange promoted to error under --deny=cpu-range
+pub error:EShdKernelSpan;       // invalid tile or destination slice in Q16.16 CPU kernel / interpreter
+pub error:EShdBundleCorrupt;    // bad magic, version, XXH64 checksum, or OOB section in .npkshd
+pub error:EShdCheckMismatch;    // npkshaderc --check byte difference against file on disk
+
+// --- Stage, Layout, Target & Resource Contracts ----------------------------
+
+#[derive(Copy)]
+pub enum:ShaderStage = {
+    Vertex;
+    Fragment;
+    Compute;
+    GuiFragment;
+};
+
+pub fixed uint32:STAGE_BIT_VERTEX       = 1u32;
+pub fixed uint32:STAGE_BIT_FRAGMENT     = 2u32;
+pub fixed uint32:STAGE_BIT_COMPUTE      = 4u32;
+pub fixed uint32:STAGE_BIT_GUI_FRAGMENT = 8u32;
+
+pub func:stage_bit = uint32(ShaderStage:st) pure never fails {
+    pick (st) {
+        (ShaderStage.Vertex)      { pass STAGE_BIT_VERTEX; },
+        (ShaderStage.Fragment)    { pass STAGE_BIT_FRAGMENT; },
+        (ShaderStage.Compute)     { pass STAGE_BIT_COMPUTE; },
+        (ShaderStage.GuiFragment) { pass STAGE_BIT_GUI_FRAGMENT; }
+    }
+};
+
+// Target selection bitmask for CompileOptions and npkshaderc.
+pub fixed uint32:TARGET_SPIRV16       = 1u32;
+pub fixed uint32:TARGET_NPK_SPV       = 2u32;
+pub fixed uint32:TARGET_NPK_REFL      = 4u32;
+pub fixed uint32:TARGET_NPK_CPU_SIMD  = 8u32;
+pub fixed uint32:TARGET_NPKSHD        = 16u32;
+pub fixed uint32:TARGET_MSL_DEFERRED  = 32u32;
+pub fixed uint32:TARGET_HLSL_DEFERRED = 64u32;
+
+// Layout modes aligned with the Phase-0 seed contract (section 3 & section 7).
+pub fixed int64:LAYOUT_SCALAR_VK14  = 1i64;
+pub fixed int64:LAYOUT_STD430_WGSL  = 2i64;
+pub fixed int64:LAYOUT_HLSL_CBUFFER = 3i64;
+pub fixed int64:LAYOUT_STD140       = 4i64;
+
+#[derive(Copy)]
+pub enum:LayoutMode = {
+    ScalarVk14;
+    Std430Wgsl;
+    HlslCbuffer;
+    Std140;
+};
+
+pub func:layout_mode_code = int64(LayoutMode:m) pure never fails {
+    pick (m) {
+        (LayoutMode.ScalarVk14)  { pass LAYOUT_SCALAR_VK14; },
+        (LayoutMode.Std430Wgsl)  { pass LAYOUT_STD430_WGSL; },
+        (LayoutMode.HlslCbuffer) { pass LAYOUT_HLSL_CBUFFER; },
+        (LayoutMode.Std140)      { pass LAYOUT_STD140; }
+    }
+};
+
+#[derive(Copy)]
+pub enum:BundleLayout = {
+    Scalar;     // scalarBlockLayout for all blocks (Vulkan 1.4 default)
+    Std;        // std140 for uniform, std430 for storage & push_constant (Vulkan 1.3 baseline)
+};
+
+#[derive(Copy)]
+pub enum:VulkanVersion = {
+    Vk13;       // 128 B push constants, max 128 workgroup invocations
+    Vk14;       // 256 B push constants, max 256 workgroup invocations
+};
+
+#[derive(Copy)]
+pub enum:ScalarKind = {
+    Bool;
+    I32;
+    U32;
+    F32;
+};
+
+#[derive(Copy)]
+pub enum:TextureSampleKind = {
+    SampleF32;
+    SampleI32;
+    SampleU32;
+};
+
+#[derive(Copy)]
+pub enum:StorageTexFormat = {
+    Rgba8Unorm;
+    Rgba16Float;
+    R32Float;
+    R32Uint;
+};
+
+#[derive(Copy)]
+pub enum:AddressSpace = {
+    Function;
+    Uniform;
+    StorageRead;
+    StorageReadWrite;
+    PushConstant;
+    Workgroup;
+    ResourceHandle;
+};
+
+#[derive(Copy)]
+pub enum:BindingKind = {
+    UniformBuf;
+    StorageReadBuf;
+    StorageReadWriteBuf;
+    Texture2d;
+    StorageTexture2d;
+    Sampler;
+};
+
+// All 10 @builtin values in NpkSL v1 (section 2.1).
+#[derive(Copy)]
+pub enum:BuiltinKind = {
+    None;
+    Position;
+    VertexIndex;
+    InstanceIndex;
+    FrontFacing;
+    FragDepth;
+    GlobalInvocationId;
+    LocalInvocationId;
+    LocalInvocationIndex;
+    WorkgroupId;
+    NumWorkgroups;
+};
+
+// W3C WGSL Uniformity lattice (section 2.2 Pass S3): only workgroup_id and
+// num_workgroups are uniform entry-point built-in inputs in NpkSL v1.
+pub func:builtin_is_uniform_source = bool(BuiltinKind:bk) pure never fails {
+    pick (bk) {
+        (BuiltinKind.WorkgroupId)   { pass true; },
+        (BuiltinKind.NumWorkgroups) { pass true; },
+        (*)                         { pass false; }
+    }
+};
+
+#[derive(Copy)]
+pub enum:InterpMode = {
+    Perspective;
+    Flat;
+};
+
+// --- Operators & Closed Built-In Function Table (Section 2.1) --------------
+
+#[derive(Copy)]
+pub enum:UnaryOp = {
+    Neg;
+    Not;
+    BitNot;
+};
+
+#[derive(Copy)]
+pub enum:BinaryOp = {
+    Add; Sub; Mul; Div; Mod;
+    BitAnd; BitOr; BitXor; Shl; Shr;
+    Eq; Ne; Lt; Le; Gt; Ge;
+    LogAnd; LogOr;
+};
+
+#[derive(Copy)]
+pub enum:AssignOp = {
+    Assign;
+    AddAssign; SubAssign; MulAssign; DivAssign; ModAssign;
+    AndAssign; OrAssign; XorAssign; ShlAssign; ShrAssign;
+};
+
+#[derive(Copy)]
+pub enum:BuiltinFunc = {
+    // Allowed in all stages including @gui_fragment (backed by Q16.16 q16_rt):
+    Abs; Min; Max; Clamp; Saturate; Sign;
+    Floor; Ceil; Round; Trunc; Fract;
+    Mix; Step; Smoothstep; Select;
+    All; Any;
+    Sqrt; InverseSqrt; Pow; Exp; Exp2; Log; Log2;
+    Sin; Cos; Tan; Atan; Atan2;
+    Length; Distance; Dot; Normalize;
+
+    // Disallowed in @gui_fragment (GPU-only math, derivatives, textures, atomics, barriers):
+    Asin; Acos; Cross; Reflect; Determinant; Transpose;
+    Dpdx; Dpdy; Fwidth;
+    DpdxCoarse; DpdyCoarse; FwidthCoarse;
+    DpdxFine; DpdyFine; FwidthFine;
+    TextureSample; TextureSampleLevel; TextureLoad;
+    TextureDimensions; TextureNumLevels; TextureStore;
+    ArrayLength;
+    AtomicLoad; AtomicStore; AtomicAdd; AtomicSub;
+    AtomicMax; AtomicMin; AtomicAnd; AtomicOr; AtomicXor; AtomicExchange;
+    WorkgroupBarrier; StorageBarrier;
+};
+
+// Section 2.1: a built-in enters the @gui_fragment set only together with a Q16.16
+// implementation and stated error bound in src/rt/q16_rt.npk.
+pub func:builtin_allowed_in_gui_fragment = bool(BuiltinFunc:bf) pure never fails {
+    pick (bf) {
+        (BuiltinFunc.Abs)         { pass true; },
+        (BuiltinFunc.Min)         { pass true; },
+        (BuiltinFunc.Max)         { pass true; },
+        (BuiltinFunc.Clamp)       { pass true; },
+        (BuiltinFunc.Saturate)    { pass true; },
+        (BuiltinFunc.Sign)        { pass true; },
+        (BuiltinFunc.Floor)       { pass true; },
+        (BuiltinFunc.Ceil)        { pass true; },
+        (BuiltinFunc.Round)       { pass true; },
+        (BuiltinFunc.Trunc)       { pass true; },
+        (BuiltinFunc.Fract)       { pass true; },
+        (BuiltinFunc.Mix)         { pass true; },
+        (BuiltinFunc.Step)        { pass true; },
+        (BuiltinFunc.Smoothstep)  { pass true; },
+        (BuiltinFunc.Select)      { pass true; },
+        (BuiltinFunc.All)         { pass true; },
+        (BuiltinFunc.Any)         { pass true; },
+        (BuiltinFunc.Sqrt)        { pass true; },
+        (BuiltinFunc.InverseSqrt) { pass true; },
+        (BuiltinFunc.Pow)         { pass true; },
+        (BuiltinFunc.Exp)         { pass true; },
+        (BuiltinFunc.Exp2)        { pass true; },
+        (BuiltinFunc.Log)         { pass true; },
+        (BuiltinFunc.Log2)        { pass true; },
+        (BuiltinFunc.Sin)         { pass true; },
+        (BuiltinFunc.Cos)         { pass true; },
+        (BuiltinFunc.Tan)         { pass true; },
+        (BuiltinFunc.Atan)        { pass true; },
+        (BuiltinFunc.Atan2)       { pass true; },
+        (BuiltinFunc.Length)      { pass true; },
+        (BuiltinFunc.Distance)    { pass true; },
+        (BuiltinFunc.Dot)         { pass true; },
+        (BuiltinFunc.Normalize)   { pass true; },
+        (*)                       { pass false; }
+    }
+};
+
+// Section 2.2 Pass S3: collective/quad-derivative built-ins rejected in non-uniform CF.
+pub func:builtin_requires_uniform_cf = bool(BuiltinFunc:bf) pure never fails {
+    pick (bf) {
+        (BuiltinFunc.Dpdx)             { pass true; },
+        (BuiltinFunc.Dpdy)             { pass true; },
+        (BuiltinFunc.Fwidth)           { pass true; },
+        (BuiltinFunc.DpdxCoarse)       { pass true; },
+        (BuiltinFunc.DpdyCoarse)       { pass true; },
+        (BuiltinFunc.FwidthCoarse)     { pass true; },
+        (BuiltinFunc.DpdxFine)         { pass true; },
+        (BuiltinFunc.DpdyFine)         { pass true; },
+        (BuiltinFunc.FwidthFine)       { pass true; },
+        (BuiltinFunc.TextureSample)    { pass true; },
+        (BuiltinFunc.WorkgroupBarrier) { pass true; },
+        (BuiltinFunc.StorageBarrier)   { pass true; },
+        (*)                            { pass false; }
+    }
+};
+
+// --- Source Spans & Compiler Limits (CVE-2026-40393 Defenses) --------------
+
+#[derive(Copy)]
+pub struct:SourceSpan = {
+    int32:module_idx;
+    int32:byte_off;
+    int32:byte_len;
+    int32:line;
+    int32:col;
+};
+
+pub fixed SourceSpan:NO_SPAN = SourceSpan{
+    module_idx: -1i32, byte_off: 0i32, byte_len: 0i32, line: 0i32, col: 0i32
+};
+
+#[derive(Copy)]
+pub struct:ShaderLimits = {
+    int64:max_source_bytes;          // 1 MiB per source module
+    int64:max_ast_depth;             // 64 (non-recursive parser stack cap)
+    int64:max_struct_fields;         // 128 (CVE-2026-40393)
+    int64:max_struct_depth;          // 8 (no recursive structs)
+    int64:max_array_len;             // 65,536
+    int64:max_ir_nodes;              // 65,536
+    int64:max_call_depth;            // 16 (acyclic call graph)
+    int64:max_loop_trips;            // 65,536 (@vertex/@fragment/@compute)
+    int64:max_gui_loop_trips;        // 256 (@gui_fragment)
+    int64:max_total_trips;           // 16,777,216 (GPU stages)
+    int64:max_gui_total_trips;       // 1,024 (@gui_fragment)
+    int64:max_push_constant_bytes;   // 256 (Vk14) or 128 (Vk13)
+    int64:max_gui_params_bytes;      // 1,024
+    int64:max_gui_target_dim;        // 8,192
+    int64:max_workgroup_invocations; // 256 (Vk14) or 128 (Vk13)
+    int64:max_diags;                 // 64 diagnostics per module
+    int64:max_spirv_ids;             // 4,194,303 (npkvulkan cap)
+    int64:max_spirv_words;           // 1,048,576 (npkvulkan cap)
+};
+
+pub fixed ShaderLimits:SHADER_DEFAULT_LIMITS = ShaderLimits{
+    max_source_bytes: 1048576i64,
+    max_ast_depth: 64i64,
+    max_struct_fields: 128i64,
+    max_struct_depth: 8i64,
+    max_array_len: 65536i64,
+    max_ir_nodes: 65536i64,
+    max_call_depth: 16i64,
+    max_loop_trips: 65536i64,
+    max_gui_loop_trips: 256i64,
+    max_total_trips: 16777216i64,
+    max_gui_total_trips: 1024i64,
+    max_push_constant_bytes: 256i64,
+    max_gui_params_bytes: 1024i64,
+    max_gui_target_dim: 8192i64,
+    max_workgroup_invocations: 256i64,
+    max_diags: 64i64,
+    max_spirv_ids: 4194303i64,
+    max_spirv_words: 1048576i64
+};
+
+pub fixed ShaderLimits:SHADER_LIMITS_VK13 = ShaderLimits{
+    max_source_bytes: 1048576i64,
+    max_ast_depth: 64i64,
+    max_struct_fields: 128i64,
+    max_struct_depth: 8i64,
+    max_array_len: 65536i64,
+    max_ir_nodes: 65536i64,
+    max_call_depth: 16i64,
+    max_loop_trips: 65536i64,
+    max_gui_loop_trips: 256i64,
+    max_total_trips: 16777216i64,
+    max_gui_total_trips: 1024i64,
+    max_push_constant_bytes: 128i64,
+    max_gui_params_bytes: 1024i64,
+    max_gui_target_dim: 8192i64,
+    max_workgroup_invocations: 128i64,
+    max_diags: 64i64,
+    max_spirv_ids: 4194303i64,
+    max_spirv_words: 1048576i64
+};
+
+pub func:shader_limits_for_vk = ShaderLimits(VulkanVersion:ver) pure never fails {
+    pick (ver) {
+        (VulkanVersion.Vk13) { pass SHADER_LIMITS_VK13; },
+        (VulkanVersion.Vk14) { pass SHADER_DEFAULT_LIMITS; }
+    }
+};
+
+// Rejects any ShaderLimits that violates hard CVE/specification ceilings or has non-positive caps.
+pub func:shader_limits_valid = bool(ShaderLimits:lim) pure never fails {
+    if ((lim.max_source_bytes <= 0i64) || (lim.max_source_bytes > SHADER_DEFAULT_LIMITS.max_source_bytes)) { pass false; }
+    if ((lim.max_ast_depth <= 0i64) || (lim.max_ast_depth > SHADER_DEFAULT_LIMITS.max_ast_depth)) { pass false; }
+    if ((lim.max_struct_fields <= 0i64) || (lim.max_struct_fields > SHADER_DEFAULT_LIMITS.max_struct_fields)) { pass false; }
+    if ((lim.max_struct_depth <= 0i64) || (lim.max_struct_depth > SHADER_DEFAULT_LIMITS.max_struct_depth)) { pass false; }
+    if ((lim.max_array_len <= 0i64) || (lim.max_array_len > SHADER_DEFAULT_LIMITS.max_array_len)) { pass false; }
+    if ((lim.max_ir_nodes <= 0i64) || (lim.max_ir_nodes > SHADER_DEFAULT_LIMITS.max_ir_nodes)) { pass false; }
+    if ((lim.max_call_depth <= 0i64) || (lim.max_call_depth > SHADER_DEFAULT_LIMITS.max_call_depth)) { pass false; }
+    if ((lim.max_loop_trips <= 0i64) || (lim.max_loop_trips > SHADER_DEFAULT_LIMITS.max_loop_trips)) { pass false; }
+    if ((lim.max_gui_loop_trips <= 0i64) || (lim.max_gui_loop_trips > SHADER_DEFAULT_LIMITS.max_gui_loop_trips)) { pass false; }
+    if ((lim.max_total_trips <= 0i64) || (lim.max_total_trips > SHADER_DEFAULT_LIMITS.max_total_trips)) { pass false; }
+    if ((lim.max_gui_total_trips <= 0i64) || (lim.max_gui_total_trips > SHADER_DEFAULT_LIMITS.max_gui_total_trips)) { pass false; }
+    if ((lim.max_push_constant_bytes <= 0i64) || (lim.max_push_constant_bytes > SHADER_DEFAULT_LIMITS.max_push_constant_bytes)) { pass false; }
+    if ((lim.max_gui_params_bytes <= 0i64) || (lim.max_gui_params_bytes > SHADER_DEFAULT_LIMITS.max_gui_params_bytes)) { pass false; }
+    if ((lim.max_gui_target_dim <= 0i64) || (lim.max_gui_target_dim > SHADER_DEFAULT_LIMITS.max_gui_target_dim)) { pass false; }
+    if ((lim.max_workgroup_invocations <= 0i64) || (lim.max_workgroup_invocations > SHADER_DEFAULT_LIMITS.max_workgroup_invocations)) { pass false; }
+    if ((lim.max_diags <= 0i64) || (lim.max_diags > SHADER_DEFAULT_LIMITS.max_diags)) { pass false; }
+    if ((lim.max_spirv_ids <= 0i64) || (lim.max_spirv_ids > SHADER_DEFAULT_LIMITS.max_spirv_ids)) { pass false; }
+    if ((lim.max_spirv_words <= 0i64) || (lim.max_spirv_words > SHADER_DEFAULT_LIMITS.max_spirv_words)) { pass false; }
+    pass true;
+};
+
+// --- Type Table & Type Arena (PORT-SHD-01) ---------------------------------
+
+#[derive(Copy)]
+pub struct:ShaderTypeId = {
+    int32:id;
+};
+
+pub fixed ShaderTypeId:NO_TYPE      = ShaderTypeId{ id: -1i32 };
+pub fixed ShaderTypeId:TY_VOID      = ShaderTypeId{ id: 0i32 };
+pub fixed ShaderTypeId:TY_BOOL      = ShaderTypeId{ id: 1i32 };
+pub fixed ShaderTypeId:TY_I32       = ShaderTypeId{ id: 2i32 };
+pub fixed ShaderTypeId:TY_U32       = ShaderTypeId{ id: 3i32 };
+pub fixed ShaderTypeId:TY_F32       = ShaderTypeId{ id: 4i32 };
+pub fixed ShaderTypeId:TY_VEC2_F32  = ShaderTypeId{ id: 5i32 };
+pub fixed ShaderTypeId:TY_VEC3_F32  = ShaderTypeId{ id: 6i32 };
+pub fixed ShaderTypeId:TY_VEC4_F32  = ShaderTypeId{ id: 7i32 };
+pub fixed ShaderTypeId:TY_VEC2_I32  = ShaderTypeId{ id: 8i32 };
+pub fixed ShaderTypeId:TY_VEC3_I32  = ShaderTypeId{ id: 9i32 };
+pub fixed ShaderTypeId:TY_VEC4_I32  = ShaderTypeId{ id: 10i32 };
+pub fixed ShaderTypeId:TY_VEC2_U32  = ShaderTypeId{ id: 11i32 };
+pub fixed ShaderTypeId:TY_VEC3_U32  = ShaderTypeId{ id: 12i32 };
+pub fixed ShaderTypeId:TY_VEC4_U32  = ShaderTypeId{ id: 13i32 };
+pub fixed ShaderTypeId:TY_VEC2_BOOL = ShaderTypeId{ id: 14i32 };
+pub fixed ShaderTypeId:TY_VEC3_BOOL = ShaderTypeId{ id: 15i32 };
+pub fixed ShaderTypeId:TY_VEC4_BOOL = ShaderTypeId{ id: 16i32 };
+
+#[derive(Copy)]
+pub enum:ShaderTypeKind = {
+    Void;
+    Scalar;
+    Vector;
+    Matrix;
+    FixedArray;
+    RuntimeArray;
+    Struct;
+    Atomic;
+    Texture2d;
+    StorageTexture2d;
+    Sampler;
+};
+
+#[derive(Copy)]
+pub struct:ShaderType = {
+    ShaderTypeKind:kind;
+    ScalarKind:scalar;
+    int32:lanes;                  // Vector: 2..4; Matrix: rows (2..4)
+    int32:cols;                   // Matrix: columns (2..4)
+    ShaderTypeId:elem_type;       // FixedArray / RuntimeArray element type
+    int32:arr_len;                // FixedArray length (1..65536)
+    int32:struct_idx;             // Struct index in TypeArena.structs
+    TextureSampleKind:tex_sample; // Texture2d sample scalar kind
+    StorageTexFormat:tex_fmt;     // StorageTexture2d pixel format
+};
+
+#[derive(Copy)]
+pub struct:StructFieldMeta = {
+    int32:name_idx;
+    ShaderTypeId:ty;
+    bool:has_range;
+    uint32:range_lo_bits;         // exact IEEE-754 f32 bits for @range(lo, hi)
+    uint32:range_hi_bits;
+    bool:has_location;
+    int32:location;
+    BuiltinKind:builtin;
+    InterpMode:interp;
+    bool:has_blend_src;
+    int32:blend_src;
+    SourceSpan:span;
+};
+
+#[derive(Copy)]
+pub struct:StructTypeMeta = {
+    int32:name_idx;
+    int32:field_start;
+    int32:field_count;
+    int32:nest_depth;             // 1..max_struct_depth (8)
+    bool:has_runtime_array;
+    SourceSpan:span;
+};
+
+#[derive(Copy)]
+pub struct:BindingSlot = {
+    uint32:group;
+    uint32:binding;
+    BindingKind:kind;
+    ShaderTypeId:ty;
+    int32:name_idx;
+    uint32:stages_mask;
+    SourceSpan:span;
+};
+
+pub struct:TypeArena = {
+    List<ShaderType>:types;
+    List<StructTypeMeta>:structs;
+    List<StructFieldMeta>:fields;
+};
+
+func:make_scalar_type = ShaderType(ScalarKind:sc) pure never fails {
+    pass ShaderType{
+        kind: ShaderTypeKind.Scalar, scalar: sc, lanes: 1i32, cols: 1i32,
+        elem_type: NO_TYPE, arr_len: 0i32, struct_idx: -1i32,
+        tex_sample: TextureSampleKind.SampleF32, tex_fmt: StorageTexFormat.Rgba8Unorm
+    };
+};
+
+func:make_vec_type = ShaderType(ScalarKind:sc, int32:lanes) pure never fails {
+    pass ShaderType{
+        kind: ShaderTypeKind.Vector, scalar: sc, lanes: lanes, cols: 1i32,
+        elem_type: NO_TYPE, arr_len: 0i32, struct_idx: -1i32,
+        tex_sample: TextureSampleKind.SampleF32, tex_fmt: StorageTexFormat.Rgba8Unorm
+    };
+};
+
+pub func:type_arena_init = TypeArena() never fails {
+    List<ShaderType>:ts = raw list_init::<ShaderType>(32i64);
+    // 0: Void
+    drop list_push(@ts, ShaderType{
+        kind: ShaderTypeKind.Void, scalar: ScalarKind.Bool, lanes: 0i32, cols: 0i32,
+        elem_type: NO_TYPE, arr_len: 0i32, struct_idx: -1i32,
+        tex_sample: TextureSampleKind.SampleF32, tex_fmt: StorageTexFormat.Rgba8Unorm
+    });
+    // 1..4: scalars
+    drop list_push(@ts, raw make_scalar_type(ScalarKind.Bool));
+    drop list_push(@ts, raw make_scalar_type(ScalarKind.I32));
+    drop list_push(@ts, raw make_scalar_type(ScalarKind.U32));
+    drop list_push(@ts, raw make_scalar_type(ScalarKind.F32));
+    // 5..16: vec2/3/4 over f32, i32, u32, bool
+    drop list_push(@ts, raw make_vec_type(ScalarKind.F32, 2i32));
+    drop list_push(@ts, raw make_vec_type(ScalarKind.F32, 3i32));
+    drop list_push(@ts, raw make_vec_type(ScalarKind.F32, 4i32));
+    drop list_push(@ts, raw make_vec_type(ScalarKind.I32, 2i32));
+    drop list_push(@ts, raw make_vec_type(ScalarKind.I32, 3i32));
+    drop list_push(@ts, raw make_vec_type(ScalarKind.I32, 4i32));
+    drop list_push(@ts, raw make_vec_type(ScalarKind.U32, 2i32));
+    drop list_push(@ts, raw make_vec_type(ScalarKind.U32, 3i32));
+    drop list_push(@ts, raw make_vec_type(ScalarKind.U32, 4i32));
+    drop list_push(@ts, raw make_vec_type(ScalarKind.Bool, 2i32));
+    drop list_push(@ts, raw make_vec_type(ScalarKind.Bool, 3i32));
+    drop list_push(@ts, raw make_vec_type(ScalarKind.Bool, 4i32));
+
+    pass TypeArena{
+        types: move(ts),
+        structs: raw list_init::<StructTypeMeta>(8i64),
+        fields: raw list_init::<StructFieldMeta>(32i64)
+    };
+};
+
+pub func:type_id_valid = bool(TypeArena->:a, ShaderTypeId:tid_val) never fails {
+    int64:idx = tid_val.id => int64;
+    pass ((idx >= 0i64) && (idx < a.types.count));
+};
+
+pub func:type_get = ShaderType(TypeArena->:a, ShaderTypeId:tid_val) {
+    int64:idx = tid_val.id => int64;
+    if ((idx < 0i64) || (idx >= a.types.count)) { fail EShdType; }
+    pass a.types[idx];
+};
+
+pub func:type_scalar_id = ShaderTypeId(ScalarKind:sc) pure never fails {
+    pick (sc) {
+        (ScalarKind.Bool) { pass TY_BOOL; },
+        (ScalarKind.I32)  { pass TY_I32; },
+        (ScalarKind.U32)  { pass TY_U32; },
+        (ScalarKind.F32)  { pass TY_F32; }
+    }
+};
+
+pub func:type_vec_id = ShaderTypeId(ScalarKind:sc, int32:lanes) {
+    if ((lanes < 2i32) || (lanes > 4i32)) { fail EShdType; }
+    int32:off = lanes -% 2i32;
+    pick (sc) {
+        (ScalarKind.F32)  { pass ShaderTypeId{ id: 5i32 +% off }; },
+        (ScalarKind.I32)  { pass ShaderTypeId{ id: 8i32 +% off }; },
+        (ScalarKind.U32)  { pass ShaderTypeId{ id: 11i32 +% off }; },
+        (ScalarKind.Bool) { pass ShaderTypeId{ id: 14i32 +% off }; }
+    }
+};
+
+func:shader_type_eq = bool(ShaderType:a, ShaderType:b) pure never fails {
+    if (a.kind != b.kind) { pass false; }
+    if (a.scalar != b.scalar) { pass false; }
+    if ((a.lanes != b.lanes) || (a.cols != b.cols)) { pass false; }
+    if ((a.elem_type.id != b.elem_type.id) || (a.arr_len != b.arr_len)) { pass false; }
+    if (a.struct_idx != b.struct_idx) { pass false; }
+    if ((a.tex_sample != b.tex_sample) || (a.tex_fmt != b.tex_fmt)) { pass false; }
+    pass true;
+};
+
+func:type_intern_raw = ShaderTypeId(TypeArena->:a, ShaderType:cand, ShaderLimits:lim) {
+    int64:n = a.types.count;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        if (raw shader_type_eq(a.types[i], cand)) {
+            pass ShaderTypeId{ id: i =>! int32 };
+        }
+        i = i +% 1i64;
+    }
+    if (n >= lim.max_ir_nodes) { fail EShdLimit; }
+    drop list_push(@a.types, cand);
+    pass ShaderTypeId{ id: n =>! int32 };
+};
+
+pub func:type_intern_mat = ShaderTypeId(TypeArena->:a, int32:cols, int32:rows, ShaderLimits:lim) {
+    if ((cols < 2i32) || (cols > 4i32) || (rows < 2i32) || (rows > 4i32)) { fail EShdType; }
+    ShaderType:cand = ShaderType{
+        kind: ShaderTypeKind.Matrix, scalar: ScalarKind.F32, lanes: rows, cols: cols,
+        elem_type: NO_TYPE, arr_len: 0i32, struct_idx: -1i32,
+        tex_sample: TextureSampleKind.SampleF32, tex_fmt: StorageTexFormat.Rgba8Unorm
+    };
+    pass relay type_intern_raw(a, cand, lim);
+};
+
+pub func:type_intern_fixed_array = ShaderTypeId(
+    TypeArena->:a, ShaderTypeId:elem, int32:arr_len, ShaderLimits:lim
+) {
+    if (!(raw type_id_valid(a, elem))) { fail EShdType; }
+    if ((arr_len <= 0i32) || ((arr_len => int64) > lim.max_array_len)) { fail EShdLimit; }
+    ShaderType:et = a.types[elem.id => int64];
+    if ((et.kind == ShaderTypeKind.Void) || (et.kind == ShaderTypeKind.RuntimeArray)
+        || (et.kind == ShaderTypeKind.Texture2d) || (et.kind == ShaderTypeKind.StorageTexture2d)
+        || (et.kind == ShaderTypeKind.Sampler)) {
+        fail EShdType;
+    }
+    ShaderType:cand = ShaderType{
+        kind: ShaderTypeKind.FixedArray, scalar: ScalarKind.Bool, lanes: 0i32, cols: 0i32,
+        elem_type: elem, arr_len: arr_len, struct_idx: -1i32,
+        tex_sample: TextureSampleKind.SampleF32, tex_fmt: StorageTexFormat.Rgba8Unorm
+    };
+    pass relay type_intern_raw(a, cand, lim);
+};
+
+pub func:type_intern_runtime_array = ShaderTypeId(
+    TypeArena->:a, ShaderTypeId:elem, ShaderLimits:lim
+) {
+    if (!(raw type_id_valid(a, elem))) { fail EShdType; }
+    ShaderType:et = a.types[elem.id => int64];
+    if ((et.kind == ShaderTypeKind.Void) || (et.kind == ShaderTypeKind.RuntimeArray)
+        || (et.kind == ShaderTypeKind.Texture2d) || (et.kind == ShaderTypeKind.StorageTexture2d)
+        || (et.kind == ShaderTypeKind.Sampler)) {
+        fail EShdType;
+    }
+    ShaderType:cand = ShaderType{
+        kind: ShaderTypeKind.RuntimeArray, scalar: ScalarKind.Bool, lanes: 0i32, cols: 0i32,
+        elem_type: elem, arr_len: 0i32, struct_idx: -1i32,
+        tex_sample: TextureSampleKind.SampleF32, tex_fmt: StorageTexFormat.Rgba8Unorm
+    };
+    pass relay type_intern_raw(a, cand, lim);
+};
+
+pub func:type_intern_atomic = ShaderTypeId(TypeArena->:a, ScalarKind:sc, ShaderLimits:lim) {
+    if ((sc != ScalarKind.I32) && (sc != ScalarKind.U32)) { fail EShdType; }
+    ShaderType:cand = ShaderType{
+        kind: ShaderTypeKind.Atomic, scalar: sc, lanes: 1i32, cols: 1i32,
+        elem_type: NO_TYPE, arr_len: 0i32, struct_idx: -1i32,
+        tex_sample: TextureSampleKind.SampleF32, tex_fmt: StorageTexFormat.Rgba8Unorm
+    };
+    pass relay type_intern_raw(a, cand, lim);
+};
+
+pub func:type_intern_texture_2d = ShaderTypeId(TypeArena->:a, TextureSampleKind:sk, ShaderLimits:lim) {
+    ShaderType:cand = ShaderType{
+        kind: ShaderTypeKind.Texture2d, scalar: ScalarKind.F32, lanes: 0i32, cols: 0i32,
+        elem_type: NO_TYPE, arr_len: 0i32, struct_idx: -1i32,
+        tex_sample: sk, tex_fmt: StorageTexFormat.Rgba8Unorm
+    };
+    pass relay type_intern_raw(a, cand, lim);
+};
+
+pub func:type_intern_storage_texture_2d = ShaderTypeId(
+    TypeArena->:a, StorageTexFormat:fmt, ShaderLimits:lim
+) {
+    ShaderType:cand = ShaderType{
+        kind: ShaderTypeKind.StorageTexture2d, scalar: ScalarKind.F32, lanes: 0i32, cols: 0i32,
+        elem_type: NO_TYPE, arr_len: 0i32, struct_idx: -1i32,
+        tex_sample: TextureSampleKind.SampleF32, tex_fmt: fmt
+    };
+    pass relay type_intern_raw(a, cand, lim);
+};
+
+pub func:type_intern_sampler = ShaderTypeId(TypeArena->:a, ShaderLimits:lim) {
+    ShaderType:cand = ShaderType{
+        kind: ShaderTypeKind.Sampler, scalar: ScalarKind.Bool, lanes: 0i32, cols: 0i32,
+        elem_type: NO_TYPE, arr_len: 0i32, struct_idx: -1i32,
+        tex_sample: TextureSampleKind.SampleF32, tex_fmt: StorageTexFormat.Rgba8Unorm
+    };
+    pass relay type_intern_raw(a, cand, lim);
+};
+
+// Registers a struct type, enforcing CVE-2026-40393 (<= max_struct_fields), non-empty,
+// struct nesting depth <= max_struct_depth (8), and runtime array only as the last field.
+pub func:type_register_struct = ShaderTypeId(
+    TypeArena->:a, int32:name_idx, fixed StructFieldMeta[]:flds, SourceSpan:span, ShaderLimits:lim
+) {
+    int64:fc = flds.len;
+    if (fc <= 0i64) { fail EShdLayout; }
+    if (fc > lim.max_struct_fields) { fail EShdLimit; }
+    if (a.types.count >= lim.max_ir_nodes) { fail EShdLimit; }
+
+    int32:max_child_depth = 0i32;
+    bool:has_rt_arr = false;
+    int64:i = 0i64;
+    while (i < fc) decreases (fc - i) {
+        ShaderTypeId:ftid = flds[i].ty;
+        if (!(raw type_id_valid(a, ftid))) { fail EShdType; }
+        ShaderType:ft = a.types[ftid.id => int64];
+        if ((ft.kind == ShaderTypeKind.Void) || (ft.kind == ShaderTypeKind.Texture2d)
+            || (ft.kind == ShaderTypeKind.StorageTexture2d) || (ft.kind == ShaderTypeKind.Sampler)) {
+            fail EShdLayout;
+        }
+        if (ft.kind == ShaderTypeKind.RuntimeArray) {
+            if (i != (fc -% 1i64)) { fail EShdLayout; }
+            has_rt_arr = true;
+        }
+        if (ft.kind == ShaderTypeKind.Struct) {
+            int64:sidx = ft.struct_idx => int64;
+            if ((sidx < 0i64) || (sidx >= a.structs.count)) { fail EShdType; }
+            if (a.structs[sidx].has_runtime_array) { fail EShdLayout; }
+            int32:cd = a.structs[sidx].nest_depth;
+            if (cd > max_child_depth) { max_child_depth = cd; }
+        }
+        i = i +% 1i64;
+    }
+
+    int32:my_depth = max_child_depth +% 1i32;
+    if ((my_depth => int64) > lim.max_struct_depth) { fail EShdLimit; }
+
+    int32:fstart = a.fields.count =>! int32;
+    i = 0i64;
+    while (i < fc) decreases (fc - i) {
+        drop list_push(@a.fields, flds[i]);
+        i = i +% 1i64;
+    }
+
+    int32:sidx = a.structs.count =>! int32;
+    drop list_push(@a.structs, StructTypeMeta{
+        name_idx: name_idx,
+        field_start: fstart,
+        field_count: fc =>! int32,
+        nest_depth: my_depth,
+        has_runtime_array: has_rt_arr,
+        span: span
+    });
+
+    int32:tid_out = a.types.count =>! int32;
+    drop list_push(@a.types, ShaderType{
+        kind: ShaderTypeKind.Struct, scalar: ScalarKind.Bool, lanes: 0i32, cols: 0i32,
+        elem_type: NO_TYPE, arr_len: 0i32, struct_idx: sidx,
+        tex_sample: TextureSampleKind.SampleF32, tex_fmt: StorageTexFormat.Rgba8Unorm
+    });
+    pass ShaderTypeId{ id: tid_out };
+};
+
+pub func:type_is_numeric_scalar = bool(ShaderType:t) pure never fails {
+    if (t.kind != ShaderTypeKind.Scalar) { pass false; }
+    pass (t.scalar != ScalarKind.Bool);
+};
+
+// Section 2.1: @gui_fragment params may contain f32, i32, u32, their vectors,
+// matCxR<f32>, and fixed arrays of those (never bool, runtime arrays, atomics, or handles).
+pub func:type_allowed_in_gui_params = bool(TypeArena->:a, ShaderTypeId:tid_val) never fails {
+    int64:cur = tid_val.id => int64;
+    int64:hops = 0i64;
+    while (hops < 16i64) decreases (16i64 - hops) {
+        if ((cur < 0i64) || (cur >= a.types.count)) { pass false; }
+        ShaderType:t = a.types[cur];
+        if (t.kind == ShaderTypeKind.Scalar) { pass (t.scalar != ScalarKind.Bool); }
+        if (t.kind == ShaderTypeKind.Vector) { pass (t.scalar != ScalarKind.Bool); }
+        if (t.kind == ShaderTypeKind.Matrix) { pass (t.scalar == ScalarKind.F32); }
+        if (t.kind == ShaderTypeKind.FixedArray) {
+            cur = t.elem_type.id => int64;
+            hops = hops +% 1i64;
+        } else {
+            pass false;
+        }
+    }
+    pass false;
+};
+
+// --- Deterministic Diagnostics (Sorted by Span; -O0 == -O2) ----------------
+
+#[derive(Copy)]
+pub enum:DiagSeverity = {
+    Error;
+    Warning;
+};
+
+#[derive(Copy)]
+pub enum:DiagCode = {
+    EShdUnsupported;
+    EShdLex;
+    EShdParse;
+    EShdImport;
+    EShdType;
+    EShdRecursion;
+    EShdPurity;
+    EShdUniformity;
+    EShdLoopBound;
+    EShdLimit;
+    EShdLayout;
+    EShdIrInvalid;
+    EShdModuleTooLarge;
+    EShdTargetDeferred;
+    EShdCpuRange;
+    WShdCpuRange;
+    EShdKernelSpan;
+    EShdBundleCorrupt;
+    EShdCheckMismatch;
+};
+
+pub func:diag_code_ord = int32(DiagCode:c) pure never fails {
+    pick (c) {
+        (DiagCode.EShdUnsupported)    { pass 1i32; },
+        (DiagCode.EShdLex)            { pass 2i32; },
+        (DiagCode.EShdParse)          { pass 3i32; },
+        (DiagCode.EShdImport)         { pass 4i32; },
+        (DiagCode.EShdType)           { pass 5i32; },
+        (DiagCode.EShdRecursion)      { pass 6i32; },
+        (DiagCode.EShdPurity)         { pass 7i32; },
+        (DiagCode.EShdUniformity)     { pass 8i32; },
+        (DiagCode.EShdLoopBound)      { pass 9i32; },
+        (DiagCode.EShdLimit)          { pass 10i32; },
+        (DiagCode.EShdLayout)         { pass 11i32; },
+        (DiagCode.EShdIrInvalid)      { pass 12i32; },
+        (DiagCode.EShdModuleTooLarge) { pass 13i32; },
+        (DiagCode.EShdTargetDeferred) { pass 14i32; },
+        (DiagCode.EShdCpuRange)       { pass 15i32; },
+        (DiagCode.WShdCpuRange)       { pass 16i32; },
+        (DiagCode.EShdKernelSpan)     { pass 17i32; },
+        (DiagCode.EShdBundleCorrupt)  { pass 18i32; },
+        (DiagCode.EShdCheckMismatch)  { pass 19i32; }
+    }
+};
+
+pub struct:ShaderDiag = {
+    DiagSeverity:severity;
+    DiagCode:code;
+    int32:module_idx;
+    int32:line;
+    int32:col;
+    int32:span_len;
+    string:message;
+};
+
+pub struct:DiagList = {
+    List<ShaderDiag>:items;
+    int64:max_items;
+    bool:truncated;
+};
+
+pub func:diag_list_new = DiagList(int64:max_items) never fails {
+    int64:cap = is (max_items <= 0i64) : 1i64 : (is (max_items > 64i64) : 64i64 : max_items);
+    pass DiagList{
+        items: raw list_init::<ShaderDiag>(cap),
+        max_items: cap,
+        truncated: false
+    };
+};
+
+pub func:diag_push = NIL(
+    DiagList->:dl, DiagSeverity:sev, DiagCode:code, SourceSpan:span, string:msg
+) never fails {
+    if (dl.items.count >= dl.max_items) {
+        dl.truncated = true;
+        pass NIL;
+    }
+    drop list_push(@dl.items, ShaderDiag{
+        severity: sev,
+        code: code,
+        module_idx: span.module_idx,
+        line: span.line,
+        col: span.col,
+        span_len: span.byte_len,
+        message: string_concat(msg, "")
+    });
+    pass NIL;
+};
+
+pub func:diag_has_errors = bool(DiagList->:dl) never fails {
+    int64:n = dl.items.count;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        if (dl.items[i].severity == DiagSeverity.Error) { pass true; }
+        i = i +% 1i64;
+    }
+    pass false;
+};
+
+func:diag_comes_before = bool(ShaderDiag->:a, ShaderDiag->:b) never fails {
+    if (a.module_idx != b.module_idx) { pass (a.module_idx < b.module_idx); }
+    if (a.line != b.line) { pass (a.line < b.line); }
+    if (a.col != b.col) { pass (a.col < b.col); }
+    if (a.span_len != b.span_len) { pass (a.span_len < b.span_len); }
+    pass ((raw diag_code_ord(a.code)) < (raw diag_code_ord(b.code)));
+};
+
+// Deterministic stable insertion sort of diagnostics by (module_idx, line, col, span_len, code).
+pub func:diag_sort = NIL(DiagList->:dl) never fails {
+    int64:n = dl.items.count;
+    int64:i = 1i64;
+    while (i < n) decreases (n - i) {
+        int64:j = i;
+        while (j > 0i64) decreases j {
+            int64:prev = j -% 1i64;
+            if (raw diag_comes_before(@dl.items[j], @dl.items[prev])) {
+                DiagSeverity:t_sev = dl.items[prev].severity;
+                DiagCode:t_code = dl.items[prev].code;
+                int32:t_mod = dl.items[prev].module_idx;
+                int32:t_line = dl.items[prev].line;
+                int32:t_col = dl.items[prev].col;
+                int32:t_len = dl.items[prev].span_len;
+                string:t_msg = string_concat(dl.items[prev].message, "");
+
+                dl.items[prev].severity = dl.items[j].severity;
+                dl.items[prev].code = dl.items[j].code;
+                dl.items[prev].module_idx = dl.items[j].module_idx;
+                dl.items[prev].line = dl.items[j].line;
+                dl.items[prev].col = dl.items[j].col;
+                dl.items[prev].span_len = dl.items[j].span_len;
+                dl.items[prev].message = string_concat(dl.items[j].message, "");
+
+                dl.items[j].severity = t_sev;
+                dl.items[j].code = t_code;
+                dl.items[j].module_idx = t_mod;
+                dl.items[j].line = t_line;
+                dl.items[j].col = t_col;
+                dl.items[j].span_len = t_len;
+                dl.items[j].message = move(t_msg);
+                j = prev;
+            } else {
+                break;
+            }
+        }
+        i = i +% 1i64;
+    }
+    pass NIL;
+};
+
+// --- In-Memory Source Table (ShaderSourceSet; Zero Library File I/O) -------
+
+pub struct:SourceModule = {
+    string:name;
+    string:source;
+};
+
+pub struct:ShaderSourceSet = {
+    List<SourceModule>:modules;
+};
+
+// Section 4: a module name containing '/', '\', NUL, or starting with '.' is refused so
+// an import can never escape the caller's source table or -I roots.
+pub func:source_module_name_valid = bool(string:name) never fails {
+    fixed uint8[]:b = string_bytes(name);
+    int64:n = b.len;
+    if ((n <= 0i64) || (n > 256i64)) { pass false; }
+    if (b[0i64] == 46u8) { pass false; }   // leading '.'
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        uint8:c = b[i];
+        if ((c == 0u8) || (c == 47u8) || (c == 92u8)) { pass false; }   // NUL, '/', '\'
+        if ((c == 46u8) && ((i +% 1i64) < n) && (b[i +% 1i64] == 46u8)) { pass false; } // ".."
+        i = i +% 1i64;
+    }
+    pass true;
+};
+
+pub func:source_set_new = ShaderSourceSet() never fails {
+    pass ShaderSourceSet{ modules: raw list_init::<SourceModule>(4i64) };
+};
+
+pub func:source_set_find = int64(ShaderSourceSet->:ss, string:name) never fails {
+    int64:n = ss.modules.count;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        if (string_equals(ss.modules[i].name, name)) { pass i; }
+        i = i +% 1i64;
+    }
+    pass -1i64;
+};
+
+pub func:source_set_add = int64(
+    ShaderSourceSet->:ss, string:name, string:source, ShaderLimits:lim
+) {
+    if (!(raw source_module_name_valid(name))) { fail EShdImport; }
+    if ((raw source_set_find(ss, name)) >= 0i64) { fail EShdImport; }
+    fixed uint8[]:sb = string_bytes(source);
+    if (sb.len > lim.max_source_bytes) { fail EShdLex; }
+    int64:idx = ss.modules.count;
+    drop list_push(@ss.modules, SourceModule{ name: string_concat(name, ""), source: string_concat(source, "") });
+    pass idx;
+};
+
+// --- Nitpick DEF-235 Reserved-Word Recogniser (for Reflection Safety) ------
+
+// Returns true iff `text` is a Nitpick reserved keyword (DEF-235, LEXICAL_REFERENCE.md sec 4)
+// that cannot name a binding, field, or variant in generated *_refl.npk / *_cpu_fb.npk files.
+pub func:is_nitpick_reserved_word = bool(string:text) never fails {
+    int64:n = text.len;
+    if (n == 2i64) {
+        pass (string_equals(text, "as") || string_equals(text, "fd") || string_equals(text, "if")
+            || string_equals(text, "in") || string_equals(text, "is") || string_equals(text, "on"));
+    }
+    if (n == 3i64) {
+        pass (string_equals(text, "ERR") || string_equals(text, "NIL") || string_equals(text, "any")
+            || string_equals(text, "cfg") || string_equals(text, "dyn") || string_equals(text, "end")
+            || string_equals(text, "for") || string_equals(text, "gid") || string_equals(text, "mod")
+            || string_equals(text, "nit") || string_equals(text, "old") || string_equals(text, "pid")
+            || string_equals(text, "pub") || string_equals(text, "raw") || string_equals(text, "tid")
+            || string_equals(text, "uid") || string_equals(text, "use"));
+    }
+    if (n == 4i64) {
+        pass (string_equals(text, "NULL") || string_equals(text, "Self") || string_equals(text, "bool")
+            || string_equals(text, "drop") || string_equals(text, "else") || string_equals(text, "enum")
+            || string_equals(text, "exit") || string_equals(text, "fail") || string_equals(text, "fall")
+            || string_equals(text, "func") || string_equals(text, "give") || string_equals(text, "impl")
+            || string_equals(text, "int8") || string_equals(text, "loop") || string_equals(text, "move")
+            || string_equals(text, "nyte") || string_equals(text, "pass") || string_equals(text, "pick")
+            || string_equals(text, "prot") || string_equals(text, "pure") || string_equals(text, "simd")
+            || string_equals(text, "tbb8") || string_equals(text, "then") || string_equals(text, "till")
+            || string_equals(text, "trit") || string_equals(text, "true") || string_equals(text, "unit")
+            || string_equals(text, "when") || string_equals(text, "wild") || string_equals(text, "with"));
+    }
+    if (n == 5i64) {
+        pass (string_equals(text, "Guard") || string_equals(text, "Mutex") || string_equals(text, "Rules")
+            || string_equals(text, "arena") || string_equals(text, "array") || string_equals(text, "assoc")
+            || string_equals(text, "async") || string_equals(text, "await") || string_equals(text, "break")
+            || string_equals(text, "char8") || string_equals(text, "defer") || string_equals(text, "error")
+            || string_equals(text, "fails") || string_equals(text, "false") || string_equals(text, "fixed")
+            || string_equals(text, "flt32") || string_equals(text, "flt64") || string_equals(text, "fmode")
+            || string_equals(text, "frac8") || string_equals(text, "gives") || string_equals(text, "int16")
+            || string_equals(text, "int32") || string_equals(text, "int64") || string_equals(text, "joins")
+            || string_equals(text, "limit") || string_equals(text, "macro") || string_equals(text, "never")
+            || string_equals(text, "prove") || string_equals(text, "range") || string_equals(text, "relay")
+            || string_equals(text, "stack") || string_equals(text, "tbb16") || string_equals(text, "tbb32")
+            || string_equals(text, "tbb64") || string_equals(text, "tfp32") || string_equals(text, "tfp64")
+            || string_equals(text, "trait") || string_equals(text, "tryte") || string_equals(text, "uint8")
+            || string_equals(text, "where") || string_equals(text, "while") || string_equals(text, "wildx"));
+    }
+    if (n == 6i64) {
+        pass (string_equals(text, "Future") || string_equals(text, "Handle") || string_equals(text, "RGuard")
+            || string_equals(text, "Result") || string_equals(text, "RwLock") || string_equals(text, "atomic")
+            || string_equals(text, "buffer") || string_equals(text, "char16") || string_equals(text, "char32")
+            || string_equals(text, "derive") || string_equals(text, "dim256") || string_equals(text, "extern")
+            || string_equals(text, "flt128") || string_equals(text, "flt256") || string_equals(text, "flt512")
+            || string_equals(text, "frac16") || string_equals(text, "frac32") || string_equals(text, "frac64")
+            || string_equals(text, "hidden") || string_equals(text, "inline") || string_equals(text, "int128")
+            || string_equals(text, "int256") || string_equals(text, "int512") || string_equals(text, "is_err")
+            || string_equals(text, "mflags") || string_equals(text, "nodrop") || string_equals(text, "oflags")
+            || string_equals(text, "opaque") || string_equals(text, "result") || string_equals(text, "return")
+            || string_equals(text, "sealed") || string_equals(text, "string") || string_equals(text, "struct")
+            || string_equals(text, "tbb128") || string_equals(text, "tbb256") || string_equals(text, "tfp128")
+            || string_equals(text, "tfp256") || string_equals(text, "thread") || string_equals(text, "uint16")
+            || string_equals(text, "uint32") || string_equals(text, "uint64"));
+    }
+    if (n == 7i64) {
+        pass (string_equals(text, "Barrier") || string_equals(text, "Channel") || string_equals(text, "CondVar")
+            || string_equals(text, "OwnedFd") || string_equals(text, "acq_rel") || string_equals(text, "acquire")
+            || string_equals(text, "complex") || string_equals(text, "cstring") || string_equals(text, "discard")
+            || string_equals(text, "ensures") || string_equals(text, "int1024") || string_equals(text, "int2048")
+            || string_equals(text, "int4096") || string_equals(text, "relaxed") || string_equals(text, "release")
+            || string_equals(text, "seq_cst") || string_equals(text, "uint128") || string_equals(text, "uint256")
+            || string_equals(text, "uint512"));
+    }
+    if (n == 8i64) {
+        pass (string_equals(text, "Optional") || string_equals(text, "acquires") || string_equals(text, "comptime")
+            || string_equals(text, "continue") || string_equals(text, "defaults") || string_equals(text, "noinline")
+            || string_equals(text, "requires") || string_equals(text, "uint1024") || string_equals(text, "uint2048")
+            || string_equals(text, "uint4096"));
+    }
+    if (n == 9i64) {
+        pass (string_equals(text, "decreases") || string_equals(text, "invariant") || string_equals(text, "unbounded"));
+    }
+    if (n == 12i64) { pass string_equals(text, "shared_arena"); }
+    if (n == 13i64) { pass string_equals(text, "assert_static"); }
+    pass false;
+};

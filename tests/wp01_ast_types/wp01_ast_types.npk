@@ -1,0 +1,354 @@
+// WP-SHD-01 (PORT-SHD-01, AT-SHD-01): Contract invariant, limit, type-arena,
+// diagnostic-sorting, source-table, reserved-word, and NIKOS soundness tests.
+mod:wp01_ast_types;
+
+use "../../src/contracts/ast_types.npk".*;
+
+func:err_tag = int32(Error:e) never fails {
+    pick (e) {
+        (EShdUnsupported)    { pass 1i32; },
+        (EShdLex)            { pass 2i32; },
+        (EShdParse)          { pass 3i32; },
+        (EShdImport)         { pass 4i32; },
+        (EShdType)           { pass 5i32; },
+        (EShdRecursion)      { pass 6i32; },
+        (EShdPurity)         { pass 7i32; },
+        (EShdUniformity)     { pass 8i32; },
+        (EShdLoopBound)      { pass 9i32; },
+        (EShdLimit)          { pass 10i32; },
+        (EShdLayout)         { pass 11i32; },
+        (EShdIrInvalid)      { pass 12i32; },
+        (EShdModuleTooLarge) { pass 13i32; },
+        (EShdTargetDeferred) { pass 14i32; },
+        (EShdCpuRange)       { pass 15i32; },
+        (EShdKernelSpan)     { pass 16i32; },
+        (EShdBundleCorrupt)  { pass 17i32; },
+        (EShdCheckMismatch)  { pass 18i32; },
+        (*)                  { pass 99i32; }
+    }
+};
+
+// Loop-free NIKOS proof harness exercising all pure contract predicates and tables.
+pub func:nikos_proof_harness = int32() never fails {
+    if ((raw stage_bit(ShaderStage.Vertex)) != STAGE_BIT_VERTEX) { pass 1i32; }
+    if ((raw stage_bit(ShaderStage.Fragment)) != STAGE_BIT_FRAGMENT) { pass 2i32; }
+    if ((raw stage_bit(ShaderStage.Compute)) != STAGE_BIT_COMPUTE) { pass 3i32; }
+    if ((raw stage_bit(ShaderStage.GuiFragment)) != STAGE_BIT_GUI_FRAGMENT) { pass 4i32; }
+
+    if ((raw layout_mode_code(LayoutMode.ScalarVk14)) != LAYOUT_SCALAR_VK14) { pass 5i32; }
+    if ((raw layout_mode_code(LayoutMode.Std430Wgsl)) != LAYOUT_STD430_WGSL) { pass 6i32; }
+    if ((raw layout_mode_code(LayoutMode.HlslCbuffer)) != LAYOUT_HLSL_CBUFFER) { pass 7i32; }
+    if ((raw layout_mode_code(LayoutMode.Std140)) != LAYOUT_STD140) { pass 8i32; }
+
+    if (!(raw builtin_is_uniform_source(BuiltinKind.WorkgroupId))) { pass 9i32; }
+    if (!(raw builtin_is_uniform_source(BuiltinKind.NumWorkgroups))) { pass 10i32; }
+    if (raw builtin_is_uniform_source(BuiltinKind.GlobalInvocationId)) { pass 11i32; }
+    if (raw builtin_is_uniform_source(BuiltinKind.Position)) { pass 12i32; }
+
+    if (!(raw builtin_allowed_in_gui_fragment(BuiltinFunc.Smoothstep))) { pass 13i32; }
+    if (!(raw builtin_allowed_in_gui_fragment(BuiltinFunc.Atan2))) { pass 14i32; }
+    if (!(raw builtin_allowed_in_gui_fragment(BuiltinFunc.Normalize))) { pass 15i32; }
+    if (raw builtin_allowed_in_gui_fragment(BuiltinFunc.Dpdx)) { pass 16i32; }
+    if (raw builtin_allowed_in_gui_fragment(BuiltinFunc.TextureSample)) { pass 17i32; }
+    if (raw builtin_allowed_in_gui_fragment(BuiltinFunc.WorkgroupBarrier)) { pass 18i32; }
+    if (raw builtin_allowed_in_gui_fragment(BuiltinFunc.Asin)) { pass 19i32; }
+
+    if (!(raw builtin_requires_uniform_cf(BuiltinFunc.Dpdx))) { pass 20i32; }
+    if (!(raw builtin_requires_uniform_cf(BuiltinFunc.FwidthFine))) { pass 21i32; }
+    if (!(raw builtin_requires_uniform_cf(BuiltinFunc.TextureSample))) { pass 22i32; }
+    if (!(raw builtin_requires_uniform_cf(BuiltinFunc.WorkgroupBarrier))) { pass 23i32; }
+    if (raw builtin_requires_uniform_cf(BuiltinFunc.TextureSampleLevel)) { pass 24i32; }
+    if (raw builtin_requires_uniform_cf(BuiltinFunc.TextureLoad)) { pass 25i32; }
+
+    ShaderLimits:l14 = raw shader_limits_for_vk(VulkanVersion.Vk14);
+    ShaderLimits:l13 = raw shader_limits_for_vk(VulkanVersion.Vk13);
+    if (!(raw shader_limits_valid(l14))) { pass 26i32; }
+    if (!(raw shader_limits_valid(l13))) { pass 27i32; }
+    if ((l14.max_push_constant_bytes != 256i64) || (l13.max_push_constant_bytes != 128i64)) { pass 28i32; }
+    if ((l14.max_workgroup_invocations != 256i64) || (l13.max_workgroup_invocations != 128i64)) { pass 29i32; }
+
+    ShaderLimits:bad_fields = l14;
+    bad_fields.max_struct_fields = 129i64;
+    if (raw shader_limits_valid(bad_fields)) { pass 30i32; }
+
+    ShaderLimits:bad_zero = l14;
+    bad_zero.max_ast_depth = 0i64;
+    if (raw shader_limits_valid(bad_zero)) { pass 31i32; }
+
+    if ((raw type_scalar_id(ScalarKind.F32)).id != TY_F32.id) { pass 32i32; }
+    Result<ShaderTypeId>:rv = type_vec_id(ScalarKind.F32, 4i32);
+    if (rv.is_error) { pass 33i32; }
+    if (rv.value.id != TY_VEC4_F32.id) { pass 34i32; }
+    Result<ShaderTypeId>:rv_bad = type_vec_id(ScalarKind.F32, 5i32);
+    if (!rv_bad.is_error) { pass 35i32; }
+
+    if ((raw diag_code_ord(DiagCode.EShdUnsupported)) >= (raw diag_code_ord(DiagCode.WShdCpuRange))) { pass 36i32; }
+    pass 0i32;
+};
+
+func:make_field = StructFieldMeta(int32:nm, ShaderTypeId:ty) pure never fails {
+    pass StructFieldMeta{
+        name_idx: nm, ty: ty,
+        has_range: false, range_lo_bits: 0u32, range_hi_bits: 0u32,
+        has_location: false, location: 0i32,
+        builtin: BuiltinKind.None, interp: InterpMode.Perspective,
+        has_blend_src: false, blend_src: 0i32,
+        span: NO_SPAN
+    };
+};
+
+func:test_type_arena = int32() never fails {
+    ShaderLimits:lim = SHADER_DEFAULT_LIMITS;
+    TypeArena:ta = raw type_arena_init();
+    if (ta.types.count != 17i64) { pass 40i32; }
+
+    // Pre-interned scalars & vectors check
+    Result<ShaderType>:rf = type_get(@ta, TY_VEC3_F32);
+    if (rf.is_error) { pass 41i32; }
+    if ((rf.value.kind != ShaderTypeKind.Vector) || (rf.value.scalar != ScalarKind.F32) || (rf.value.lanes != 3i32)) {
+        pass 42i32;
+    }
+    Result<ShaderType>:r_oob = type_get(@ta, NO_TYPE);
+    if (!r_oob.is_error) { pass 43i32; }
+    if ((raw err_tag(r_oob.err)) != 5i32) { pass 43i32; }
+
+    // Interning deduplicates identical matrices, arrays, atomics, textures, samplers
+    Result<ShaderTypeId>:m1 = type_intern_mat(@ta, 4i32, 4i32, lim);
+    if (m1.is_error) { pass 44i32; }
+    Result<ShaderTypeId>:m2 = type_intern_mat(@ta, 4i32, 4i32, lim);
+    if (m2.is_error) { pass 45i32; }
+    if (m1.value.id != m2.value.id) { pass 46i32; }
+
+    Result<ShaderTypeId>:mbad = type_intern_mat(@ta, 1i32, 4i32, lim);
+    if (!mbad.is_error) { pass 47i32; }
+
+    Result<ShaderTypeId>:a1 = type_intern_fixed_array(@ta, TY_F32, 64i32, lim);
+    if (a1.is_error) { pass 48i32; }
+    Result<ShaderTypeId>:a2 = type_intern_fixed_array(@ta, TY_F32, 64i32, lim);
+    if (a2.is_error) { pass 49i32; }
+    if (a1.value.id != a2.value.id) { pass 50i32; }
+
+    // Fixed array > 65536 rejected with EShdLimit
+    Result<ShaderTypeId>:a_over = type_intern_fixed_array(@ta, TY_F32, 65537i32, lim);
+    if (!a_over.is_error) { pass 51i32; }
+    if ((raw err_tag(a_over.err)) != 10i32) { pass 51i32; }
+
+    // @gui_fragment params allowed-type rules
+    if (!(raw type_allowed_in_gui_params(@ta, TY_F32))) { pass 52i32; }
+    if (!(raw type_allowed_in_gui_params(@ta, TY_VEC4_F32))) { pass 52i32; }
+    if (!(raw type_allowed_in_gui_params(@ta, m1.value))) { pass 52i32; }
+    if (!(raw type_allowed_in_gui_params(@ta, a1.value))) { pass 52i32; }
+    if (raw type_allowed_in_gui_params(@ta, TY_BOOL)) { pass 53i32; }
+    if (raw type_allowed_in_gui_params(@ta, TY_VEC2_BOOL)) { pass 53i32; }
+
+    Result<ShaderTypeId>:rt_arr = type_intern_runtime_array(@ta, TY_U32, lim);
+    if (rt_arr.is_error) { pass 54i32; }
+    if (raw type_allowed_in_gui_params(@ta, rt_arr.value)) { pass 55i32; }
+
+    Result<ShaderTypeId>:atm_ok = type_intern_atomic(@ta, ScalarKind.U32, lim);
+    if (atm_ok.is_error) { pass 56i32; }
+    if (raw type_allowed_in_gui_params(@ta, atm_ok.value)) { pass 56i32; }
+    Result<ShaderTypeId>:atm_bad = type_intern_atomic(@ta, ScalarKind.F32, lim);
+    if (!atm_bad.is_error) { pass 57i32; }
+
+    Result<ShaderTypeId>:tex = type_intern_texture_2d(@ta, TextureSampleKind.SampleF32, lim);
+    if (tex.is_error) { pass 58i32; }
+    Result<ShaderTypeId>:stex = type_intern_storage_texture_2d(@ta, StorageTexFormat.Rgba8Unorm, lim);
+    if (stex.is_error) { pass 58i32; }
+    Result<ShaderTypeId>:smp = type_intern_sampler(@ta, lim);
+    if (smp.is_error) { pass 58i32; }
+
+    // CVE-2026-40393: 128 fields succeeds, 129 fields fails with EShdLimit
+    StructFieldMeta[129]:many = [];
+    int64:i = 0i64;
+    while (i < 129i64) decreases (129i64 - i) {
+        many[i] = raw make_field(i =>! int32, TY_F32);
+        i = i +% 1i64;
+    }
+    Result<ShaderTypeId>:s128 = type_register_struct(@ta, 1i32, many[0i64...128i64], NO_SPAN, lim);
+    if (s128.is_error) { pass 59i32; }
+    Result<ShaderTypeId>:s129 = type_register_struct(@ta, 2i32, many[0i64...129i64], NO_SPAN, lim);
+    if (!s129.is_error) { pass 60i32; }
+    if ((raw err_tag(s129.err)) != 10i32) { pass 60i32; }
+
+    // Runtime array allowed ONLY as last field; refused in the middle or nested
+    StructFieldMeta[2]:rt_mid = [
+        raw make_field(0i32, rt_arr.value),
+        raw make_field(1i32, TY_U32)
+    ];
+    Result<ShaderTypeId>:s_mid = type_register_struct(@ta, 3i32, rt_mid[0i64...2i64], NO_SPAN, lim);
+    if (!s_mid.is_error) { pass 61i32; }
+    if ((raw err_tag(s_mid.err)) != 11i32) { pass 61i32; }
+
+    StructFieldMeta[2]:rt_last = [
+        raw make_field(0i32, TY_U32),
+        raw make_field(1i32, rt_arr.value)
+    ];
+    Result<ShaderTypeId>:s_last = type_register_struct(@ta, 4i32, rt_last[0i64...2i64], NO_SPAN, lim);
+    if (s_last.is_error) { pass 62i32; }
+
+    // Embedding a struct that has a runtime array inside another struct -> EShdLayout
+    StructFieldMeta[1]:wrap_rt = [raw make_field(0i32, s_last.value)];
+    Result<ShaderTypeId>:s_wrap = type_register_struct(@ta, 5i32, wrap_rt[0i64...1i64], NO_SPAN, lim);
+    if (!s_wrap.is_error) { pass 63i32; }
+    if ((raw err_tag(s_wrap.err)) != 11i32) { pass 63i32; }
+
+    // Struct nesting depth: 8 succeeds, 9 fails with EShdLimit
+    ShaderTypeId:cur = TY_F32;
+    i = 0i64;
+    while (i < 8i64) decreases (8i64 - i) {
+        StructFieldMeta[1]:one = [raw make_field(0i32, cur)];
+        Result<ShaderTypeId>:rs = type_register_struct(@ta, (10i64 + i) =>! int32, one[0i64...1i64], NO_SPAN, lim);
+        if (rs.is_error) { pass 64i32; }
+        cur = rs.value;
+        i = i +% 1i64;
+    }
+    StructFieldMeta[1]:too_deep = [raw make_field(0i32, cur)];
+    Result<ShaderTypeId>:s_deep = type_register_struct(@ta, 99i32, too_deep[0i64...1i64], NO_SPAN, lim);
+    if (!s_deep.is_error) { pass 65i32; }
+    if ((raw err_tag(s_deep.err)) != 10i32) { pass 65i32; }
+
+    pass 0i32;
+};
+
+func:test_diags = int32() never fails {
+    DiagList:dl = raw diag_list_new(64i64);
+    if (raw diag_has_errors(@dl)) { pass 70i32; }
+
+    drop diag_push(@dl, DiagSeverity.Warning, DiagCode.WShdCpuRange,
+        SourceSpan{ module_idx: 0i32, byte_off: 40i32, byte_len: 5i32, line: 5i32, col: 3i32 }, "warn");
+    if (raw diag_has_errors(@dl)) { pass 71i32; }
+
+    drop diag_push(@dl, DiagSeverity.Error, DiagCode.EShdType,
+        SourceSpan{ module_idx: 0i32, byte_off: 10i32, byte_len: 4i32, line: 2i32, col: 8i32 }, "err2");
+    drop diag_push(@dl, DiagSeverity.Error, DiagCode.EShdLex,
+        SourceSpan{ module_idx: 0i32, byte_off: 4i32, byte_len: 1i32, line: 2i32, col: 2i32 }, "err1");
+    drop diag_push(@dl, DiagSeverity.Error, DiagCode.EShdParse,
+        SourceSpan{ module_idx: 0i32, byte_off: 0i32, byte_len: 3i32, line: 1i32, col: 1i32 }, "err0");
+
+    if (!(raw diag_has_errors(@dl))) { pass 72i32; }
+    drop diag_sort(@dl);
+    if ((dl.items.count != 4i64)
+        || (dl.items[0i64].line != 1i32)
+        || (dl.items[1i64].line != 2i32) || (dl.items[1i64].col != 2i32)
+        || (dl.items[2i64].line != 2i32) || (dl.items[2i64].col != 8i32)
+        || (dl.items[3i64].line != 5i32)) {
+        pass 73i32;
+    }
+
+    // Cap enforcement at 64 diagnostics
+    DiagList:cap_dl = raw diag_list_new(64i64);
+    int64:k = 0i64;
+    while (k < 70i64) decreases (70i64 - k) {
+        drop diag_push(@cap_dl, DiagSeverity.Error, DiagCode.EShdParse,
+            SourceSpan{ module_idx: 0i32, byte_off: k =>! int32, byte_len: 1i32, line: (k +% 1i64) =>! int32, col: 1i32 }, "e");
+        k = k +% 1i64;
+    }
+    if ((cap_dl.items.count != 64i64) || (!cap_dl.truncated)) { pass 74i32; }
+    pass 0i32;
+};
+
+func:test_source_set_and_keywords = int32() never fails {
+    ShaderLimits:lim = SHADER_DEFAULT_LIMITS;
+    ShaderSourceSet:ss = raw source_set_new();
+
+    // Unsafe module names refused (path traversal, slashes, leading dot, empty)
+    if (raw source_module_name_valid("")) { pass 80i32; }
+    if (raw source_module_name_valid(".hidden")) { pass 80i32; }
+    if (raw source_module_name_valid("../escape")) { pass 80i32; }
+    if (raw source_module_name_valid("dir/mod")) { pass 80i32; }
+    if (raw source_module_name_valid("dir\\mod")) { pass 80i32; }
+    if (raw source_module_name_valid("a..b")) { pass 80i32; }
+    if (!(raw source_module_name_valid("ui.oklch_picker"))) { pass 81i32; }
+
+    Result<int64>:r0 = source_set_add(@ss, "main", "fn main() {}", lim);
+    if (r0.is_error) { pass 82i32; }
+    if (r0.value != 0i64) { pass 82i32; }
+
+    // Duplicate module refused with EShdImport
+    Result<int64>:rdup = source_set_add(@ss, "main", "fn main() {}", lim);
+    if (!rdup.is_error) { pass 83i32; }
+    if ((raw err_tag(rdup.err)) != 4i32) { pass 83i32; }
+
+    // Path traversal refused with EShdImport
+    Result<int64>:rbad = source_set_add(@ss, "../etc", "x", lim);
+    if (!rbad.is_error) { pass 84i32; }
+    if ((raw err_tag(rbad.err)) != 4i32) { pass 84i32; }
+
+    // Oversize source refused with EShdLex
+    ShaderLimits:tiny = lim;
+    tiny.max_source_bytes = 4i64;
+    Result<int64>:rbig = source_set_add(@ss, "big", "12345", tiny);
+    if (!rbig.is_error) { pass 85i32; }
+    if ((raw err_tag(rbig.err)) != 2i32) { pass 85i32; }
+
+    if ((raw source_set_find(@ss, "main")) != 0i64) { pass 86i32; }
+    if ((raw source_set_find(@ss, "missing")) != -1i64) { pass 86i32; }
+
+    // DEF-235 Nitpick keyword recogniser spot checks
+    if (!(raw is_nitpick_reserved_word("result"))) { pass 87i32; }
+    if (!(raw is_nitpick_reserved_word("range"))) { pass 87i32; }
+    if (!(raw is_nitpick_reserved_word("limit"))) { pass 87i32; }
+    if (!(raw is_nitpick_reserved_word("end"))) { pass 87i32; }
+    if (!(raw is_nitpick_reserved_word("fd"))) { pass 87i32; }
+    if (!(raw is_nitpick_reserved_word("pid"))) { pass 87i32; }
+    if (!(raw is_nitpick_reserved_word("stack"))) { pass 87i32; }
+    if (!(raw is_nitpick_reserved_word("discard"))) { pass 87i32; }
+    if (!(raw is_nitpick_reserved_word("assert_static"))) { pass 87i32; }
+    if (raw is_nitpick_reserved_word("in_uv")) { pass 88i32; }
+    if (raw is_nitpick_reserved_word("rect_px")) { pass 88i32; }
+    if (raw is_nitpick_reserved_word("time_s")) { pass 88i32; }
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 0i64) { exit 2i32; }
+    int32:rc = raw nikos_proof_harness();
+    if (rc != 0i32) { exit rc; }
+    rc = raw test_type_arena();
+    if (rc != 0i32) { exit rc; }
+    rc = raw test_diags();
+    if (rc != 0i32) { exit rc; }
+    rc = raw test_source_set_and_keywords();
+    if (rc != 0i32) { exit rc; }
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (EShdUnsupported)    { exit 71i32; },
+        (EShdLex)            { exit 72i32; },
+        (EShdParse)          { exit 73i32; },
+        (EShdImport)         { exit 74i32; },
+        (EShdType)           { exit 75i32; },
+        (EShdRecursion)      { exit 76i32; },
+        (EShdPurity)         { exit 77i32; },
+        (EShdUniformity)     { exit 78i32; },
+        (EShdLoopBound)      { exit 79i32; },
+        (EShdLimit)          { exit 80i32; },
+        (EShdLayout)         { exit 81i32; },
+        (EShdIrInvalid)      { exit 82i32; },
+        (EShdModuleTooLarge) { exit 83i32; },
+        (EShdTargetDeferred) { exit 84i32; },
+        (EShdCpuRange)       { exit 85i32; },
+        (EShdKernelSpan)     { exit 86i32; },
+        (EShdBundleCorrupt)  { exit 87i32; },
+        (EShdCheckMismatch)  { exit 88i32; },
+        (OutOfBounds)        { exit 94i32; },
+        (IntOverflow)        { exit 93i32; },
+        (DivByZero)          { exit 97i32; },
+        (DivOverflow)        { exit 98i32; },
+        (ShiftRange)         { exit 115i32; },
+        (LimitViolated)      { exit 109i32; },
+        (DecreasesViolated)  { exit 108i32; },
+        (HeapOom)            { exit 92i32; },
+        (HeapBadRequest)     { exit 91i32; },
+        (StackExhausted)     { exit 106i32; },
+        (MachineFault)       { exit 107i32; },
+        (Unreachable)        { exit 95i32; },
+        (WildLeak)           { exit 96i32; },
+        (DriverLeak)         { exit 103i32; },
+        (*)                  { exit 99i32; }
+    }
+    exit 9i32;
+};
