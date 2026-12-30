@@ -1311,9 +1311,14 @@ pub func:q16_from_f32_clamped = int32(flt32:x) pure never fails {
     if (x != x) { pass 0i32; }
     if (x <= -32768.0f32) { pass Q16_MIN; }
     if (x >= 32767.99998f32) { pass Q16_MAX; }
-    flt64:scaled = (x => flt64) * 65536.0f64;
+    flt64:scaled = (x => flt64) * 65536.0f64;                     // exact
     flt64:rounded = is (scaled >= 0.0f64) : (scaled + 0.5f64) : (scaled - 0.5f64);
     int64:qi = rounded =>! int64;
+    // An exact half goes to the even neighbour, as in `q16_from_f32_bits_clamped`.
+    flt64:off = (qi =>! flt64) - scaled;
+    if (((off == 0.5f64) || (off == -0.5f64)) && ((qi & 1i64) != 0i64)) {
+        qi = is (qi > 0i64) : (qi -% 1i64) : (qi +% 1i64);
+    }
     pass raw sat64(qi);
 };
 
