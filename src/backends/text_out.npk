@@ -1,0 +1,59 @@
+// Shared by the generators of Nitpick source (WP-SHD-14, WP-SHD-15): text as a growing byte list, since
+// joining strings copies what is already written every time.
+//
+// Zero C/C++ dependencies, zero floating-point ops, zero recursion, zero wildx.
+mod:text_out;
+
+pub func:put = NIL(List<uint8>->:out, string:s) never fails {
+    fixed uint8[]:b = string_bytes(s);
+    int64:n = b.len;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        drop list_push(out, b[i]);
+        i = i +% 1i64;
+    }
+    pass NIL;
+};
+
+pub func:put_int = NIL(List<uint8>->:out, int64:v) never fails {
+    uint8[20]:digits = [48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8];
+    int64:x = is (v < 0i64) : (0i64 -% v) : v;
+    if (v < 0i64) { drop list_push(out, 45u8); }
+    int64:n = 0i64;
+    while ((n < 20i64) && ((x > 0i64) || (n == 0i64))) decreases (20i64 - n) {
+        digits[n] = (48i64 +% (x % 10i64)) =>! uint8;
+        x = x / 10i64;
+        n = n +% 1i64;
+    }
+    while (n > 0i64) decreases n {
+        n = n -% 1i64;
+        drop list_push(out, digits[n]);
+    }
+    pass NIL;
+};
+
+// `-2147483648i32` is no literal: its digits are read before the sign.
+pub func:put_i32_literal = NIL(List<uint8>->:out, int64:v) never fails {
+    if (v <= -2147483648i64) { drop put(out, "(-2147483647i32 -% 1i32)"); pass NIL; }
+    drop put_int(out, v);
+    drop put(out, "i32");
+    pass NIL;
+};
+
+pub func:to_text = string(List<uint8>->:b) never fails {
+    if (b.count == 0i64) { pass string_concat("", ""); }
+    fixed uint8[]:view = (<-b)[0i64...b.count];
+    pass string_concat(string_from_bytes(view.ptr, view.len), "");
+};
+
+// Appends a whole buffer.
+pub func:put_text = NIL(List<uint8>->:out, List<uint8>->:part) never fails {
+    int64:n = part.count;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        uint8:c = (<-part)[i];
+        drop list_push(out, c);
+        i = i +% 1i64;
+    }
+    pass NIL;
+};

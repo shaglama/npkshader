@@ -265,7 +265,7 @@ def check_goldens(texts: dict[str, str]) -> None:
 
 def check_ir(ll_path: Path) -> int:
     fns = {m[1] or m[2]: m[3] for m in FUNCTION_RE.finditer(ll_path.read_text(encoding="utf-8"))}
-    fns = {k: v for k, v in fns.items() if k.startswith("npk.emit_npk_reflection.") and ".vt." not in k}
+    fns = {k: v for k, v in fns.items() if k.startswith(("npk.emit_npk_reflection.", "npk.text_out.")) and ".vt." not in k}
     assert len(fns) >= 40, f"expected >= 40 generator functions in the IR, found {len(fns)}"
     for what, pattern in (("floating-point op", FLOAT_RE), ("indirect call", INDIRECT_RE)):
         found = [f"{nm}: {ln.strip()}" for nm, body in fns.items() for ln in body.splitlines() if pattern.search(ln.split('c"')[0])]

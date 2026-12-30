@@ -36,6 +36,7 @@ CASES = ROOT / "tests/wp11_emit_spirv/cases"
 CORPUS = ROOT / "tests/corpus"
 GOLDEN = ROOT / "tests/golden/spirv"
 EMITTER = ROOT / "src/backends/emit_spirv_1_6.npk"
+BLOCK_ORDER = ROOT / "src/backends/block_order.npk"
 
 FLOAT_RE = re.compile(
     r"\b(?:half|bfloat|float|double|fp128|x86_fp80|ppc_fp128|"
@@ -125,7 +126,7 @@ def spirv_val(directory: Path, names: list[str]) -> str:
 
 def check_ir(ll_path: Path) -> int:
     fns = {m[1] or m[2]: m[3] for m in FUNCTION_RE.finditer(ll_path.read_text(encoding="utf-8"))}
-    fns = {k: v for k, v in fns.items() if k.startswith("npk.emit_spirv_1_6.") and ".vt." not in k}
+    fns = {k: v for k, v in fns.items() if k.startswith(("npk.emit_spirv_1_6.", "npk.block_order.")) and ".vt." not in k}
     assert len(fns) >= 60, f"expected >= 60 emitter functions in the IR, found {len(fns)}"
     for what, pattern in (("floating-point op", FLOAT_RE), ("indirect call", INDIRECT_RE)):
         found = [f"{nm}: {ln.strip()}" for nm, body in fns.items() for ln in body.splitlines() if pattern.search(ln)]
@@ -192,13 +193,14 @@ def build_o0(program: Path, out: Path) -> Path:
 
 def caught(item: tuple[str, str, str], work: Path) -> str:
     name, target, repl = item
-    source = EMITTER.read_text(encoding="utf-8")
-    assert source.count(target) == 1, f"planted fault {name}: its target is not unique in the emitter"
+    sources = {f: f.read_text(encoding="utf-8") for f in (EMITTER, BLOCK_ORDER)}
+    assert sum(t.count(target) for t in sources.values()) == 1, f"planted fault {name}: its target is not unique in the emitter"
+    file, source = next((f, t) for f, t in sources.items() if target in t)
     copy = work / name
     shutil.copytree(ROOT / "src", copy / "src")
     (copy / "tests/wp11_emit_spirv").mkdir(parents=True)
     shutil.copy2(PROG, copy / "tests/wp11_emit_spirv")
-    (copy / "src/backends/emit_spirv_1_6.npk").write_text(source.replace(target, repl), encoding="utf-8")
+    (copy / file.relative_to(ROOT)).write_text(source.replace(target, repl), encoding="utf-8")
     exe = build_o0(copy / "tests/wp11_emit_spirv/wp11_emit_spirv.npk", copy / "bin")
     try:
         check_rules(emit(exe, copy / "out"))

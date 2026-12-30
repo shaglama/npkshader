@@ -1,0 +1,26 @@
+// Every f32 built-in of the @gui_fragment set and every matrix product, on arguments inside Q16.16.
+struct Knobs { @range(0.0, 1.0) k: f32, page: u32, rot: mat2x2<f32>, tilt: mat3x3<f32>, wide: mat2x4<f32>, };
+@gui_fragment
+fn math(in_uv: vec2<f32>, rect_px: vec2<f32>, time_s: f32, params: Knobs) -> vec4<f32> {
+    let p = in_uv * 4.0 - 2.0;
+    let r = length(p);
+    let q = vec3<f32>(p, params.k);
+    var c = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    switch params.page {
+        case 0u: { c = vec4<f32>(sin(p.x * 3.0), cos(p.y * 3.0), sin(time_s + r), 1.0) * 0.5 + 0.5; }
+        case 1u: { c = vec4<f32>(tan(p.x * 0.7) * 0.2, atan(p.y) * 0.3, atan2(p.y, p.x) * 0.15, 0.0) + 0.5; }
+        case 2u: { c = vec4<f32>(exp(p.x) * 0.1, exp2(p.y) * 0.2, log(r + 0.1) * 0.2 + 0.5, log2(r + 0.1) * 0.15 + 0.5); }
+        case 3u: { c = vec4<f32>(sqrt(abs(p.x)) * 0.6, inverseSqrt(r + 0.2) * 0.4, pow(in_uv.x, 2.2), pow(in_uv.y + 0.5, -1.5) * 0.3); }
+        case 4u: { c = vec4<f32>(normalize(p) * 0.5 + 0.5, distance(p, vec2<f32>(0.5, -0.5)) * 0.25, dot(p, p.yx) * 0.1 + 0.5); }
+        case 5u: { c = vec4<f32>(normalize(q) * 0.5 + 0.5, length(q) * 0.3); }
+        case 6u: { c = vec4<f32>(params.rot * p * 0.2 + 0.5, (p * params.rot) * 0.2 + 0.5); }  //~ can reach -131072 and 131072 | can reach -131072 and 131072
+        case 7u: { c = vec4<f32>(params.tilt * q * 0.1 + 0.5, (params.wide * p).w * 0.1 + 0.5); }  //~ can reach -163840 and 163839 | can reach -131072 and 131072
+        case 8u: { let m = params.tilt * params.tilt + params.tilt * 0.5 - params.tilt; c = vec4<f32>((m * q) * 0.05 + 0.5, (vec4<f32>(q, 1.0) * params.wide).y * 0.1 + 0.5); }  //~ can reach -3221225470 and 3221225472 | can reach -49152 and 49151 | can reach -65535 and 65535 | can reach -163840 and 163839 | can reach -196608 and 196607
+        case 9u: { c = vec4<f32>(floor(p.x) * 0.25 + 0.5, ceil(p.y) * 0.25 + 0.5, round(p.x * 2.0) * 0.1 + 0.5, trunc(p.y * 1.5) * 0.15 + 0.5); }
+        case 10u: { c = vec4<f32>(fract(p.x * 1.5), sign(p.x) * 0.5 + 0.5, step(p.x, p.y), smoothstep(-1.0, 1.5, p.x + p.y)); }
+        case 11u: { c = vec4<f32>(min(p.x, p.y), max(p.x, p.y), clamp(p.x, -0.5, 0.75), saturate(p.y)) * 0.4 + 0.5; }
+        case 12u: { c = vec4<f32>(mix(p.x, p.y, 0.3), abs(p.x) - 1.0, p.x % 0.7, p.y / (r + 0.25)) * 0.3 + 0.5; }
+        default: { c = vec4<f32>(select(p.x, -p.y, r > 1.0), mix(vec2<f32>(0.1, 0.9), in_uv, vec2<f32>(0.25, 0.75)), -(-r) * 0.25) * 0.5; }
+    }
+    return c;
+}

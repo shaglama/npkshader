@@ -16,5 +16,11 @@
       "interval"
     ],
     "unproven": {}
+  },
+  "wp15_cpu_kernel": {
+    "domains": [
+      "interval"
+    ],
+    "unproven": {}
   }
 }

@@ -1,0 +1,2062 @@
+// PORT-SHD-10 (WP-SHD-15, AT-SHD-17): writes the `*_cpu_fb.npk` CPU kernel of a shader's `@gui_fragment`
+// entry points, for the frames drawn without a GPU.
+//
+// The generated module exports, for an entry point `name`,
+//   eval_<name>_tile_q16(dst, stride_bytes, x0, y0, w, h, rect_w, rect_h, time_q16[, params])
+// which writes a tile of `Bgra8Premul` pixels, four at a time (blueprint section 2.5).
+//
+// How a function is translated. Every IR function becomes one Nitpick function over four lanes (pixels):
+//   - A value is one `simd<int32, 4>` per component: `f32` as `Q16.16`, `i32` and `u32` as they are, `bool`
+//     as `0` or `-1`. Swizzles, constructors and component writes only rename components. Arrays and structs
+//     are arrays of lane vectors, one per word; the parameters are one block of words all lanes share.
+//   - There are no branches. Each block has a mask of the lanes that reach it, computed from the masks of
+//     the blocks before it; a store takes effect in those lanes. Blocks that every lane of the function
+//     reaches store plainly.
+//   - A loop runs while a lane is in it, at most its bound plus one times. A lane that has left keeps its
+//     values: its mask bit is clear.
+//   - Every operation that could trap is a `q16_rt` function, so no input can make a kernel trap. What is
+//     written inline is `+% -% *%`, the bitwise operators and comparisons.
+//
+// The interpreter (PORT-SHD-15) must compute the same bits, so this is part of the contract: `matrix * vector`,
+// `vector * matrix` and `matrix * matrix` are one `q16_dot` per result component; a `Q16.16` `%` is `i32_rem`;
+// `distance` is `length` of the difference; `normalize` is `q16_normalize4` padded with zeros; an index
+// outside an array reads `0`.
+//
+// Input contract: the IR passed `verify_ir_module` and Passes S1..S4, as for every back end.
+//
+// Zero C/C++ dependencies, zero floating-point ops, zero recursion, zero wildx.
+mod:emit_cpu_simd_fb;
+
+pub use "../contracts/ast_types.npk".*;
+pub use "../contracts/shader_ir.npk".*;
+use "./block_order.npk".*;
+use "./word_layout.npk".*;
+use "./text_out.npk".*;
+use "./emit_npk_reflection.npk".{pascal_name, host_member_name, is_module_name, is_import_path};
+use "../rt/q16_rt.npk".{q16_from_f32_bits_clamped};
+
+// Lane vectors all functions of a kernel module may declare together: 256 KiB of stack.
+pub fixed int64:CPU_KERNEL_MAX_LANE_VECTORS = 16384i64;
+
+// --- Components & Values ---------------------------------------------------
+
+#[derive(Copy)]
+enum:CompKind = {
+    Const;       // simd(<a>i32)
+    Block;       // simd(u[a]): word `a` of the parameter block
+    Single;      // <prefix><a>
+    Part;        // <prefix><a>_<b>
+    Item;        // <prefix><a>[b]
+    Field;       // v<a>.v[b]: component of a call's result
+    Axis;        // v<a>.x .. .w
+};
+
+// One component of a value: how the generated code names it.
+#[derive(Copy)]
+struct:Comp = {
+    CompKind:kind;
+    uint8:prefix;        // 'v' value, 'l' local, 'p' parameter, 'r' result, 'm' mask
+    int32:a;
+    int32:b;
+};
+
+// A value of up to 16 components is a list of them; an array or struct is a run of consecutive words.
+#[derive(Copy)]
+struct:LaneValue = {
+    bool:known;
+    bool:listed;
+    int64:start;         // listed: first component in `comps`
+    Comp:base;           // a run: its first word
+    int64:count;
+    int32:loop_idx;      // innermost loop it was computed in, or -1
+};
+
+#[derive(Copy)]
+struct:LoopInfo = {
+    int64:header;        // blocks, relative to the function
+    int64:latch;
+    int64:from_pos;      // positions in the block order: the loop is [from_pos, end_pos)
+    int64:end_pos;
+    int32:parent;        // enclosing loop, or -1
+    int64:max_runs;
+    int32:mask;          // number of its active mask
+    int32:left;          // number of its run counter
+};
+
+struct:KernelWriter = {
+    List<uint8>:out;
+    List<uint8>:code;
+    int64:indent;
+    List<int64>:type_words;           // lane vectors per value of each IR type (0 = not a lane type)
+    List<int32>:queue;                // functions to write, in the order they are first called
+    List<bool>:queued;
+    List<int64>:result_sizes;         // the `Lanes<n>` structs needed
+    int64:lane_vectors;
+
+    // Of the function being written
+    int32:gui_entry;                  // entry index, or -1 for a helper
+    List<Comp>:comps;
+    List<LaneValue>:values;           // per IR instruction
+    List<bool>:needed;
+    List<bool>:aliased;               // a whole-aggregate load that can read the local in place
+    int32:next_name;
+    List<int64>:pos;                  // per block: position in the order, or -1
+    List<int32>:loop_of;              // per block
+    List<LoopInfo>:loops;
+    List<int32>:same_mask_as;         // per block: header whose mask it has again, or -1
+    List<bool>:gathers;               // per block: its mask collects several edges
+    List<int32>:mask_of;              // per block: mask number, or -1 = every lane of the function
+    List<int32>:entry_mask;           // per loop header: the mask it was entered with
+    int32:cur_loop;
+    bool:returned;                    // the function's only return is written
+    bool:collects_result;             // results are gathered in r_*
+};
+
+func:kernel_err = NIL(DiagList->:diags, DiagCode:code, SourceSpan:span, string:msg) never fails {
+    drop diag_push(diags, DiagSeverity.Error, code, span, msg);
+    pass NIL;
+};
+
+func:comp = Comp(CompKind:kind, uint8:prefix, int32:a, int32:b) pure never fails {
+    pass Comp{ kind: kind, prefix: prefix, a: a, b: b };
+};
+
+func:const_comp = Comp(int32:bits) pure never fails {
+    pass raw comp(CompKind.Const, 0u8, bits, 0i32);
+};
+
+func:no_value = LaneValue() pure never fails {
+    pass LaneValue{ known: false, listed: false, start: 0i64, base: raw const_comp(0i32), count: 0i64, loop_idx: -1i32 };
+};
+
+func:line = NIL(KernelWriter->:w) never fails {
+    int64:n = w.indent;
+    while (n > 0i64) decreases n {
+        drop put(@w.code, "    ");
+        n = n -% 1i64;
+    }
+    pass NIL;
+};
+
+func:say = NIL(KernelWriter->:w, string:s) never fails {
+    drop put(@w.code, s);
+    pass NIL;
+};
+
+func:put_comp = NIL(List<uint8>->:out, Comp:c) never fails {
+    pick (c.kind) {
+        (CompKind.Const) {
+            drop put(out, "simd(");
+            drop put_i32_literal(out, c.a => int64);
+            drop put(out, ")");
+        },
+        (CompKind.Block) {
+            drop put(out, "simd(u[");
+            drop put_int(out, c.a => int64);
+            drop put(out, "i64])");
+        },
+        (CompKind.Single) { drop list_push(out, c.prefix); drop put_int(out, c.a => int64); },
+        (CompKind.Part) {
+            drop list_push(out, c.prefix);
+            drop put_int(out, c.a => int64);
+            drop put(out, "_");
+            drop put_int(out, c.b => int64);
+        },
+        (CompKind.Item) {
+            drop list_push(out, c.prefix);
+            drop put_int(out, c.a => int64);
+            drop put(out, "[");
+            drop put_int(out, c.b => int64);
+            drop put(out, "i64]");
+        },
+        (CompKind.Field) {
+            drop put(out, "v");
+            drop put_int(out, c.a => int64);
+            drop put(out, ".v[");
+            drop put_int(out, c.b => int64);
+            drop put(out, "i64]");
+        },
+        (CompKind.Axis) {
+            drop put(out, "v");
+            drop put_int(out, c.a => int64);
+            if (c.b == 0i32)      { drop put(out, ".x"); }
+            else if (c.b == 1i32) { drop put(out, ".y"); }
+            else if (c.b == 2i32) { drop put(out, ".z"); }
+            else                  { drop put(out, ".w"); }
+        }
+    }
+    pass NIL;
+};
+
+func:say_comp = NIL(KernelWriter->:w, Comp:c) never fails {
+    drop put_comp(@w.code, c);
+    pass NIL;
+};
+
+// Component `k` of a value.
+func:part = Comp(KernelWriter->:w, LaneValue:v, int64:k) never fails {
+    if (v.listed) { pass w.comps[v.start +% k]; }
+    Comp:c = v.base;
+    if ((c.kind == CompKind.Item) || (c.kind == CompKind.Field)) { c.b = c.b +% (k =>! int32); }
+    if (c.kind == CompKind.Block) { c.a = c.a +% (k =>! int32); }
+    pass c;
+};
+
+func:is_run = bool(LaneValue:v) pure never fails {
+    pass ((!v.listed) && ((v.base.kind == CompKind.Item) || (v.base.kind == CompKind.Field)));
+};
+
+// The words of a run as a slice: `v3[4i64...10i64]`.
+func:say_slice = NIL(KernelWriter->:w, LaneValue:v) never fails {
+    Comp:c = v.base;
+    if (c.kind == CompKind.Block) {
+        drop say(w, "u[");
+        drop put_int(@w.code, c.a => int64);
+        drop say(w, "i64...");
+        drop put_int(@w.code, (c.a => int64) +% v.count);
+        drop say(w, "i64]");
+        pass NIL;
+    }
+    drop list_push(@w.code, c.prefix);
+    drop put_int(@w.code, c.a => int64);
+    if (c.kind == CompKind.Field) { drop say(w, ".v"); }
+    drop say(w, "[");
+    drop put_int(@w.code, c.b => int64);
+    drop say(w, "i64...");
+    drop put_int(@w.code, (c.b => int64) +% v.count);
+    drop say(w, "i64]");
+    pass NIL;
+};
+
+func:name_no = int32(KernelWriter->:w) never fails {
+    int32:n = w.next_name;
+    w.next_name = n +% 1i32;
+    pass n;
+};
+
+fixed string:LANES = "simd<int32, 4>";
+
+// Starts `simd<int32, 4>:<name> = ` for a new variable; the caller writes the expression and `;`.
+func:begin_lane = NIL(KernelWriter->:w, Comp:name) never fails {
+    w.lane_vectors = w.lane_vectors +% 1i64;
+    drop line(w);
+    drop say(w, LANES);
+    drop say(w, ":");
+    drop say_comp(w, name);
+    drop say(w, " = ");
+    pass NIL;
+};
+
+func:end_line = NIL(KernelWriter->:w) never fails {
+    drop say(w, ";\n");
+    pass NIL;
+};
+
+// Declares lane array `<prefix><no>` of `n` zeros.
+func:declare_run = NIL(KernelWriter->:w, uint8:prefix, int32:no, int64:n) never fails {
+    w.lane_vectors = w.lane_vectors +% n;
+    drop line(w);
+    drop say(w, LANES);
+    drop say(w, "[");
+    drop put_int(@w.code, n);
+    drop say(w, "]:");
+    drop list_push(@w.code, prefix);
+    drop put_int(@w.code, no => int64);
+    drop say(w, " = [");
+    int64:i = 0i64;
+    while ((i < n) && (i <= CPU_KERNEL_MAX_LANE_VECTORS)) decreases (n - i) {
+        drop say(w, is (i == 0i64) : "Z" : ", Z");
+        i = i +% 1i64;
+    }
+    drop say(w, "];\n");
+    pass NIL;
+};
+
+// `is_big`: represented as a run of words.
+func:is_big = bool(NpkShaderIR->:ir, ShaderTypeId:ty) never fails {
+    ShaderTypeKind:k = ir.types.types[ty.id => int64].kind;
+    pass ((k == ShaderTypeKind.FixedArray) || (k == ShaderTypeKind.Struct));
+};
+
+func:words_of = int64(KernelWriter->:w, ShaderTypeId:ty) never fails {
+    pass w.type_words[ty.id => int64];
+};
+
+// --- Masks -----------------------------------------------------------------
+
+func:mask_comp = Comp(int32:no) pure never fails {
+    pass raw comp(CompKind.Single, 109u8, no, 0i32);        // m<no>
+};
+
+func:put_mask = NIL(KernelWriter->:w, int32:no) never fails {
+    if (no < 0i32) { drop say(w, "act"); } else { drop say_comp(w, raw mask_comp(no)); }
+    pass NIL;
+};
+
+// `target = value;`, only in the lanes of mask `m` unless every lane of the function is in it.
+func:store_comp = NIL(KernelWriter->:w, Comp:target, Comp:value, int32:m) never fails {
+    drop line(w);
+    drop say_comp(w, target);
+    drop say(w, " = ");
+    if (m < 0i32) {
+        drop say_comp(w, value);
+    } else {
+        drop say(w, "raw q16_select_x4(");
+        drop put_mask(w, m);
+        drop say(w, ", ");
+        drop say_comp(w, value);
+        drop say(w, ", ");
+        drop say_comp(w, target);
+        drop say(w, ")");
+    }
+    drop end_line(w);
+    pass NIL;
+};
+
+// Copies a value over the run `target` in the lanes of mask `m`.
+func:store_run = NIL(KernelWriter->:w, LaneValue:target, LaneValue:value, int32:m) never fails {
+    if (raw is_run(value)) {
+        drop line(w);
+        drop say(w, "drop q16_blend_x4(");
+        drop say_slice(w, target);
+        drop say(w, ", ");
+        if (m < 0i32) { drop say(w, "simd(-1i32)"); } else { drop put_mask(w, m); }
+        drop say(w, ", ");
+        drop say_slice(w, value);
+        drop say(w, ");\n");
+        pass NIL;
+    }
+    if ((!value.listed) && (value.base.kind == CompKind.Block) && (m < 0i32)) {
+        drop line(w);
+        drop say(w, "drop q16_spread_block_x4(");
+        drop say_slice(w, target);
+        drop say(w, ", ");
+        drop say_slice(w, value);
+        drop say(w, ");\n");
+        pass NIL;
+    }
+    int64:k = 0i64;
+    while (k < target.count) decreases (target.count - k) {
+        drop store_comp(w, raw part(w, target, k), raw part(w, value, k), m);
+        k = k +% 1i64;
+    }
+    pass NIL;
+};
+
+// Where the mask of a lane going from block `from` to block `to` ends up. `cond` narrows it when `with_cond`;
+// `negate` takes the lanes where it does not hold.
+func:flow_edge = NIL(KernelWriter->:w, int64:from, int64:to, bool:with_cond, Comp:cond, bool:negate) never fails {
+    int32:m = w.mask_of[from];
+    int32:back = -1i32;
+    int32:li = w.loop_of[from];
+    if ((li >= 0i32) && (w.loops[li => int64].header == to) && (w.loops[li => int64].latch == from)) { back = li; }
+    if ((back < 0i32) && (w.same_mask_as[to] >= 0i32)) { pass NIL; }          // set when its header was passed
+    if ((back < 0i32) && (!w.gathers[to]) && (!with_cond)) { w.mask_of[to] = m; pass NIL; }
+
+    if (back >= 0i32) {
+        drop line(w);
+        drop put_mask(w, w.loops[back => int64].mask);
+        drop say(w, " = ");
+    } else if (w.gathers[to]) {
+        drop line(w);
+        drop put_mask(w, w.mask_of[to]);
+        drop say(w, " = ");
+        drop put_mask(w, w.mask_of[to]);
+        drop say(w, is (with_cond) : " | (" : " | ");
+    } else {
+        int32:no = raw name_no(w);
+        w.mask_of[to] = no;
+        drop begin_lane(w, raw mask_comp(no));
+    }
+    drop put_mask(w, m);
+    if (with_cond) {
+        drop say(w, " & ");
+        if (negate) { drop say(w, "raw q16_not_x4("); }
+        drop say_comp(w, cond);
+        if (negate) { drop say(w, ")"); }
+    }
+    if (w.gathers[to] && (back < 0i32) && with_cond) { drop say(w, ")"); }
+    drop end_line(w);
+    pass NIL;
+};
+
+// Declares the masks that blocks of loop `li` (-1 = outside loops) collect from several edges.
+func:declare_masks = NIL(KernelWriter->:w, BlockPlan->:bp, int32:li) never fails {
+    int64:i = 0i64;
+    while (i < bp.order.count) decreases (bp.order.count - i) {
+        int64:b = bp.order[i] => int64;
+        if (w.gathers[b] && (w.loop_of[b] == li)) {
+            int32:no = raw name_no(w);
+            w.mask_of[b] = no;
+            drop begin_lane(w, raw mask_comp(no));
+            drop say(w, "Z;\n");
+        }
+        i = i +% 1i64;
+    }
+    pass NIL;
+};
+
+// --- Values ----------------------------------------------------------------
+
+func:listed_value = LaneValue(KernelWriter->:w, int64:start) never fails {
+    pass LaneValue{
+        known: true, listed: true, start: start, base: raw const_comp(0i32),
+        count: w.comps.count -% start, loop_idx: w.cur_loop
+    };
+};
+
+func:run_value = LaneValue(KernelWriter->:w, Comp:base, int64:count) never fails {
+    pass LaneValue{ known: true, listed: false, start: 0i64, base: base, count: count, loop_idx: w.cur_loop };
+};
+
+// The value of `x`. A lane that left a loop early must not see what later runs computed, so a value of a loop
+// is only usable inside it; anything that outlives a loop is a local.
+func:value_of = LaneValue(KernelWriter->:w, IrInstId:x) {
+    if ((x.id < 0i32) || ((x.id => int64) >= w.values.count)) { fail EShdIrInvalid; }
+    LaneValue:v = w.values[x.id => int64];
+    if (!v.known) { fail EShdIrInvalid; }
+    int32:at = w.cur_loop;
+    int64:hops = w.loops.count +% 1i64;
+    while (hops > 0i64) decreases hops {
+        hops = hops -% 1i64;
+        if (at == v.loop_idx) { pass v; }
+        if (at < 0i32) { break; }
+        at = w.loops[at => int64].parent;
+    }
+    fail EShdIrInvalid;
+};
+
+// A new variable for component `k` of `n`: `v<no>` or `v<no>_<k>`.
+func:fresh_part = Comp(int32:no, int64:k, int64:n) pure never fails {
+    if (n == 1i64) { pass raw comp(CompKind.Single, 118u8, no, 0i32); }
+    pass raw comp(CompKind.Part, 118u8, no, k =>! int32);
+};
+
+// An infix operator needs an operand whose lane type is written down; `simd(...)` alone has none.
+func:typed = Comp(KernelWriter->:w, Comp:c) never fails {
+    if ((c.kind != CompKind.Const) && (c.kind != CompKind.Block)) { pass c; }
+    Comp:v = raw fresh_part(raw name_no(w), 0i64, 1i64);
+    drop begin_lane(w, v);
+    drop say_comp(w, c);
+    drop end_line(w);
+    pass v;
+};
+
+// `simd<int32, 4>:<name> = raw <fn>(a[, b[, c]]);`
+func:call_into = NIL(KernelWriter->:w, Comp:name, string:fn, int64:n, Comp:a, Comp:b, Comp:c) never fails {
+    drop begin_lane(w, name);
+    drop say(w, "raw ");
+    drop say(w, fn);
+    drop say(w, "(");
+    drop say_comp(w, a);
+    if (n > 1i64) { drop say(w, ", "); drop say_comp(w, b); }
+    if (n > 2i64) { drop say(w, ", "); drop say_comp(w, c); }
+    drop say(w, ");\n");
+    pass NIL;
+};
+
+// `simd<int32, 4>:<name> = a <op> b;`
+func:infix_into = NIL(KernelWriter->:w, Comp:name, string:op, Comp:a, Comp:b) never fails {
+    drop begin_lane(w, name);
+    drop say_comp(w, a);
+    drop say(w, op);
+    drop say_comp(w, b);
+    drop end_line(w);
+    pass NIL;
+};
+
+// `simd<int32, 4>:<name> = raw q16_mask_x4(a <op> b);`
+func:compare_into = NIL(KernelWriter->:w, Comp:name, string:op, Comp:a, Comp:b) never fails {
+    Comp:l = raw typed(w, a);
+    drop begin_lane(w, name);
+    drop say(w, "raw q16_mask_x4(");
+    drop say_comp(w, l);
+    drop say(w, op);
+    drop say_comp(w, b);
+    drop say(w, ");\n");
+    pass NIL;
+};
+
+func:one_call = Comp(KernelWriter->:w, string:fn, int64:n, Comp:a, Comp:b, Comp:c) never fails {
+    Comp:v = raw fresh_part(raw name_no(w), 0i64, 1i64);
+    drop call_into(w, v, fn, n, a, b, c);
+    pass v;
+};
+
+// A copy of a run in an array of its own.
+func:own_run = LaneValue(KernelWriter->:w, LaneValue:v) never fails {
+    int32:no = raw name_no(w);
+    drop declare_run(w, 118u8, no, v.count);
+    LaneValue:t = raw run_value(w, raw comp(CompKind.Item, 118u8, no, 0i32), v.count);
+    drop store_run(w, t, v, -1i32);
+    pass t;
+};
+
+// `words` words of `v` from word `from`: a view, except of a local that a later store may change.
+func:sub_value = LaneValue(KernelWriter->:w, LaneValue:v, int64:from, int64:words, bool:big) never fails {
+    bool:in_local = (!v.listed) && (v.base.prefix == 108u8) && (v.base.kind == CompKind.Item);
+    if (big) {
+        LaneValue:r = raw run_value(w, raw part(w, v, from), words);
+        if (in_local) { pass raw own_run(w, r); }
+        pass r;
+    }
+    int64:start = w.comps.count;
+    int32:no = -1i32;
+    if (in_local) { no = raw name_no(w); }
+    int64:k = 0i64;
+    while (k < words) decreases (words - k) {
+        Comp:c = raw part(w, v, from +% k);
+        if (in_local) {
+            Comp:copy = raw fresh_part(no, k, words);
+            drop begin_lane(w, copy);
+            drop say_comp(w, c);
+            drop end_line(w);
+            c = copy;
+        }
+        drop list_push(@w.comps, c);
+        k = k +% 1i64;
+    }
+    pass raw listed_value(w, start);
+};
+
+// --- Memory ----------------------------------------------------------------
+
+func:local_value = LaneValue(KernelWriter->:w, NpkShaderIR->:ir, int32:loc) never fails {
+    ShaderTypeId:ty = ir.locals[loc => int64].ty;
+    int64:n = raw words_of(w, ty);
+    if (raw is_big(ir, ty)) { pass raw run_value(w, raw comp(CompKind.Item, 108u8, loc, 0i32), n); }
+    int64:start = w.comps.count;
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) {
+        drop list_push(@w.comps, raw comp(is (n == 1i64) : CompKind.Single : CompKind.Part, 108u8, loc, k =>! int32));
+        k = k +% 1i64;
+    }
+    pass raw listed_value(w, start);
+};
+
+// A store through index steps into a local: a fixed word offset, plus a lane index when a step is dynamic.
+func:write_elem_store = NIL(KernelWriter->:w, NpkShaderIR->:ir, IrInst:ins, int32:m) {
+    ShaderTypeId:cur = ir.locals[ins.imm_i32 => int64].ty;
+    LaneValue:whole = raw local_value(w, ir, ins.imm_i32);
+    LaneValue:v = relay value_of(w, ins.op0);
+    int64:offset = 0i64;
+    bool:dynamic = false;
+    Comp:index = raw const_comp(0i32);
+    int64:n = ins.extra_count => int64;
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) {
+        IrIndexStep:st = ir.index_steps[(ins.extra_start => int64) +% k];
+        ShaderType:t = ir.types.types[cur.id => int64];
+        ShaderTypeId:next = relay step_type(ir, t, st.const_idx => int64);
+        int64:words = raw words_of(w, next);
+        if (t.kind == ShaderTypeKind.Struct) {
+            offset = offset +% (raw member_word(ir, @w.type_words, t, st.const_idx => int64));
+        } else if (st.is_const) {
+            offset = offset +% ((st.const_idx => int64) *% words);
+        } else {
+            LaneValue:iv = relay value_of(w, st.dyn_idx);
+            Comp:scaled = raw part(w, iv, 0i64);
+            if (words != 1i64) {
+                Comp:name = raw fresh_part(raw name_no(w), 0i64, 1i64);
+                drop infix_into(w, name, " *% ", raw typed(w, scaled), raw const_comp(words =>! int32));
+                scaled = name;
+            }
+            if (dynamic) {
+                Comp:sum = raw fresh_part(raw name_no(w), 0i64, 1i64);
+                drop infix_into(w, sum, " +% ", raw typed(w, index), scaled);
+                index = sum;
+            } else {
+                index = scaled;
+            }
+            dynamic = true;
+        }
+        cur = next;
+        k = k +% 1i64;
+    }
+
+    if (!dynamic) {
+        if (raw is_run(whole) && (!v.listed)) {
+            drop store_run(w, raw run_value(w, raw part(w, whole, offset), v.count), v, m);
+            pass NIL;
+        }
+        k = 0i64;
+        while (k < v.count) decreases (v.count - k) {
+            drop store_comp(w, raw part(w, whole, offset +% k), raw part(w, v, k), m);
+            k = k +% 1i64;
+        }
+        pass NIL;
+    }
+    if (raw is_run(whole)) {
+        k = 0i64;
+        while (k < v.count) decreases (v.count - k) {
+            drop line(w);
+            drop say(w, "drop q16_scatter_x4(");
+            drop say_slice(w, whole);
+            drop say(w, ", ");
+            drop say_comp(w, index);
+            drop say(w, ", ");
+            drop put_int(@w.code, offset +% k);
+            drop say(w, "i64, ");
+            drop put_mask(w, m);
+            drop say(w, ", ");
+            drop say_comp(w, raw part(w, v, k));
+            drop say(w, ");\n");
+            k = k +% 1i64;
+        }
+        pass NIL;
+    }
+    // A vector or matrix: each component that the index can name, in the lanes where it does.
+    k = 0i64;
+    while (k < whole.count) decreases (whole.count - k) {
+        int64:rel = k -% offset;
+        if (rel >= 0i64) {
+            int64:first = rel -% (rel % v.count);
+            Comp:hit = raw fresh_part(raw name_no(w), 0i64, 1i64);
+            Comp:l = raw typed(w, index);
+            drop begin_lane(w, hit);
+            drop put_mask(w, m);
+            drop say(w, " & raw q16_mask_x4(");
+            drop say_comp(w, l);
+            drop say(w, " == ");
+            drop say_comp(w, raw const_comp(first =>! int32));
+            drop say(w, ");\n");
+            Comp:target = raw part(w, whole, k);
+            drop line(w);
+            drop say_comp(w, target);
+            drop say(w, " = raw q16_select_x4(");
+            drop say_comp(w, hit);
+            drop say(w, ", ");
+            drop say_comp(w, raw part(w, v, rel % v.count));
+            drop say(w, ", ");
+            drop say_comp(w, target);
+            drop say(w, ");\n");
+        }
+        k = k +% 1i64;
+    }
+    pass NIL;
+};
+
+// `base[index]` with an index per lane.
+func:write_dynamic_read = LaneValue(
+    KernelWriter->:w, NpkShaderIR->:ir, LaneValue:base, LaneValue:index, ShaderTypeId:ty
+) never fails {
+    int64:words = raw words_of(w, ty);
+    bool:big = raw is_big(ir, ty);
+    Comp:at = raw part(w, index, 0i64);
+    int32:no = raw name_no(w);
+    if (big) { drop declare_run(w, 118u8, no, words); }
+    int64:start = w.comps.count;
+    int64:k = 0i64;
+    while (k < words) decreases (words - k) {
+        Comp:name = is (big) : (raw comp(CompKind.Item, 118u8, no, k =>! int32)) : (raw fresh_part(no, k, words));
+        if (base.listed) {
+            // A vector or the columns of a matrix: at most four candidates, chosen by comparison.
+            drop begin_lane(w, name);
+            drop say_comp(w, raw part(w, base, k));
+            drop end_line(w);
+            int64:n = base.count / words;
+            int64:j = 1i64;
+            while (j < n) decreases (n - j) {
+                Comp:l = raw typed(w, at);
+                drop line(w);
+                drop say_comp(w, name);
+                drop say(w, " = raw q16_select_x4(raw q16_mask_x4(");
+                drop say_comp(w, l);
+                drop say(w, " == ");
+                drop say_comp(w, raw const_comp(j =>! int32));
+                drop say(w, "), ");
+                drop say_comp(w, raw part(w, base, (j *% words) +% k));
+                drop say(w, ", ");
+                drop say_comp(w, name);
+                drop say(w, ");\n");
+                j = j +% 1i64;
+            }
+        } else if (base.base.kind == CompKind.Const) {
+            if (!big) { drop begin_lane(w, name); drop say_comp(w, base.base); drop end_line(w); }
+        } else {
+            if (big) { drop line(w); drop say_comp(w, name); drop say(w, " = "); }
+            else     { drop begin_lane(w, name); }
+            drop say(w, is (base.base.kind == CompKind.Block) : "raw q16_gather_block_x4(" : "raw q16_gather_x4(");
+            drop say_slice(w, base);
+            drop say(w, ", ");
+            drop say_comp(w, at);
+            drop say(w, ", ");
+            drop put_int(@w.code, words);
+            drop say(w, "i64, ");
+            drop put_int(@w.code, k);
+            drop say(w, "i64);\n");
+        }
+        if (!big) { drop list_push(@w.comps, name); }
+        k = k +% 1i64;
+    }
+    if (big) { pass raw run_value(w, raw comp(CompKind.Item, 118u8, no, 0i32), words); }
+    pass raw listed_value(w, start);
+};
+
+// --- Arithmetic ------------------------------------------------------------
+
+// Component `k` of an operand; a scalar operand of a vector operation is every component.
+func:spread = Comp(KernelWriter->:w, LaneValue:v, int64:k) never fails {
+    pass raw part(w, v, is (v.count == 1i64) : 0i64 : k);
+};
+
+func:write_scalar_binary = NIL(KernelWriter->:w, Comp:name, BinaryOp:bop, ScalarKind:sk, Comp:a, Comp:b) {
+    bool:f = (sk == ScalarKind.F32);
+    bool:u = (sk == ScalarKind.U32);
+    Comp:none = raw const_comp(0i32);
+    pick (bop) {
+        (BinaryOp.Add) {
+            if (f) { drop call_into(w, name, "q16_add_x4", 2i64, a, b, none); } else { drop infix_into(w, name, " +% ", raw typed(w, a), b); }
+        },
+        (BinaryOp.Sub) {
+            if (f) { drop call_into(w, name, "q16_sub_x4", 2i64, a, b, none); } else { drop infix_into(w, name, " -% ", raw typed(w, a), b); }
+        },
+        (BinaryOp.Mul) {
+            if (f) { drop call_into(w, name, "q16_mul_x4", 2i64, a, b, none); } else { drop infix_into(w, name, " *% ", raw typed(w, a), b); }
+        },
+        (BinaryOp.Div) { drop call_into(w, name, is (f) : "q16_div_x4" : (is (u) : "u32_div_x4" : "i32_div_x4"), 2i64, a, b, none); },
+        (BinaryOp.Mod) { drop call_into(w, name, is (u) : "u32_rem_x4" : "i32_rem_x4", 2i64, a, b, none); },
+        (BinaryOp.BitAnd) { drop infix_into(w, name, " & ", raw typed(w, a), b); },
+        (BinaryOp.BitOr)  { drop infix_into(w, name, " | ", raw typed(w, a), b); },
+        (BinaryOp.BitXor) { drop infix_into(w, name, " ^ ", raw typed(w, a), b); },
+        (BinaryOp.LogAnd) { drop infix_into(w, name, " & ", raw typed(w, a), b); },
+        (BinaryOp.LogOr)  { drop infix_into(w, name, " | ", raw typed(w, a), b); },
+        (BinaryOp.Shl) { drop call_into(w, name, "i32_shl_x4", 2i64, a, b, none); },
+        (BinaryOp.Shr) { drop call_into(w, name, is (u) : "u32_shr_x4" : "i32_shr_x4", 2i64, a, b, none); },
+        (BinaryOp.Eq)  { drop compare_into(w, name, " == ", a, b); },
+        (BinaryOp.Ne)  { drop compare_into(w, name, " != ", a, b); },
+        (BinaryOp.Lt) {
+            if (u) { drop call_into(w, name, "u32_less_x4", 2i64, a, b, none); } else { drop compare_into(w, name, " < ", a, b); }
+        },
+        (BinaryOp.Gt) {
+            if (u) { drop call_into(w, name, "u32_less_x4", 2i64, b, a, none); } else { drop compare_into(w, name, " > ", a, b); }
+        },
+        (BinaryOp.Le) {
+            if (u) { drop call_into(w, name, "q16_not_x4", 1i64, raw one_call(w, "u32_less_x4", 2i64, b, a, none), none, none); }
+            else   { drop compare_into(w, name, " <= ", a, b); }
+        },
+        (BinaryOp.Ge) {
+            if (u) { drop call_into(w, name, "q16_not_x4", 1i64, raw one_call(w, "u32_less_x4", 2i64, a, b, none), none, none); }
+            else   { drop compare_into(w, name, " >= ", a, b); }
+        }
+    }
+    pass NIL;
+};
+
+// `simd<int32, 4>:<name> = raw q16_dot<n>_x4(a..., b...)` over `n` components taken `da`, `db` apart.
+func:write_dot = NIL(
+    KernelWriter->:w, Comp:name, int64:n, LaneValue:a, int64:a0, int64:da, LaneValue:b, int64:b0, int64:db
+) never fails {
+    drop begin_lane(w, name);
+    drop say(w, is (n == 2i64) : "raw q16_dot2_x4(" : (is (n == 3i64) : "raw q16_dot3_x4(" : "raw q16_dot4_x4("));
+    int64:k = 0i64;
+    while (k < (n * 2i64)) decreases ((n * 2i64) - k) {
+        if (k > 0i64) { drop say(w, ", "); }
+        if (k < n) { drop say_comp(w, raw part(w, a, a0 +% (k *% da))); }
+        else       { drop say_comp(w, raw part(w, b, b0 +% ((k -% n) *% db))); }
+        k = k +% 1i64;
+    }
+    drop say(w, ");\n");
+    pass NIL;
+};
+
+func:write_binary = LaneValue(KernelWriter->:w, NpkShaderIR->:ir, IrInst:ins) {
+    ShaderType:lt = ir.types.types[ir.insts[ins.op0.id => int64].ty.id => int64];
+    ShaderType:rt = ir.types.types[ir.insts[ins.op1.id => int64].ty.id => int64];
+    LaneValue:l = relay value_of(w, ins.op0);
+    LaneValue:r = relay value_of(w, ins.op1);
+    int64:n = raw words_of(w, ins.ty);
+    int32:no = raw name_no(w);
+    bool:lm = (lt.kind == ShaderTypeKind.Matrix);
+    bool:rm = (rt.kind == ShaderTypeKind.Matrix);
+    bool:lv = (lt.kind == ShaderTypeKind.Vector);
+    bool:rv = (rt.kind == ShaderTypeKind.Vector);
+    List<Comp>:made = raw list_init::<Comp>(16i64);
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) {
+        Comp:name = raw fresh_part(no, k, n);
+        if ((ins.binary_op == BinaryOp.Mul) && ((lm && rm) || (lm && rv) || (lv && rm))) {
+            if (lv) {
+                // vector * matrix: with each column
+                int64:rows = rt.lanes => int64;
+                drop write_dot(w, name, rows, l, 0i64, 1i64, r, k *% rows, 1i64);
+            } else {
+                // matrix * vector, or * each column of a matrix: each row with it
+                int64:rows = lt.lanes => int64;
+                int64:cols = lt.cols => int64;
+                drop write_dot(w, name, cols, l, k % rows, rows, r, (k / rows) *% cols, 1i64);
+            }
+        } else {
+            relay write_scalar_binary(w, name, ins.binary_op, lt.scalar, raw spread(w, l, k), raw spread(w, r, k));
+        }
+        drop list_push(@made, name);
+        k = k +% 1i64;
+    }
+    pass raw list_of(w, @made);
+};
+
+// A listed value of components collected while other values were being written.
+func:list_of = LaneValue(KernelWriter->:w, List<Comp>->:made) never fails {
+    int64:start = w.comps.count;
+    int64:n = made.count;
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) {
+        Comp:c = (<-made)[k];
+        drop list_push(@w.comps, c);
+        k = k +% 1i64;
+    }
+    pass raw listed_value(w, start);
+};
+
+func:write_unary = LaneValue(KernelWriter->:w, NpkShaderIR->:ir, IrInst:ins) {
+    ScalarKind:sk = ir.types.types[ins.ty.id => int64].scalar;
+    LaneValue:v = relay value_of(w, ins.op0);
+    int32:no = raw name_no(w);
+    Comp:none = raw const_comp(0i32);
+    List<Comp>:made = raw list_init::<Comp>(16i64);
+    int64:k = 0i64;
+    while (k < v.count) decreases (v.count - k) {
+        Comp:name = raw fresh_part(no, k, v.count);
+        Comp:a = raw part(w, v, k);
+        if (ins.unary_op != UnaryOp.Neg)  { drop call_into(w, name, "q16_not_x4", 1i64, a, none, none); }
+        else if (sk == ScalarKind.F32)    { drop call_into(w, name, "q16_neg_x4", 1i64, a, none, none); }
+        else {
+            drop begin_lane(w, name);
+            drop say(w, "Z -% ");
+            drop say_comp(w, a);
+            drop end_line(w);
+        }
+        drop list_push(@made, name);
+        k = k +% 1i64;
+    }
+    pass raw list_of(w, @made);
+};
+
+func:write_cast = LaneValue(KernelWriter->:w, NpkShaderIR->:ir, IrInst:ins) {
+    ScalarKind:from = ir.types.types[ir.insts[ins.op0.id => int64].ty.id => int64].scalar;
+    ScalarKind:to = ir.types.types[ins.ty.id => int64].scalar;
+    LaneValue:v = relay value_of(w, ins.op0);
+    bool:from_int = (from == ScalarKind.I32) || (from == ScalarKind.U32);
+    bool:to_int = (to == ScalarKind.I32) || (to == ScalarKind.U32);
+    if ((from == to) || (from_int && to_int)) { pass v; }
+    int32:no = raw name_no(w);
+    Comp:none = raw const_comp(0i32);
+    List<Comp>:made = raw list_init::<Comp>(16i64);
+    int64:k = 0i64;
+    while (k < v.count) decreases (v.count - k) {
+        Comp:name = raw fresh_part(no, k, v.count);
+        Comp:a = raw part(w, v, k);
+        if (from == ScalarKind.Bool)      { drop infix_into(w, name, " & ", raw typed(w, a), raw const_comp(is (to == ScalarKind.F32) : 65536i32 : 1i32)); }
+        else if (to == ScalarKind.Bool)   { drop compare_into(w, name, " != ", a, none); }
+        else if (from == ScalarKind.I32)  { drop call_into(w, name, "q16_from_i32_clamped_x4", 1i64, a, none, none); }
+        else if (from == ScalarKind.U32)  { drop call_into(w, name, "q16_from_u32_clamped_x4", 1i64, a, none, none); }
+        else if (to == ScalarKind.I32)    { drop call_into(w, name, "q16_to_i32_trunc_x4", 1i64, a, none, none); }
+        else                              { drop call_into(w, name, "q16_to_u32_trunc_x4", 1i64, a, none, none); }
+        drop list_push(@made, name);
+        k = k +% 1i64;
+    }
+    pass raw list_of(w, @made);
+};
+
+// The runtime function of a component-wise `f32` built-in (empty for the others).
+func:lane_function = string(BuiltinFunc:bf) pure never fails {
+    pick (bf) {
+        (BuiltinFunc.Abs)         { pass "q16_abs_x4"; },
+        (BuiltinFunc.Min)         { pass "q16_min_x4"; },
+        (BuiltinFunc.Max)         { pass "q16_max_x4"; },
+        (BuiltinFunc.Clamp)       { pass "q16_clamp_x4"; },
+        (BuiltinFunc.Saturate)    { pass "q16_saturate_x4"; },
+        (BuiltinFunc.Sign)        { pass "q16_sign_x4"; },
+        (BuiltinFunc.Floor)       { pass "q16_floor_x4"; },
+        (BuiltinFunc.Ceil)        { pass "q16_ceil_x4"; },
+        (BuiltinFunc.Round)       { pass "q16_round_x4"; },
+        (BuiltinFunc.Trunc)       { pass "q16_trunc_x4"; },
+        (BuiltinFunc.Fract)       { pass "q16_fract_x4"; },
+        (BuiltinFunc.Mix)         { pass "q16_mix_x4"; },
+        (BuiltinFunc.Step)        { pass "q16_step_x4"; },
+        (BuiltinFunc.Smoothstep)  { pass "q16_smoothstep_x4"; },
+        (BuiltinFunc.Sqrt)        { pass "q16_sqrt_x4"; },
+        (BuiltinFunc.InverseSqrt) { pass "q16_inv_sqrt_x4"; },
+        (BuiltinFunc.Pow)         { pass "q16_pow_x4"; },
+        (BuiltinFunc.Exp)         { pass "q16_exp_x4"; },
+        (BuiltinFunc.Exp2)        { pass "q16_exp2_x4"; },
+        (BuiltinFunc.Log)         { pass "q16_log_x4"; },
+        (BuiltinFunc.Log2)        { pass "q16_log2_x4"; },
+        (BuiltinFunc.Sin)         { pass "q16_sin_x4"; },
+        (BuiltinFunc.Cos)         { pass "q16_cos_x4"; },
+        (BuiltinFunc.Tan)         { pass "q16_tan_x4"; },
+        (BuiltinFunc.Atan)        { pass "q16_atan_x4"; },
+        (BuiltinFunc.Atan2)       { pass "q16_atan2_x4"; },
+        (*)                       { pass ""; }
+    }
+};
+
+func:write_length = Comp(KernelWriter->:w, List<Comp>->:parts) never fails {
+    int64:n = parts.count;
+    Comp:none = raw const_comp(0i32);
+    if (n == 1i64) { pass raw one_call(w, "q16_abs_x4", 1i64, (<-parts)[0i64], none, none); }
+    Comp:v = raw fresh_part(raw name_no(w), 0i64, 1i64);
+    drop begin_lane(w, v);
+    drop say(w, is (n == 2i64) : "raw q16_length2_x4(" : (is (n == 3i64) : "raw q16_length3_x4(" : "raw q16_length4_x4("));
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) {
+        if (k > 0i64) { drop say(w, ", "); }
+        drop say_comp(w, (<-parts)[k]);
+        k = k +% 1i64;
+    }
+    drop say(w, ");\n");
+    pass v;
+};
+
+// Integer `abs`, `sign`, `min`, `max` and `clamp`; false for a built-in that is not one of them.
+func:write_integer_builtin = bool(KernelWriter->:w, Comp:name, BuiltinFunc:bf, ScalarKind:sk, Comp:a, Comp:b, Comp:c) never fails {
+    Comp:none = raw const_comp(0i32);
+    if (bf == BuiltinFunc.Abs) { drop call_into(w, name, "i32_abs_x4", 1i64, a, none, none); pass true; }
+    if (bf == BuiltinFunc.Sign) {
+        // -65536, 0 or 65536, scaled down to -1, 0 or 1.
+        drop call_into(w, name, "i32_shr_x4", 2i64, raw one_call(w, "q16_sign_x4", 1i64, a, none, none), raw const_comp(16i32), none);
+        pass true;
+    }
+    bool:is_clamp = (bf == BuiltinFunc.Clamp);
+    if ((!is_clamp) && (bf != BuiltinFunc.Min) && (bf != BuiltinFunc.Max)) { pass false; }
+    if (sk == ScalarKind.I32) {
+        if (is_clamp) { drop call_into(w, name, "q16_clamp_x4", 3i64, a, b, c); }
+        else { drop call_into(w, name, is (bf == BuiltinFunc.Min) : "q16_min_x4" : "q16_max_x4", 2i64, a, b, none); }
+        pass true;
+    }
+    if (bf == BuiltinFunc.Min) {
+        drop call_into(w, name, "q16_select_x4", 3i64, raw one_call(w, "u32_less_x4", 2i64, a, b, none), a, b);
+        pass true;
+    }
+    if (bf == BuiltinFunc.Max) {
+        drop call_into(w, name, "q16_select_x4", 3i64, raw one_call(w, "u32_less_x4", 2i64, a, b, none), b, a);
+        pass true;
+    }
+    Comp:raised = raw one_call(w, "q16_select_x4", 3i64, raw one_call(w, "u32_less_x4", 2i64, a, b, none), b, a);
+    drop call_into(w, name, "q16_select_x4", 3i64, raw one_call(w, "u32_less_x4", 2i64, raised, c, none), raised, c);
+    pass true;
+};
+
+func:write_builtin = LaneValue(KernelWriter->:w, NpkShaderIR->:ir, IrInst:ins) {
+    BuiltinFunc:bf = ins.builtin_fn;
+    int64:es = ins.extra_start => int64;
+    int64:ec = ins.extra_count => int64;
+    if (ec < 1i64) { fail EShdPurity; }
+    Comp:none = raw const_comp(0i32);
+    LaneValue:a = relay value_of(w, ir.arg_vals[es]);
+    LaneValue:b = a;
+    LaneValue:c = a;
+    if (ec > 1i64) { b = relay value_of(w, ir.arg_vals[es +% 1i64]); }
+    if (ec > 2i64) { c = relay value_of(w, ir.arg_vals[es +% 2i64]); }
+    ScalarKind:sk = ir.types.types[ir.insts[ir.arg_vals[es].id => int64].ty.id => int64].scalar;
+    List<Comp>:made = raw list_init::<Comp>(4i64);
+
+    if ((bf == BuiltinFunc.All) || (bf == BuiltinFunc.Any)) {
+        Comp:acc = raw part(w, a, 0i64);
+        int64:k = 1i64;
+        while (k < a.count) decreases (a.count - k) {
+            Comp:name = raw fresh_part(raw name_no(w), 0i64, 1i64);
+            drop infix_into(w, name, is (bf == BuiltinFunc.All) : " & " : " | ", raw typed(w, acc), raw part(w, a, k));
+            acc = name;
+            k = k +% 1i64;
+        }
+        drop list_push(@made, acc);
+        pass raw list_of(w, @made);
+    }
+    if (bf == BuiltinFunc.Dot) {
+        Comp:name = raw fresh_part(raw name_no(w), 0i64, 1i64);
+        drop write_dot(w, name, a.count, a, 0i64, 1i64, b, 0i64, 1i64);
+        drop list_push(@made, name);
+        pass raw list_of(w, @made);
+    }
+    if ((bf == BuiltinFunc.Length) || (bf == BuiltinFunc.Distance)) {
+        List<Comp>:parts = raw list_init::<Comp>(4i64);
+        int64:k = 0i64;
+        while (k < a.count) decreases (a.count - k) {
+            if (bf == BuiltinFunc.Length) { drop list_push(@parts, raw part(w, a, k)); }
+            else { drop list_push(@parts, raw one_call(w, "q16_sub_x4", 2i64, raw part(w, a, k), raw part(w, b, k), none)); }
+            k = k +% 1i64;
+        }
+        drop list_push(@made, raw write_length(w, @parts));
+        pass raw list_of(w, @made);
+    }
+    if (bf == BuiltinFunc.Normalize) {
+        int32:no = raw name_no(w);
+        w.lane_vectors = w.lane_vectors +% 4i64;
+        drop line(w);
+        drop say(w, "Q16Lanes4:v");
+        drop put_int(@w.code, no => int64);
+        drop say(w, " = raw q16_normalize4_x4(");
+        int64:k = 0i64;
+        while (k < 4i64) decreases (4i64 - k) {
+            if (k > 0i64) { drop say(w, ", "); }
+            if (k < a.count) {
+                drop say_comp(w, raw part(w, a, k));
+                drop list_push(@made, raw comp(CompKind.Axis, 118u8, no, k =>! int32));
+            } else {
+                drop say(w, "Z");
+            }
+            k = k +% 1i64;
+        }
+        drop say(w, ");\n");
+        pass raw list_of(w, @made);
+    }
+
+    int32:no = raw name_no(w);
+    int64:k = 0i64;
+    while (k < a.count) decreases (a.count - k) {
+        Comp:name = raw fresh_part(no, k, a.count);
+        Comp:pa = raw part(w, a, k);
+        Comp:pb = raw spread(w, b, k);
+        Comp:pc = raw spread(w, c, k);
+        if (sk == ScalarKind.F32) {
+            string:fn = raw lane_function(bf);
+            if (string_equals(fn, "")) { fail EShdPurity; }
+            drop call_into(w, name, fn, ec, pa, pb, pc);
+        } else if ((bf == BuiltinFunc.Abs) && (sk == ScalarKind.U32)) {
+            name = pa;
+        } else {
+            if (!(raw write_integer_builtin(w, name, bf, sk, pa, pb, pc))) { fail EShdPurity; }
+        }
+        drop list_push(@made, name);
+        k = k +% 1i64;
+    }
+    pass raw list_of(w, @made);
+};
+
+// --- Constructors, Calls & Results -----------------------------------------
+
+// Writes every component of `v`, separated by commas.
+func:say_all = NIL(KernelWriter->:w, LaneValue:v, bool->:first) never fails {
+    int64:k = 0i64;
+    while (k < v.count) decreases (v.count - k) {
+        if (!(<-first)) { drop say(w, ", "); }
+        <-first = false;
+        drop say_comp(w, raw part(w, v, k));
+        k = k +% 1i64;
+    }
+    pass NIL;
+};
+
+func:write_construct = LaneValue(KernelWriter->:w, NpkShaderIR->:ir, IrInst:ins) {
+    int64:es = ins.extra_start => int64;
+    int64:ec = ins.extra_count => int64;
+    int64:n = raw words_of(w, ins.ty);
+    if (!(raw is_big(ir, ins.ty))) {
+        List<Comp>:made = raw list_init::<Comp>(16i64);
+        int64:k = 0i64;
+        while (k < ec) decreases (ec - k) {
+            LaneValue:v = relay value_of(w, ir.arg_vals[es +% k]);
+            int64:j = 0i64;
+            while (j < v.count) decreases (v.count - j) {
+                drop list_push(@made, raw part(w, v, j));
+                j = j +% 1i64;
+            }
+            k = k +% 1i64;
+        }
+        if (made.count == 1i64) {
+            while (made.count < n) decreases (n - made.count) {
+                Comp:c = made[0i64];
+                drop list_push(@made, c);
+            }
+        }
+        if (made.count != n) { fail EShdIrInvalid; }
+        pass raw list_of(w, @made);
+    }
+    // Arguments first: writing one may need lines of its own.
+    int64:k = 0i64;
+    while (k < ec) decreases (ec - k) {
+        discard(relay value_of(w, ir.arg_vals[es +% k]));
+        k = k +% 1i64;
+    }
+    int32:no = raw name_no(w);
+    w.lane_vectors = w.lane_vectors +% n;
+    drop line(w);
+    drop say(w, LANES);
+    drop say(w, "[");
+    drop put_int(@w.code, n);
+    drop say(w, "]:v");
+    drop put_int(@w.code, no => int64);
+    drop say(w, " = [");
+    bool:first = true;
+    k = 0i64;
+    while (k < ec) decreases (ec - k) {
+        LaneValue:v = relay value_of(w, ir.arg_vals[es +% k]);
+        drop say_all(w, v, @first);
+        k = k +% 1i64;
+    }
+    drop say(w, "];\n");
+    pass raw run_value(w, raw comp(CompKind.Item, 118u8, no, 0i32), n);
+};
+
+func:queue_function = NIL(KernelWriter->:w, int64:fi) never fails {
+    if (!w.queued[fi]) {
+        w.queued[fi] = true;
+        drop list_push(@w.queue, fi =>! int32);
+    }
+    pass NIL;
+};
+
+func:put_result_type = NIL(KernelWriter->:w, List<uint8>->:out, int64:n) never fails {
+    if (n == 1i64) { drop put(out, LANES); pass NIL; }
+    drop put(out, "Lanes");
+    drop put_int(out, n);
+    pass NIL;
+};
+
+func:need_result_size = NIL(KernelWriter->:w, int64:n) never fails {
+    int64:i = 0i64;
+    while (i < w.result_sizes.count) decreases (w.result_sizes.count - i) {
+        if (w.result_sizes[i] == n) { pass NIL; }
+        i = i +% 1i64;
+    }
+    if (n > 1i64) { drop list_push(@w.result_sizes, n); }
+    pass NIL;
+};
+
+func:put_function_name = NIL(List<uint8>->:out, NpkShaderIR->:ir, int64:fi) never fails {
+    drop put(out, "lanes_");
+    drop put(out, ir.names[ir.funcs[fi].name_idx => int64]);
+    pass NIL;
+};
+
+func:write_call = LaneValue(KernelWriter->:w, NpkShaderIR->:ir, IrInst:ins, int32:m) {
+    int64:fi = ins.imm_i32 => int64;
+    IrFunc:callee = ir.funcs[fi];
+    int64:n = raw words_of(w, callee.ret_type);
+    int64:es = ins.extra_start => int64;
+    int64:ec = ins.extra_count => int64;
+    // An array or struct argument is passed as a whole array of its own size.
+    List<LaneValue>:args = raw list_init::<LaneValue>(4i64);
+    int64:k = 0i64;
+    while (k < ec) decreases (ec - k) {
+        LaneValue:v = relay value_of(w, ir.arg_vals[es +% k]);
+        ShaderTypeId:ty = ir.insts[ir.arg_vals[es +% k].id => int64].ty;
+        if (raw is_big(ir, ty)) { v = raw own_run(w, v); }
+        drop list_push(@args, v);
+        k = k +% 1i64;
+    }
+    drop queue_function(w, fi);
+    drop need_result_size(w, n);
+
+    int32:no = raw name_no(w);
+    w.lane_vectors = w.lane_vectors +% n;
+    drop line(w);
+    drop put_result_type(w, @w.code, n);
+    drop say(w, ":v");
+    drop put_int(@w.code, no => int64);
+    drop say(w, " = raw ");
+    drop put_function_name(@w.code, ir, fi);
+    drop say(w, "(");
+    drop put_mask(w, m);
+    k = 0i64;
+    while (k < ec) decreases (ec - k) {
+        LaneValue:v = args[k];
+        drop say(w, ", ");
+        if (raw is_run(v)) {
+            drop say(w, "v");
+            drop put_int(@w.code, v.base.a => int64);
+        } else {
+            bool:first = true;
+            drop say_all(w, v, @first);
+        }
+        k = k +% 1i64;
+    }
+    drop say(w, ");\n");
+
+    if (raw is_big(ir, callee.ret_type)) { pass raw run_value(w, raw comp(CompKind.Field, 118u8, no, 0i32), n); }
+    int64:start = w.comps.count;
+    k = 0i64;
+    while (k < n) decreases (n - k) {
+        drop list_push(@w.comps, is (n == 1i64) : (raw comp(CompKind.Single, 118u8, no, 0i32)) : (raw comp(CompKind.Field, 118u8, no, k =>! int32)));
+        k = k +% 1i64;
+    }
+    pass raw listed_value(w, start);
+};
+
+func:result_value = LaneValue(KernelWriter->:w, NpkShaderIR->:ir, ShaderTypeId:ty) never fails {
+    int64:n = raw words_of(w, ty);
+    if (raw is_big(ir, ty)) { pass raw run_value(w, raw comp(CompKind.Item, 114u8, 0i32, 0i32), n); }
+    int64:start = w.comps.count;
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) {
+        drop list_push(@w.comps, raw comp(CompKind.Part, 114u8, 0i32, k =>! int32));
+        k = k +% 1i64;
+    }
+    pass raw listed_value(w, start);
+};
+
+func:write_pass = NIL(KernelWriter->:w, LaneValue:v) never fails {
+    drop line(w);
+    drop say(w, "pass ");
+    if (v.count == 1i64) {
+        drop say_comp(w, raw part(w, v, 0i64));
+    } else {
+        drop say(w, "Lanes");
+        drop put_int(@w.code, v.count);
+        drop say(w, "{ v: [");
+        bool:first = true;
+        drop say_all(w, v, @first);
+        drop say(w, "] }");
+    }
+    drop end_line(w);
+    pass NIL;
+};
+
+// --- Instructions ----------------------------------------------------------
+
+func:write_param = LaneValue(KernelWriter->:w, NpkShaderIR->:ir, IrInst:ins) {
+    int64:n = raw words_of(w, ins.ty);
+    if ((w.gui_entry >= 0i32) && (ins.imm_i32 == 3i32)) {
+        if (raw is_big(ir, ins.ty)) { pass raw run_value(w, raw comp(CompKind.Block, 0u8, 0i32, 0i32), n); }
+        fail EShdIrInvalid;
+    }
+    if (raw is_big(ir, ins.ty)) { pass raw run_value(w, raw comp(CompKind.Item, 112u8, ins.imm_i32, 0i32), n); }
+    int64:start = w.comps.count;
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) {
+        drop list_push(@w.comps, raw comp(is (n == 1i64) : CompKind.Single : CompKind.Part, 112u8, ins.imm_i32, k =>! int32));
+        k = k +% 1i64;
+    }
+    pass raw listed_value(w, start);
+};
+
+func:one_const = LaneValue(KernelWriter->:w, int32:bits) never fails {
+    int64:start = w.comps.count;
+    drop list_push(@w.comps, raw const_comp(bits));
+    pass raw listed_value(w, start);
+};
+
+func:write_inst = NIL(KernelWriter->:w, NpkShaderIR->:ir, IrInstId:x, int32:m, DiagList->:diags) {
+    int64:ii = x.id => int64;
+    IrInst:ins = ir.insts[ii];
+    if (!w.needed[ii]) { pass NIL; }
+    LaneValue:v = raw no_value();
+
+    pick (ins.op) {
+        (IrOp.ConstBool) { v = raw one_const(w, 0i32 -% ins.imm_i32); },
+        (IrOp.ConstI32)  { v = raw one_const(w, ins.imm_i32); },
+        (IrOp.ConstU32)  { v = raw one_const(w, ins.imm_u32 =>! int32); },
+        (IrOp.ConstF32)  { v = raw one_const(w, raw q16_from_f32_bits_clamped(ins.imm_u32 =>! int32)); },
+        (IrOp.ConstZero) {
+            int64:n = raw words_of(w, ins.ty);
+            if (raw is_big(ir, ins.ty)) {
+                v = raw run_value(w, raw const_comp(0i32), n);
+            } else {
+                int64:start = w.comps.count;
+                int64:k = 0i64;
+                while (k < n) decreases (n - k) { drop list_push(@w.comps, raw const_comp(0i32)); k = k +% 1i64; }
+                v = raw listed_value(w, start);
+            }
+        },
+        (IrOp.Param) { v = relay write_param(w, ir, ins); },
+        (IrOp.LocalLoad) {
+            LaneValue:src = raw local_value(w, ir, ins.imm_i32);
+            if (w.aliased[ii]) { v = src; }
+            else if (raw is_big(ir, ins.ty)) { v = raw own_run(w, src); }
+            else {
+                int32:no = raw name_no(w);
+                int64:start = w.comps.count;
+                int64:k = 0i64;
+                while (k < src.count) decreases (src.count - k) {
+                    Comp:name = raw fresh_part(no, k, src.count);
+                    drop begin_lane(w, name);
+                    drop say_comp(w, raw part(w, src, k));
+                    drop end_line(w);
+                    drop list_push(@w.comps, name);
+                    k = k +% 1i64;
+                }
+                v = raw listed_value(w, start);
+            }
+        },
+        (IrOp.LocalStore) {
+            LaneValue:t = raw local_value(w, ir, ins.imm_i32);
+            LaneValue:s = relay value_of(w, ins.op0);
+            // `a = a` of an array read in place.
+            if (!((!s.listed) && (s.base.kind == CompKind.Item) && (s.base.prefix == 108u8) && (s.base.a == ins.imm_i32))) {
+                if (raw is_run(t)) { drop store_run(w, t, s, m); }
+                else {
+                    int64:k = 0i64;
+                    while (k < t.count) decreases (t.count - k) {
+                        drop store_comp(w, raw part(w, t, k), raw part(w, s, k), m);
+                        k = k +% 1i64;
+                    }
+                }
+            }
+        },
+        (IrOp.LocalElemStore) { relay write_elem_store(w, ir, ins, m); },
+        (IrOp.FieldExtract) {
+            LaneValue:b = relay value_of(w, ins.op0);
+            ShaderType:st = ir.types.types[ir.insts[ins.op0.id => int64].ty.id => int64];
+            v = raw sub_value(w, b, raw member_word(ir, @w.type_words, st, ins.imm_i32 => int64), raw words_of(w, ins.ty), raw is_big(ir, ins.ty));
+        },
+        (IrOp.ElemExtractConst) {
+            LaneValue:b = relay value_of(w, ins.op0);
+            int64:n = raw words_of(w, ins.ty);
+            v = raw sub_value(w, b, (ins.imm_i32 => int64) *% n, n, raw is_big(ir, ins.ty));
+        },
+        (IrOp.ElemExtract) {
+            LaneValue:b = relay value_of(w, ins.op0);
+            LaneValue:i = relay value_of(w, ins.op1);
+            v = raw write_dynamic_read(w, ir, b, i, ins.ty);
+        },
+        (IrOp.Swizzle) {
+            LaneValue:b = relay value_of(w, ins.op0);
+            List<Comp>:made = raw list_init::<Comp>(4i64);
+            int64:n = raw words_of(w, ins.ty);
+            int64:k = 0i64;
+            while (k < n) decreases (n - k) {
+                drop list_push(@made, raw part(w, b, ((ins.imm_u32 >> ((k * 2i64) =>! uint32)) & 3u32) => int64));
+                k = k +% 1i64;
+            }
+            v = raw list_of(w, @made);
+        },
+        (IrOp.VectorInsert) {
+            LaneValue:b = relay value_of(w, ins.op0);
+            LaneValue:e = relay value_of(w, ins.op1);
+            List<Comp>:made = raw list_init::<Comp>(4i64);
+            int64:k = 0i64;
+            while (k < b.count) decreases (b.count - k) {
+                if (k == (ins.imm_i32 => int64)) { drop list_push(@made, raw part(w, e, 0i64)); }
+                else                             { drop list_push(@made, raw part(w, b, k)); }
+                k = k +% 1i64;
+            }
+            v = raw list_of(w, @made);
+        },
+        (IrOp.Construct) { v = relay write_construct(w, ir, ins); },
+        (IrOp.Unary)     { v = relay write_unary(w, ir, ins); },
+        (IrOp.Binary)    { v = relay write_binary(w, ir, ins); },
+        (IrOp.Cast)      { v = relay write_cast(w, ir, ins); },
+        (IrOp.Select) {
+            LaneValue:c = relay value_of(w, ins.op0);
+            LaneValue:no_v = relay value_of(w, ins.op1);
+            LaneValue:yes_v = relay value_of(w, ins.op2);
+            int32:no = raw name_no(w);
+            List<Comp>:made = raw list_init::<Comp>(4i64);
+            int64:k = 0i64;
+            while (k < no_v.count) decreases (no_v.count - k) {
+                Comp:name = raw fresh_part(no, k, no_v.count);
+                drop call_into(w, name, "q16_select_x4", 3i64, raw spread(w, c, k), raw part(w, yes_v, k), raw part(w, no_v, k));
+                drop list_push(@made, name);
+                k = k +% 1i64;
+            }
+            v = raw list_of(w, @made);
+        },
+        (IrOp.Call)        { v = relay write_call(w, ir, ins, m); },
+        (IrOp.BuiltinCall) { v = relay write_builtin(w, ir, ins); },
+        (*) {
+            drop kernel_err(diags, DiagCode.EShdUnsupported, ins.span, "a CPU kernel reads its params struct only, not other uniform or push-constant variables");
+            fail EShdUnsupported;
+        }
+    }
+    w.values[ii] = v;
+    pass NIL;
+};
+
+// --- Preparation of a Function ---------------------------------------------
+
+func:used_by_store = bool(IrInst:ins) pure never fails {
+    pass ((ins.op == IrOp.LocalStore) || (ins.op == IrOp.LocalElemStore));
+};
+
+func:mark = NIL(KernelWriter->:w, IrInstId:x) never fails {
+    if (x.id >= 0i32) { w.needed[x.id => int64] = true; }
+    pass NIL;
+};
+
+func:operand_count = int64(IrInst:ins) pure never fails {
+    if ((ins.op == IrOp.Construct) || (ins.op == IrOp.Call) || (ins.op == IrOp.BuiltinCall) || (ins.op == IrOp.LocalElemStore)) {
+        pass (3i64 +% (ins.extra_count => int64));
+    }
+    pass 3i64;
+};
+
+func:operand = IrInstId(NpkShaderIR->:ir, IrInst:ins, int64:k) never fails {
+    if (k == 0i64) { pass ins.op0; }
+    if (k == 1i64) { pass ins.op1; }
+    if (k == 2i64) { pass ins.op2; }
+    int64:at = (ins.extra_start => int64) +% (k -% 3i64);
+    if (ins.op == IrOp.LocalElemStore) {
+        pass is (ir.index_steps[at].is_const) : NO_IR_INST : ir.index_steps[at].dyn_idx;
+    }
+    pass ir.arg_vals[at];
+};
+
+// Whether every use of the whole-array load `x` comes before the next store to its local, in the same block.
+func:reads_in_place = bool(NpkShaderIR->:ir, IrInstId:x, List<int32>->:uses) never fails {
+    int32:left = (<-uses)[x.id => int64];
+    int32:loc = ir.insts[x.id => int64].imm_i32;
+    IrInstId:cur = ir.insts[x.id => int64].next_inst;
+    int64:guard = ir.insts.count +% 1i64;
+    while ((cur.id >= 0i32) && (guard > 0i64)) decreases guard {
+        guard = guard -% 1i64;
+        IrInst:ins = ir.insts[cur.id => int64];
+        int64:n = raw operand_count(ins);
+        int64:k = 0i64;
+        while (k < n) decreases (n - k) {
+            if ((raw operand(ir, ins, k)).id == x.id) { left = left -% 1i32; }
+            k = k +% 1i64;
+        }
+        if (left <= 0i32) { pass true; }
+        if ((raw used_by_store(ins)) && (ins.imm_i32 == loc)) { pass false; }
+        cur = ins.next_inst;
+    }
+    pass (left <= 0i32);
+};
+
+// Finds loops, where masks come together again, which values are used, and which loads need no copy.
+func:prepare = NIL(KernelWriter->:w, NpkShaderIR->:ir, IrFunc:f, BlockPlan->:bp, DiagList->:diags) {
+    int64:b0 = f.block_start => int64;
+    int64:bn = f.block_count => int64;
+    int64:n_order = bp.order.count;
+    if (bp.entry_is_target) { fail EShdIrInvalid; }
+
+    drop list_clear(@w.comps);
+    drop list_clear(@w.pos);
+    drop list_clear(@w.loop_of);
+    drop list_clear(@w.loops);
+    drop list_clear(@w.same_mask_as);
+    drop list_clear(@w.gathers);
+    drop list_clear(@w.mask_of);
+    drop list_clear(@w.entry_mask);
+    int64:i = 0i64;
+    while (i < bn) decreases (bn - i) {
+        drop list_push(@w.pos, -1i64);
+        drop list_push(@w.loop_of, -1i32);
+        drop list_push(@w.same_mask_as, -1i32);
+        drop list_push(@w.gathers, false);
+        drop list_push(@w.mask_of, -1i32);
+        drop list_push(@w.entry_mask, -1i32);
+        i = i +% 1i64;
+    }
+    i = 0i64;
+    while (i < n_order) decreases (n_order - i) {
+        w.pos[bp.order[i] => int64] = i;
+        i = i +% 1i64;
+    }
+
+    // Loops, outermost first, as ranges of the order: the merge block follows the last block of its loop.
+    i = 0i64;
+    while (i < n_order) decreases (n_order - i) {
+        int64:b = bp.order[i] => int64;
+        IrBlock:blk = ir.blocks[b0 +% b];
+        if ((bp.reachable[b] != 0i32) && (blk.term_kind == IrTermKind.TermLoop)) {
+            if ((!blk.has_max_trips) && (!blk.is_canonical_loop)) {
+                drop kernel_err(diags, DiagCode.EShdLoopBound, blk.term_span, "loop reached the CPU kernel generator without a bound from Pass S2");
+                fail EShdLoopBound;
+            }
+            int64:end_pos = w.pos[(blk.merge_blk.id => int64) -% b0];
+            int32:li = w.loops.count =>! int32;
+            drop list_push(@w.loops, LoopInfo{
+                header: b, latch: (blk.target1.id => int64) -% b0, from_pos: i, end_pos: end_pos, parent: w.loop_of[b],
+                max_runs: (is (blk.has_max_trips) : (blk.max_trips => int64) : 0i64) +% 1i64, mask: -1i32, left: 0i32
+            });
+            int64:j = i;
+            while (j < end_pos) decreases (end_pos - j) {
+                w.loop_of[bp.order[j] => int64] = li;
+                j = j +% 1i64;
+            }
+        }
+        i = i +% 1i64;
+    }
+
+    // A merge block that every lane entering its construct reaches has the header's mask again.
+    i = 0i64;
+    while (i < n_order) decreases (n_order - i) {
+        int64:b = bp.order[i] => int64;
+        IrBlock:blk = ir.blocks[b0 +% b];
+        bool:selection = (blk.term_kind == IrTermKind.TermSwitch)
+            || ((blk.term_kind == IrTermKind.TermCondBranch) && (bp.latch_of[b] < 0i32));
+        if ((bp.reachable[b] != 0i32) && (selection || (blk.term_kind == IrTermKind.TermLoop))) {
+            int64:m = (blk.merge_blk.id => int64) -% b0;
+            int64:end_pos = w.pos[m];
+            bool:closed = (bp.reachable[m] != 0i32) && (end_pos > i);
+            int64:j = i;
+            while ((j < end_pos) && closed) decreases (end_pos - j) {
+                int64:u = bp.order[j] => int64;
+                IrBlock:ub = ir.blocks[b0 +% u];
+                if (bp.reachable[u] != 0i32) {
+                    int64:sn = raw successor_count(ub);
+                    if (sn == 0i64) { closed = (ub.term_kind == IrTermKind.TermUnreachable) && closed; }
+                    int64:k = 0i64;
+                    while (k < sn) decreases (sn - k) {
+                        int64:t = w.pos[((raw successor(ir, ub, k)).id => int64) -% b0];
+                        if ((t < i) || (t > end_pos)) { closed = false; }
+                        k = k +% 1i64;
+                    }
+                }
+                j = j +% 1i64;
+            }
+            if (closed) { w.same_mask_as[m] = b =>! int32; }
+        }
+        i = i +% 1i64;
+    }
+
+    // Other blocks collect their mask when lanes arrive over several edges, or out of a loop.
+    List<int32>:edges = raw list_init::<int32>(bn);
+    while (edges.count < bn) decreases (bn - edges.count) { drop list_push(@edges, 0i32); }
+    i = 0i64;
+    while (i < n_order) decreases (n_order - i) {
+        int64:b = bp.order[i] => int64;
+        i = i +% 1i64;
+        if (bp.reachable[b] == 0i32) { continue; }
+        IrBlock:blk = ir.blocks[b0 +% b];
+        int64:sn = raw successor_count(blk);
+        int64:k = 0i64;
+        while (k < sn) decreases (sn - k) {
+            int64:t = ((raw successor(ir, blk, k)).id => int64) -% b0;
+            bool:again = false;
+            int64:j = 0i64;
+            while (j < k) decreases (k - j) {
+                if (((raw successor(ir, blk, j)).id => int64) == (b0 +% t)) { again = true; }
+                j = j +% 1i64;
+            }
+            bool:back = (w.loop_of[b] >= 0i32) && (w.loops[w.loop_of[b] => int64].header == t) && (w.loops[w.loop_of[b] => int64].latch == b);
+            if ((!again) && (!back)) {
+                edges[t] = edges[t] +% 1i32;
+                bool:inward = (w.loop_of[t] == w.loop_of[b])
+                    || ((w.loop_of[t] >= 0i32) && (w.loops[w.loop_of[t] => int64].header == t) && (w.loops[w.loop_of[t] => int64].parent == w.loop_of[b]));
+                if (((edges[t] > 1i32) || (!inward)) && (w.same_mask_as[t] < 0i32)) { w.gathers[t] = true; }
+            }
+            k = k +% 1i64;
+        }
+    }
+
+    // Values: a use comes after its definition in the order, so one pass backwards finds all that are needed.
+    List<int32>:uses = raw list_init::<int32>(ir.insts.count);
+    drop list_clear(@w.values);
+    drop list_clear(@w.needed);
+    drop list_clear(@w.aliased);
+    i = 0i64;
+    while (i < ir.insts.count) decreases (ir.insts.count - i) {
+        drop list_push(@w.values, raw no_value());
+        drop list_push(@w.needed, false);
+        drop list_push(@w.aliased, false);
+        drop list_push(@uses, 0i32);
+        i = i +% 1i64;
+    }
+    i = n_order -% 1i64;
+    while (i >= 0i64) decreases (i + 1i64) {
+        int64:b = bp.order[i] => int64;
+        i = i -% 1i64;
+        if (bp.reachable[b] == 0i32) { continue; }
+        IrBlock:blk = ir.blocks[b0 +% b];
+        if (blk.term_val.id >= 0i32) {
+            drop mark(w, blk.term_val);
+            uses[blk.term_val.id => int64] = uses[blk.term_val.id => int64] +% 1i32;
+        }
+        IrInstId:cur = blk.inst_tail;
+        int64:guard = ir.insts.count +% 1i64;
+        while ((cur.id >= 0i32) && (guard > 0i64)) decreases guard {
+            guard = guard -% 1i64;
+            int64:ii = cur.id => int64;
+            IrInst:ins = ir.insts[ii];
+            if (raw used_by_store(ins)) { w.needed[ii] = true; }
+            if (w.needed[ii]) {
+                int64:n = raw operand_count(ins);
+                int64:k = 0i64;
+                while (k < n) decreases (n - k) {
+                    IrInstId:x = raw operand(ir, ins, k);
+                    drop mark(w, x);
+                    if (x.id >= 0i32) { uses[x.id => int64] = uses[x.id => int64] +% 1i32; }
+                    k = k +% 1i64;
+                }
+            }
+            cur = ins.prev_inst;
+        }
+    }
+    i = 0i64;
+    while (i < ir.insts.count) decreases (ir.insts.count - i) {
+        if (w.needed[i] && (ir.insts[i].op == IrOp.LocalLoad) && (raw is_big(ir, ir.insts[i].ty))) {
+            w.aliased[i] = raw reads_in_place(ir, IrInstId{ id: i =>! int32 }, @uses);
+        }
+        i = i +% 1i64;
+    }
+    pass NIL;
+};
+
+// --- Functions -------------------------------------------------------------
+
+func:write_signature = NIL(KernelWriter->:w, NpkShaderIR->:ir, int64:fi, IrFunc:f) {
+    int64:n_ret = raw words_of(w, f.ret_type);
+    drop need_result_size(w, n_ret);
+    drop put(@w.out, "\nfunc:");
+    drop put_function_name(@w.out, ir, fi);
+    drop put(@w.out, " = ");
+    drop put_result_type(w, @w.out, n_ret);
+    drop put(@w.out, "(simd<int32, 4>:act");
+    int64:np = f.param_count => int64;
+    int64:p = 0i64;
+    while (p < np) decreases (np - p) {
+        ShaderTypeId:ty = ir.params[(f.param_start => int64) +% p].ty;
+        int64:n = raw words_of(w, ty);
+        if ((w.gui_entry >= 0i32) && (p == 3i64)) {
+            drop put(@w.out, ", fixed int32[]:u");
+        } else if (raw is_big(ir, ty)) {
+            w.lane_vectors = w.lane_vectors +% n;
+            drop put(@w.out, ", simd<int32, 4>[");
+            drop put_int(@w.out, n);
+            drop put(@w.out, "]:p");
+            drop put_int(@w.out, p);
+        } else {
+            int64:k = 0i64;
+            while (k < n) decreases (n - k) {
+                drop put(@w.out, ", simd<int32, 4>:");
+                drop put_comp(@w.out, raw comp(is (n == 1i64) : CompKind.Single : CompKind.Part, 112u8, p =>! int32, k =>! int32));
+                k = k +% 1i64;
+            }
+        }
+        p = p +% 1i64;
+    }
+    drop put(@w.out, ") never fails {\n    simd<int32, 4>:Z = simd(0i32);\n");
+    pass NIL;
+};
+
+func:open_loop = NIL(KernelWriter->:w, BlockPlan->:bp, int32:li) never fails {
+    LoopInfo:lp = w.loops[li => int64];
+    int32:came = w.mask_of[lp.header];
+    w.entry_mask[lp.header] = came;
+    int32:no = raw name_no(w);
+    w.loops[li => int64].mask = no;
+    w.mask_of[lp.header] = no;
+    drop begin_lane(w, raw mask_comp(no));
+    drop put_mask(w, came);
+    drop end_line(w);
+    drop line(w);
+    drop say(w, "int32:n");
+    drop put_int(@w.code, no => int64);
+    drop say(w, " = ");
+    drop put_int(@w.code, lp.max_runs);
+    drop say(w, "i32;\n");
+    drop line(w);
+    drop say(w, "while ((");
+    drop put_mask(w, no);
+    drop say(w, " != Z).any() && (n");
+    drop put_int(@w.code, no => int64);
+    drop say(w, " > 0i32)) decreases n");
+    drop put_int(@w.code, no => int64);
+    drop say(w, " {\n");
+    w.indent = w.indent +% 1i64;
+    drop line(w);
+    drop say(w, "n");
+    drop put_int(@w.code, no => int64);
+    drop say(w, " = n");
+    drop put_int(@w.code, no => int64);
+    drop say(w, " -% 1i32;\n");
+    w.cur_loop = li;
+    drop declare_masks(w, bp, li);
+    pass NIL;
+};
+
+func:write_switch = NIL(KernelWriter->:w, NpkShaderIR->:ir, IrFunc:f, IrBlock:blk, int64:b) {
+    int64:b0 = f.block_start => int64;
+    LaneValue:sel = relay value_of(w, blk.term_val);
+    int64:cs = blk.case_start => int64;
+    int64:cc = blk.case_count => int64;
+    List<Comp>:taken = raw list_init::<Comp>(8i64);          // lanes of the targets other than the default
+    int64:k = 0i64;
+    while (k < cc) decreases (cc - k) {
+        IrBlockId:t = ir.switch_cases[cs +% k].target;
+        bool:done = (t.id == blk.target0.id);                // falls together with the default
+        int64:j = 0i64;
+        while (j < k) decreases (k - j) {
+            if (ir.switch_cases[cs +% j].target.id == t.id) { done = true; }
+            j = j +% 1i64;
+        }
+        if (!done) {
+            Comp:hit = raw const_comp(0i32);
+            bool:first = true;
+            j = k;
+            while (j < cc) decreases (cc - j) {
+                if (ir.switch_cases[cs +% j].target.id == t.id) {
+                    Comp:eq = raw fresh_part(raw name_no(w), 0i64, 1i64);
+                    drop compare_into(w, eq, " == ", raw part(w, sel, 0i64), raw const_comp(ir.switch_cases[cs +% j].val_bits));
+                    if (first) { hit = eq; }
+                    else {
+                        Comp:both = raw fresh_part(raw name_no(w), 0i64, 1i64);
+                        drop infix_into(w, both, " | ", hit, eq);
+                        hit = both;
+                    }
+                    first = false;
+                }
+                j = j +% 1i64;
+            }
+            drop list_push(@taken, hit);
+            drop flow_edge(w, b, (t.id => int64) -% b0, true, hit, false);
+        }
+        k = k +% 1i64;
+    }
+    int64:def = (blk.target0.id => int64) -% b0;
+    if (taken.count == 0i64) { drop flow_edge(w, b, def, false, raw const_comp(0i32), false); pass NIL; }
+    Comp:some = taken[0i64];
+    k = 1i64;
+    while (k < taken.count) decreases (taken.count - k) {
+        Comp:both = raw fresh_part(raw name_no(w), 0i64, 1i64);
+        drop infix_into(w, both, " | ", some, taken[k]);
+        some = both;
+        k = k +% 1i64;
+    }
+    drop flow_edge(w, b, def, true, some, true);
+    pass NIL;
+};
+
+// A header hands its own mask to the merge block that has it again.
+func:hand_on_mask = NIL(KernelWriter->:w, int64:header, int64:merge, int32:mask) never fails {
+    if (w.same_mask_as[merge] == (header =>! int32)) { w.mask_of[merge] = mask; }
+    pass NIL;
+};
+
+func:write_terminator = NIL(KernelWriter->:w, NpkShaderIR->:ir, IrFunc:f, BlockPlan->:bp, int64:b, bool:last_return) {
+    int64:b0 = f.block_start => int64;
+    IrBlock:blk = ir.blocks[b0 +% b];
+    Comp:none = raw const_comp(0i32);
+    pick (blk.term_kind) {
+        (IrTermKind.TermBranch) { drop flow_edge(w, b, (blk.target0.id => int64) -% b0, false, none, false); },
+        (IrTermKind.TermLoop) {
+            drop hand_on_mask(w, b, (blk.merge_blk.id => int64) -% b0, w.entry_mask[b]);
+            drop flow_edge(w, b, (blk.target0.id => int64) -% b0, false, none, false);
+        },
+        (IrTermKind.TermCondBranch) {
+            LaneValue:c = relay value_of(w, blk.term_val);
+            int64:t0 = (blk.target0.id => int64) -% b0;
+            int64:t1 = (blk.target1.id => int64) -% b0;
+            if (bp.latch_of[b] < 0i32) { drop hand_on_mask(w, b, (blk.merge_blk.id => int64) -% b0, w.mask_of[b]); }
+            if (t0 == t1) { drop flow_edge(w, b, t0, false, none, false); }
+            else {
+                Comp:cc = raw part(w, c, 0i64);
+                // The edge back into the loop changes the loop's mask, so the one that leaves goes first.
+                bool:t0_back = (bp.latch_of[b] >= 0i32) && ((bp.latch_of[b] => int64) == t0);
+                if (t0_back) { drop flow_edge(w, b, t1, true, cc, true); drop flow_edge(w, b, t0, true, cc, false); }
+                else         { drop flow_edge(w, b, t0, true, cc, false); drop flow_edge(w, b, t1, true, cc, true); }
+            }
+        },
+        (IrTermKind.TermSwitch) {
+            drop hand_on_mask(w, b, (blk.merge_blk.id => int64) -% b0, w.mask_of[b]);
+            relay write_switch(w, ir, f, blk, b);
+        },
+        (IrTermKind.TermReturn) {
+            if (blk.term_val.id < 0i32) { pass NIL; }
+            LaneValue:v = relay value_of(w, blk.term_val);
+            if (last_return) { drop write_pass(w, v); w.returned = true; pass NIL; }
+            LaneValue:r = raw result_value(w, ir, f.ret_type);
+            int64:k = 0i64;
+            while (k < v.count) decreases (v.count - k) {
+                drop store_comp(w, raw part(w, r, k), raw part(w, v, k), w.mask_of[b]);
+                k = k +% 1i64;
+            }
+        },
+        (IrTermKind.TermUnreachable) { },
+        (*) { fail EShdPurity; }
+    }
+    pass NIL;
+};
+
+func:write_function = NIL(
+    KernelWriter->:w, NpkShaderIR->:ir, int64:fi, int32:gui_entry, DiagList->:diags
+) {
+    IrFunc:f = ir.funcs[fi];
+    int64:b0 = f.block_start => int64;
+    w.gui_entry = gui_entry;
+    w.next_name = 0i32;
+    w.indent = 1i64;
+    w.cur_loop = -1i32;
+    w.returned = false;
+    drop list_clear(@w.code);
+    BlockPlan:bp = relay plan_blocks(ir, f);
+    relay prepare(w, ir, f, @bp, diags);
+    relay write_signature(w, ir, fi, f);
+
+    // One return that every lane reaches, outside loops, is the function's last statement.
+    int64:returns = 0i64;
+    int64:i = 0i64;
+    while (i < bp.order.count) decreases (bp.order.count - i) {
+        int64:b = bp.order[i] => int64;
+        if ((bp.reachable[b] != 0i32) && (ir.blocks[b0 +% b].term_kind == IrTermKind.TermReturn)) { returns = returns +% 1i64; }
+        i = i +% 1i64;
+    }
+    w.collects_result = (returns != 1i64);
+
+    // Locals start as zero; the IR stores every `var`'s initial value where it is declared.
+    int64:k = 0i64;
+    while (k < (f.local_count => int64)) decreases ((f.local_count => int64) - k) {
+        int32:loc = f.local_start +% (k =>! int32);
+        LaneValue:l = raw local_value(w, ir, loc);
+        if (l.count <= 0i64) {
+            drop kernel_err(diags, DiagCode.EShdUnsupported, ir.locals[loc => int64].span, "a variable of this type has no CPU representation");
+            fail EShdUnsupported;
+        }
+        if (raw is_run(l)) { drop declare_run(w, 108u8, loc, l.count); }
+        else {
+            int64:j = 0i64;
+            while (j < l.count) decreases (l.count - j) {
+                drop begin_lane(w, raw part(w, l, j));
+                drop say(w, "Z;\n");
+                j = j +% 1i64;
+            }
+        }
+        k = k +% 1i64;
+    }
+    if (w.collects_result) {
+        LaneValue:r = raw result_value(w, ir, f.ret_type);
+        if (raw is_run(r)) { drop declare_run(w, 114u8, 0i32, r.count); }
+        else {
+            int64:j = 0i64;
+            while (j < r.count) decreases (r.count - j) {
+                drop begin_lane(w, raw part(w, r, j));
+                drop say(w, "Z;\n");
+                j = j +% 1i64;
+            }
+        }
+    }
+    drop declare_masks(w, @bp, -1i32);
+
+    i = 0i64;
+    while (i < bp.order.count) decreases (bp.order.count - i) {
+        int64:b = bp.order[i] => int64;
+        // Loops that end before this block.
+        int64:hops = w.loops.count +% 1i64;
+        while ((w.cur_loop >= 0i32) && (w.loops[w.cur_loop => int64].end_pos <= i) && (hops > 0i64)) decreases hops {
+            hops = hops -% 1i64;
+            w.indent = w.indent -% 1i64;
+            drop line(w);
+            drop say(w, "}\n");
+            w.cur_loop = w.loops[w.cur_loop => int64].parent;
+        }
+        i = i +% 1i64;
+        if (bp.reachable[b] == 0i32) { continue; }
+        IrBlock:blk = ir.blocks[b0 +% b];
+        if (blk.term_kind == IrTermKind.TermLoop) { drop open_loop(w, @bp, w.loop_of[b]); }
+        IrInstId:cur = blk.inst_head;
+        int64:guard = ir.insts.count +% 1i64;
+        while ((cur.id >= 0i32) && (guard > 0i64)) decreases guard {
+            guard = guard -% 1i64;
+            relay write_inst(w, ir, cur, w.mask_of[b], diags);
+            if (w.lane_vectors > CPU_KERNEL_MAX_LANE_VECTORS) {
+                drop kernel_err(diags, DiagCode.EShdLimit, ir.insts[cur.id => int64].span, "the CPU kernel would need more than 256 KiB of stack");
+                fail EShdLimit;
+            }
+            cur = ir.insts[cur.id => int64].next_inst;
+        }
+        bool:last_return = (!w.collects_result) && (w.cur_loop < 0i32) && (w.mask_of[b] < 0i32);
+        if ((!last_return) && (!w.collects_result) && (blk.term_kind == IrTermKind.TermReturn)) {
+            // The only return is conditional: the lanes that never get there are not used by the caller.
+            last_return = (w.cur_loop < 0i32);
+            if (!last_return) { fail EShdIrInvalid; }
+        }
+        relay write_terminator(w, ir, f, @bp, b, last_return);
+    }
+    while (w.cur_loop >= 0i32) decreases ((w.cur_loop => int64) + 1i64) {
+        w.indent = w.indent -% 1i64;
+        drop line(w);
+        drop say(w, "}\n");
+        w.cur_loop = w.loops[w.cur_loop => int64].parent;
+    }
+    if (!w.returned) { drop write_pass(w, raw result_value(w, ir, f.ret_type)); }
+    drop put_text(@w.out, @w.code);
+    drop put(@w.out, "};\n");
+    pass NIL;
+};
+
+// --- The Kernel ------------------------------------------------------------
+
+struct:PathFrame = {
+    ShaderTypeId:ty;
+    string:path;
+};
+
+// Writes the words of the parameters in declaration order, as `<Name>ParamsQ16` (PORT-SHD-09) holds them.
+func:write_param_words = NIL(KernelWriter->:w, NpkShaderIR->:ir, ShaderTypeId:root) never fails {
+    List<PathFrame>:todo = raw list_init::<PathFrame>(16i64);      // structs and scalars, next one last
+    drop list_push(@todo, PathFrame{ ty: root, path: string_concat("params", "") });
+    bool:first = true;
+    int64:fuel = CPU_KERNEL_MAX_LANE_VECTORS *% 2i64;
+    while ((todo.count > 0i64) && (fuel > 0i64)) decreases fuel {
+        fuel = fuel -% 1i64;
+        PathFrame:fr = raw list_pop(@todo);
+        ShaderType:t = ir.types.types[fr.ty.id => int64];
+        if (t.kind != ShaderTypeKind.Struct) {
+            if (!first) { drop put(@w.out, ", "); }
+            first = false;
+            bool:unsigned = (t.scalar == ScalarKind.U32);
+            if (unsigned) { drop put(@w.out, "("); }
+            drop put(@w.out, fr.path);
+            if (unsigned) { drop put(@w.out, " =>! int32)"); }
+            continue;
+        }
+        StructTypeMeta:sm = ir.types.structs[t.struct_idx => int64];
+        int64:k = (sm.field_count => int64) -% 1i64;
+        while (k >= 0i64) decreases (k + 1i64) {
+            StructFieldMeta:m = ir.types.fields[(sm.field_start => int64) +% k];
+            k = k -% 1i64;
+            string:path = string_concat(fr.path, string_concat(".", raw host_member_name(ir.names[m.name_idx => int64])));
+            ShaderTypeId:base = m.ty;
+            int64:hops = ir.types.types.count;
+            while ((ir.types.types[base.id => int64].kind == ShaderTypeKind.FixedArray) && (hops > 0i64)) decreases hops {
+                hops = hops -% 1i64;
+                base = ir.types.types[base.id => int64].elem_type;
+            }
+            ShaderType:bt = ir.types.types[base.id => int64];
+            bool:is_struct = (bt.kind == ShaderTypeKind.Struct);
+            bool:indexed = (base.id != m.ty.id) || ((!is_struct) && (bt.kind != ShaderTypeKind.Scalar));
+            int64:n = raw words_of(w, m.ty);
+            if (is_struct) { n = n / (raw words_of(w, base)); }
+            while (n > 0i64) decreases n {
+                n = n -% 1i64;
+                List<uint8>:t_path = raw list_init::<uint8>(32i64);
+                drop put(@t_path, path);
+                if (indexed) {
+                    drop put(@t_path, "[");
+                    drop put_int(@t_path, n);
+                    drop put(@t_path, "i64]");
+                }
+                drop list_push(@todo, PathFrame{ ty: is (is_struct) : base : (raw type_scalar_id(bt.scalar)), path: raw to_text(@t_path) });
+            }
+        }
+    }
+    pass NIL;
+};
+
+func:write_kernel = NIL(KernelWriter->:w, NpkShaderIR->:ir, IrEntryPoint:ep) never fails {
+    string:name = string_concat(ir.names[ep.name_idx => int64], "");
+    IrFunc:f = ir.funcs[ep.func_id.id => int64];
+    bool:has_params = (ep.gui_params_global.id >= 0i32);
+    drop put(@w.out, "\n// Writes pixels `x0 .. x0 + w` by `y0 .. y0 + h` of a `rect_w` by `rect_h` target as `Bgra8Premul`, rows\n");
+    drop put(@w.out, "// `stride_bytes` apart. Fails with `EShdKernelSpan` when they do not lie in the target or in `dst`.\n");
+    drop put(@w.out, "pub func:eval_");
+    drop put(@w.out, name);
+    drop put(@w.out, "_tile_q16 = NIL(\n    uint8[]:dst, int64:stride_bytes, int32:x0, int32:y0, int32:w, int32:h, int32:rect_w, int32:rect_h, int32:time_q16");
+    if (has_params) {
+        drop put(@w.out, ",\n    ");
+        drop put(@w.out, raw pascal_name(name));
+        drop put(@w.out, "ParamsQ16:params");
+    }
+    drop put(@w.out, "\n) {\n    if (!(raw q16_tile_ok(dst.len, stride_bytes, x0, y0, w, h, rect_w, rect_h))) { fail EShdKernelSpan; }\n");
+    if (has_params) {
+        ShaderTypeId:pt = ir.params[(f.param_start => int64) +% 3i64].ty;
+        drop put(@w.out, "    int32[");
+        drop put_int(@w.out, raw words_of(w, pt));
+        drop put(@w.out, "]:u = [");
+        drop write_param_words(w, ir, pt);
+        drop put(@w.out, "];\n");
+    }
+    drop put(@w.out, "    simd<int32, 4>:rect_x = simd(raw q16_from_i32_clamped(rect_w));\n");
+    drop put(@w.out, "    simd<int32, 4>:rect_y = simd(raw q16_from_i32_clamped(rect_h));\n");
+    drop put(@w.out, "    simd<int32, 4>:time_s = simd(time_q16);\n");
+    drop put(@w.out, "    int32:row = 0i32;\n    while (row < h) decreases (h -% row) {\n");
+    drop put(@w.out, "        simd<int32, 4>:uv_y = simd(raw q16_pixel_centre(y0 +% row, rect_h));\n");
+    drop put(@w.out, "        int64:at = (row => int64) *% stride_bytes;\n");
+    drop put(@w.out, "        int32:col = 0i32;\n        while (col < w) decreases (w -% col) {\n");
+    drop put(@w.out, "            // The last group of a row is computed whole; only its pixels inside the tile are stored.\n");
+    drop put(@w.out, "            simd<int32, 4>:uv_x = raw q16_pixel_centre_x4(x0 +% col, rect_w);\n");
+    drop put(@w.out, "            Lanes4:c = raw ");
+    drop put_function_name(@w.out, ir, ep.func_id.id => int64);
+    drop put(@w.out, "(simd(-1i32), uv_x, uv_y, rect_x, rect_y, time_s");
+    if (has_params) {
+        drop put(@w.out, ", u[0i64...");
+        drop put_int(@w.out, raw words_of(w, ir.params[(f.param_start => int64) +% 3i64].ty));
+        drop put(@w.out, "i64]");
+    }
+    drop put(@w.out, ");\n            drop q16_store_bgra8_x4(dst, at +% ((col => int64) *% 4i64), w -% col, c.v[0i64], c.v[1i64], c.v[2i64], c.v[3i64]);\n");
+    drop put(@w.out, "            col = col +% 4i32;\n        }\n        row = row +% 1i32;\n    }\n    pass NIL;\n};\n");
+    pass NIL;
+};
+
+// Returns the source text of module `module_name` (the stem of its file) with one kernel per `@gui_fragment`
+// entry point. `rt_import` and `refl_import` are the paths it imports `q16_rt.npk` and the shader's
+// `*_refl.npk` by; the second is used only when an entry point has parameters.
+pub func:emit_nitpick_cpu_simd_tile_npk = string(
+    NpkShaderIR->:ir, string:module_name, string:rt_import, string:refl_import, ShaderLimits:lim, DiagList->:diags
+) {
+    relay verify_ir_module(ir, lim);
+    int64:kernels = 0i64;
+    bool:has_params = false;
+    int64:e = 0i64;
+    while (e < ir.entries.count) decreases (ir.entries.count - e) {
+        if (ir.entries[e].stage == ShaderStage.GuiFragment) {
+            kernels = kernels +% 1i64;
+            if (ir.entries[e].gui_params_global.id >= 0i32) { has_params = true; }
+        }
+        e = e +% 1i64;
+    }
+    if (kernels == 0i64) {
+        drop kernel_err(diags, DiagCode.EShdUnsupported, NO_SPAN, "only @gui_fragment entry points have a CPU kernel");
+        fail EShdUnsupported;
+    }
+    if ((!(raw is_module_name(module_name))) || (!(raw is_import_path(rt_import))) || (has_params && (!(raw is_import_path(refl_import))))) {
+        drop kernel_err(diags, DiagCode.EShdUnsupported, NO_SPAN, "not a usable module name or import path");
+        fail EShdUnsupported;
+    }
+
+    KernelWriter:w = KernelWriter{
+        out: raw list_init::<uint8>(8192i64), code: raw list_init::<uint8>(8192i64), indent: 0i64,
+        type_words: raw type_word_counts(ir, CPU_KERNEL_MAX_LANE_VECTORS), queue: raw list_init::<int32>(8i64), queued: raw list_init::<bool>(8i64),
+        result_sizes: raw list_init::<int64>(4i64), lane_vectors: 0i64, gui_entry: -1i32,
+        comps: raw list_init::<Comp>(256i64), values: raw list_init::<LaneValue>(256i64), needed: raw list_init::<bool>(256i64),
+        aliased: raw list_init::<bool>(256i64), next_name: 0i32, pos: raw list_init::<int64>(16i64),
+        loop_of: raw list_init::<int32>(16i64), loops: raw list_init::<LoopInfo>(4i64),
+        same_mask_as: raw list_init::<int32>(16i64), gathers: raw list_init::<bool>(16i64),
+        mask_of: raw list_init::<int32>(16i64), entry_mask: raw list_init::<int32>(16i64), cur_loop: -1i32,
+        returned: false, collects_result: false
+    };
+    while (w.queued.count < ir.funcs.count) decreases (ir.funcs.count - w.queued.count) { drop list_push(@w.queued, false); }
+
+    List<int32>:roots = raw list_init::<int32>(4i64);         // entry index of the queue's first functions
+    e = 0i64;
+    while (e < ir.entries.count) decreases (ir.entries.count - e) {
+        if (ir.entries[e].stage == ShaderStage.GuiFragment) {
+            drop queue_function(@w, ir.entries[e].func_id.id => int64);
+            drop list_push(@roots, e =>! int32);
+        }
+        e = e +% 1i64;
+    }
+    int64:qi = 0i64;
+    while ((qi < w.queue.count) && (qi < ir.funcs.count)) decreases (ir.funcs.count - qi) {
+        int32:root = is (qi < roots.count) : roots[qi] : -1i32;
+        relay write_function(@w, ir, w.queue[qi] => int64, root, diags);
+        qi = qi +% 1i64;
+    }
+    e = 0i64;
+    while (e < roots.count) decreases (roots.count - e) {
+        drop write_kernel(@w, ir, ir.entries[roots[e] => int64]);
+        e = e +% 1i64;
+    }
+
+    List<uint8>:head = raw list_init::<uint8>(1024i64);
+    drop put(@head, "// Generated by npkshader from a shader's @gui_fragment functions. Do not edit: change the .npksl source and\n");
+    drop put(@head, "// regenerate. Four pixels at a time in Q16.16; no floating point, and no input that can make it trap.\nmod:");
+    drop put(@head, module_name);
+    drop put(@head, ";\n\nuse \"");
+    drop put(@head, rt_import);
+    drop put(@head, "\".*;\npub use \"");
+    drop put(@head, rt_import);
+    drop put(@head, "\".{EShdKernelSpan};\n");
+    if (has_params) {
+        drop put(@head, "use \"");
+        drop put(@head, refl_import);
+        drop put(@head, "\".{");
+        bool:first = true;
+        e = 0i64;
+        while (e < roots.count) decreases (roots.count - e) {
+            IrEntryPoint:ep = ir.entries[roots[e] => int64];
+            if (ep.gui_params_global.id >= 0i32) {
+                if (!first) { drop put(@head, ", "); }
+                first = false;
+                drop put(@head, raw pascal_name(ir.names[ep.name_idx => int64]));
+                drop put(@head, "ParamsQ16");
+            }
+            e = e +% 1i64;
+        }
+        drop put(@head, "};\n");
+    }
+    int64:s = 0i64;
+    while (s < w.result_sizes.count) decreases (w.result_sizes.count - s) {
+        drop put(@head, "\nstruct:Lanes");
+        drop put_int(@head, w.result_sizes[s]);
+        drop put(@head, " = { simd<int32, 4>[");
+        drop put_int(@head, w.result_sizes[s]);
+        drop put(@head, "]:v; };\n");
+        s = s +% 1i64;
+    }
+    drop put_text(@head, @w.out);
+    pass raw to_text(@head);
+};

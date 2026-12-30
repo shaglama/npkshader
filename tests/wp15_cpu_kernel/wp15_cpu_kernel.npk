@@ -1,0 +1,451 @@
+// WP-SHD-15 (PORT-SHD-10, AT-SHD-17): CPU kernel generator and `Q16.16` range analysis tests.
+//
+//   wp15_cpu_kernel                                    unit tests
+//   wp15_cpu_kernel (SRC REFL_MODULE REFL.npk KERNEL_MODULE KERNEL.npk RANGES.txt)...
+//        unit tests, then for every SRC its host module, its CPU kernel and its range reports (one
+//        `LINE MESSAGE` per report), for wp15_cpu_kernel.py to check, compile and run.
+mod:wp15_cpu_kernel;
+
+use "../../src/sema_safety/typechecker.npk".*;
+use "../../src/sema_safety/uniformity_loops.npk".*;
+use "../../src/sema_safety/bounds_arith_sanitize.npk".*;
+use "../../src/sema_safety/layout_solver.npk".*;
+use "../../src/backends/emit_npk_reflection.npk".*;
+use "../../src/backends/emit_cpu_simd_fb.npk".*;
+use "../../src/backends/cpu_range.npk".*;
+use "../../src/backends/text_out.npk".*;
+use "../../src/rt/q16_rt.npk".*;
+
+func:safe_ir = NpkShaderIR(string:src, ShaderLimits:lim, DiagList->:dl) {
+    AstModule:m = relay parse_npksl_module(src, 0i32, lim, dl);
+    NpkShaderIR:ir = relay lower_single_module(@m, lim, dl);
+    discard(relay verify_uniformity_and_loops(@ir, lim, dl));
+    discard(relay inject_bounds_and_div_sanitizers(@ir, lim));
+    pass ir;
+};
+
+// --- 1. Range Rules Against the Runtime ------------------------------------
+
+// Every range rule is checked with random operands: the runtime's result lies in the range the rule gives for
+// ranges around the operands. A wrong rule would let a shader pass that saturates on the CPU.
+
+#[derive(Copy)]
+struct:Draw = { uint32:state; };
+
+func:next = uint32(Draw->:d) never fails {
+    uint32:x = d.state;
+    x = x ^ (x << 13u32);
+    x = x ^ (x >> 17u32);
+    x = x ^ (x << 5u32);
+    d.state = x;
+    pass x;
+};
+
+// A number of random magnitude in lo..hi, often a small one.
+func:some_number = int64(Draw->:d, int64:lo, int64:hi) never fails {
+    int64:v = (raw next(d)) => int64;
+    uint32:how = raw next(d);
+    v = v >> ((how & 31u32) => int64);
+    if ((how & 64u32) != 0u32) { v = 0i64 -% v; }
+    if ((how & 1920u32) == 0u32) { v = hi; }
+    if ((how & 1920u32) == 128u32) { v = lo; }
+    if (v < lo) { v = lo; }
+    if (v > hi) { v = hi; }
+    pass v;
+};
+
+#[derive(Copy)]
+struct:Sample = { Span64:around; int64:value; };
+
+func:sample = Sample(Draw->:d, int64:lo, int64:hi) never fails {
+    int64:p = raw some_number(d, lo, hi);
+    int64:q = raw some_number(d, lo, hi);
+    uint32:how = raw next(d);
+    if ((how & 3u32) == 0u32) { q = p; }
+    Span64:s = raw span(p, q);
+    int64:v = is ((how & 4u32) == 0u32) : s.lo : s.hi;
+    if (((how & 24u32) == 0u32) && (s.hi > s.lo)) { v = s.lo +% (((raw next(d)) => int64) % (s.hi -% s.lo +% 1i64)); }
+    pass Sample{ around: s, value: v };
+};
+
+func:holds = bool(Span64:s, int64:v) pure never fails {
+    // The runtime's value is the exact one saturated.
+    int64:lo = is (s.lo > 2147483647i64) : 2147483647i64 : s.lo;
+    int64:hi = is (s.hi < -2147483648i64) : -2147483648i64 : s.hi;
+    pass ((v >= lo) && (v <= hi));
+};
+
+func:runtime_builtin = int32(BuiltinFunc:bf, int32:a, int32:b, int32:c) pure never fails {
+    pick (bf) {
+        (BuiltinFunc.Saturate)    { pass raw q16_saturate(a); },
+        (BuiltinFunc.Min)         { pass raw q16_min(a, b); },
+        (BuiltinFunc.Max)         { pass raw q16_max(a, b); },
+        (BuiltinFunc.Clamp)       { pass raw q16_clamp(a, b, c); },
+        (BuiltinFunc.Abs)         { pass raw q16_abs(a); },
+        (BuiltinFunc.Sign)        { pass raw q16_sign(a); },
+        (BuiltinFunc.Floor)       { pass raw q16_floor(a); },
+        (BuiltinFunc.Ceil)        { pass raw q16_ceil(a); },
+        (BuiltinFunc.Round)       { pass raw q16_round(a); },
+        (BuiltinFunc.Trunc)       { pass raw q16_trunc(a); },
+        (BuiltinFunc.Step)        { pass raw q16_step(a, b); },
+        (BuiltinFunc.Exp)         { pass raw q16_exp(a); },
+        (BuiltinFunc.Exp2)        { pass raw q16_exp2(a); },
+        (BuiltinFunc.Atan)        { pass raw q16_atan(a); },
+        (BuiltinFunc.Fract)       { pass raw q16_fract(a); },
+        (BuiltinFunc.Sin)         { pass raw q16_sin(a); },
+        (BuiltinFunc.Cos)         { pass raw q16_cos(a); },
+        (BuiltinFunc.Tan)         { pass raw q16_tan(a); },
+        (BuiltinFunc.Atan2)       { pass raw q16_atan2(a, b); },
+        (BuiltinFunc.Sqrt)        { pass raw q16_sqrt(a); },
+        (BuiltinFunc.InverseSqrt) { pass raw q16_inv_sqrt(a); },
+        (BuiltinFunc.Log)         { pass raw q16_log(a); },
+        (BuiltinFunc.Log2)        { pass raw q16_log2(a); },
+        (BuiltinFunc.Pow)         { pass raw q16_pow(a, b); },
+        (BuiltinFunc.Smoothstep)  { pass raw q16_smoothstep(a, b, c); },
+        (BuiltinFunc.Mix)         { pass raw q16_mix(a, b, c); },
+        (*)                       { pass 0i32; }
+    }
+};
+
+fixed int64:I_MIN = -2147483648i64;
+fixed int64:I_MAX = 2147483647i64;
+
+func:test_builtin_ranges = int32() never fails {
+    fixed BuiltinFunc[26]:FUNCS = [
+        BuiltinFunc.Saturate, BuiltinFunc.Min, BuiltinFunc.Max, BuiltinFunc.Clamp, BuiltinFunc.Abs, BuiltinFunc.Sign, BuiltinFunc.Floor,
+        BuiltinFunc.Ceil, BuiltinFunc.Round, BuiltinFunc.Trunc, BuiltinFunc.Step, BuiltinFunc.Exp, BuiltinFunc.Exp2, BuiltinFunc.Atan,
+        BuiltinFunc.Fract, BuiltinFunc.Sin, BuiltinFunc.Cos, BuiltinFunc.Tan, BuiltinFunc.Atan2, BuiltinFunc.Sqrt, BuiltinFunc.InverseSqrt,
+        BuiltinFunc.Log, BuiltinFunc.Log2, BuiltinFunc.Pow, BuiltinFunc.Smoothstep, BuiltinFunc.Mix
+    ];
+    Draw:d = Draw{ state: 2463534242u32 };
+    int64:f = 0i64;
+    while (f < 26i64) decreases (26i64 - f) {
+        BuiltinFunc:bf = FUNCS[f];
+        int64:left = 40000i64;
+        while (left > 0i64) decreases left {
+            left = left -% 1i64;
+            Sample:a = raw sample(@d, I_MIN, I_MAX);
+            Sample:b = raw sample(@d, I_MIN, I_MAX);
+            Sample:c = raw sample(@d, I_MIN, I_MAX);
+            if ((bf == BuiltinFunc.Mix) && ((left & 1i64) == 0i64)) { c = raw sample(@d, 0i64, 65536i64); }
+            if (bf == BuiltinFunc.Clamp) {                      // WGSL: the low bound is not above the high one
+                if (b.around.hi > c.around.lo) { continue; }
+            }
+            int32:v = raw runtime_builtin(bf, a.value =>! int32, b.value =>! int32, c.value =>! int32);
+            if (!(raw holds(raw builtin_range(bf, a.around, b.around, c.around), v => int64))) { pass (10i32 +% (f =>! int32)); }
+        }
+        f = f +% 1i64;
+    }
+    pass 0i32;
+};
+
+func:test_operator_ranges = int32() never fails {
+    fixed BinaryOp[5]:OPS = [BinaryOp.Add, BinaryOp.Sub, BinaryOp.Mul, BinaryOp.Div, BinaryOp.Mod];
+    fixed BinaryOp[6]:TESTS = [BinaryOp.Lt, BinaryOp.Le, BinaryOp.Gt, BinaryOp.Ge, BinaryOp.Eq, BinaryOp.Ne];
+    Draw:d = Draw{ state: 88675123u32 };
+    int64:left = 200000i64;
+    while (left > 0i64) decreases left {
+        left = left -% 1i64;
+        Sample:a = raw sample(@d, I_MIN, I_MAX);
+        Sample:b = raw sample(@d, I_MIN, I_MAX);
+        bool:same = ((left & 7i64) == 0i64);
+        if (same) { b = a; }
+        int32:x = a.value =>! int32;
+        int32:y = b.value =>! int32;
+        BinaryOp:bop = OPS[left % 5i64];
+        int32:v = 0i32;
+        pick (bop) {
+            (BinaryOp.Add) { v = raw q16_add(x, y); },
+            (BinaryOp.Sub) { v = raw q16_sub(x, y); },
+            (BinaryOp.Mul) { v = raw q16_mul(x, y); },
+            (BinaryOp.Div) { v = raw q16_div(x, y); },
+            (*)            { v = is (y == 0i32) : 0i32 : (raw i32_rem(x, y)); }
+        }
+        if (!(raw holds(raw operator_range(bop, a.around, b.around, same), v => int64))) { pass (40i32 +% ((left % 5i64) =>! int32)); }
+
+        BinaryOp:t = TESTS[left % 6i64];
+        bool:is_so = false;
+        pick (t) {
+            (BinaryOp.Lt) { is_so = (x < y); }, (BinaryOp.Le) { is_so = (x <= y); }, (BinaryOp.Gt) { is_so = (x > y); },
+            (BinaryOp.Ge) { is_so = (x >= y); }, (BinaryOp.Eq) { is_so = (x == y); }, (*) { is_so = (x != y); }
+        }
+        if (!(raw holds(raw compare(t, a.around, b.around, same), is (is_so) : 1i64 : 0i64))) { pass (45i32 +% ((left % 6i64) =>! int32)); }
+    }
+    pass 0i32;
+};
+
+func:test_integer_ranges = int32() never fails {
+    fixed BinaryOp[10]:OPS = [
+        BinaryOp.Add, BinaryOp.Sub, BinaryOp.Mul, BinaryOp.Div, BinaryOp.Mod, BinaryOp.BitAnd, BinaryOp.BitOr, BinaryOp.BitXor, BinaryOp.Shl, BinaryOp.Shr
+    ];
+    Draw:d = Draw{ state: 521288629u32 };
+    int64:left = 400000i64;
+    while (left > 0i64) decreases left {
+        left = left -% 1i64;
+        bool:unsigned = ((left & 1i64) == 0i64);
+        BinaryOp:bop = OPS[(left / 2i64) % 10i64];
+        int64:lo = is (unsigned) : 0i64 : I_MIN;
+        int64:hi = is (unsigned) : 4294967295i64 : I_MAX;
+        Sample:a = raw sample(@d, lo, hi);
+        Sample:b = raw sample(@d, lo, hi);
+        // Pass S4 has limited shift counts to 0..31.
+        if ((bop == BinaryOp.Shl) || (bop == BinaryOp.Shr)) { b = raw sample(@d, 0i64, 31i64); }
+        int32:x = (a.value =>! uint32) =>! int32;
+        int32:y = (b.value =>! uint32) =>! int32;
+        int32:v = 0i32;
+        pick (bop) {
+            (BinaryOp.Add)    { v = x +% y; },
+            (BinaryOp.Sub)    { v = x -% y; },
+            (BinaryOp.Mul)    { v = x *% y; },
+            (BinaryOp.Div)    { v = is (unsigned) : (raw u32_div(x, y)) : (raw i32_div(x, y)); },
+            (BinaryOp.Mod)    { v = is (unsigned) : (raw u32_rem(x, y)) : (raw i32_rem(x, y)); },
+            (BinaryOp.BitAnd) { v = x & y; },
+            (BinaryOp.BitOr)  { v = x | y; },
+            (BinaryOp.BitXor) { v = x ^ y; },
+            (BinaryOp.Shl)    { v = raw i32_shl(x, y); },
+            (*)               { v = is (unsigned) : (raw u32_shr(x, y)) : (raw i32_shr(x, y)); }
+        }
+        int64:w = is (unsigned) : ((v =>! uint32) => int64) : (v => int64);
+        Span64:s = raw integer_range(bop, is (unsigned) : ScalarKind.U32 : ScalarKind.I32, a.around, b.around);
+        if ((w < s.lo) || (w > s.hi)) { pass (52i32 +% (((left / 2i64) % 10i64) =>! int32)); }
+    }
+    pass 0i32;
+};
+
+func:test_constant_ranges = int32() never fails {
+    Draw:d = Draw{ state: 1812433253u32 };
+    int64:left = 200000i64;
+    while (left > 0i64) decreases left {
+        left = left -% 1i64;
+        uint32:bits = raw next(@d);
+        Span64:s = raw span_of_f32_bits(bits);
+        if (((bits >> 23u32) & 255u32) == 255u32) { continue; }       // not a number, or infinite
+        if (!(raw holds(s, (raw q16_from_f32_bits_clamped(bits =>! int32)) => int64))) { pass 63i32; }
+        if ((s.hi -% s.lo) > 2i64) { pass 64i32; }
+    }
+    Span64:one = raw span_of_f32_bits(1065353216u32);                  // 1.0 and -2.5 are exact
+    Span64:neg = raw span_of_f32_bits(3223322624u32);
+    if ((one.lo != 65536i64) || (one.hi != 65536i64) || (neg.lo != -163840i64) || (neg.hi != -163840i64)) { pass 65i32; }
+    pass 0i32;
+};
+
+// --- 2. What the Generator and the Analysis Refuse -------------------------
+
+func:starts_with = bool(string:text, string:head) never fails {
+    fixed uint8[]:t = string_bytes(text);
+    fixed uint8[]:h = string_bytes(head);
+    if (t.len < h.len) { pass false; }
+    int64:i = 0i64;
+    while (i < h.len) decreases (h.len - i) {
+        if (t[i] != h[i]) { pass false; }
+        i = i +% 1i64;
+    }
+    pass true;
+};
+
+func:kernel_of = string(string:src, bool:with_passes, string:module_name, string:rt, string:refl, DiagList->:dl) {
+    ShaderLimits:lim = SHADER_DEFAULT_LIMITS;
+    AstModule:m = relay parse_npksl_module(src, 0i32, lim, dl);
+    NpkShaderIR:ir = relay lower_single_module(@m, lim, dl);
+    if (with_passes) {
+        discard(relay verify_uniformity_and_loops(@ir, lim, dl));
+        discard(relay inject_bounds_and_div_sanitizers(@ir, lim));
+    }
+    pass relay emit_nitpick_cpu_simd_tile_npk(@ir, module_name, rt, refl, lim, dl);
+};
+
+// True when `src` is refused with exactly one diagnostic, of code `want` and starting with `head`.
+func:refused = bool(string:src, bool:with_passes, string:module_name, string:rt, string:refl, DiagCode:want, string:head) never fails {
+    DiagList:dl = raw diag_list_new(64i64);
+    Result<string>:r = kernel_of(src, with_passes, module_name, rt, refl, @dl);
+    if (!r.is_error) { pass false; }
+    pass ((dl.items.count == 1i64) && (dl.items[0i64].code == want) && (dl.items[0i64].severity == DiagSeverity.Error)
+        && (raw starts_with(dl.items[0i64].message, head)));
+};
+
+func:test_refusals = int32() never fails {
+    string:gui = "@gui_fragment fn g(uv: vec2<f32>, r: vec2<f32>, t: f32) -> vec4<f32> { return vec4<f32>(uv, r); }\n";
+    string:open_loop = "@gui_fragment fn g(uv: vec2<f32>, r: vec2<f32>, t: f32) -> vec4<f32> { var x = uv.x; while x < 1.0 { x = x + 0.5; } return vec4<f32>(uv, x, 1.0); }\n";
+    string:big = "@gui_fragment fn g(uv: vec2<f32>, r: vec2<f32>, t: f32) -> vec4<f32> { var a: array<f32, 16000>; var b = a; b[u32(t)] = uv.x; return vec4<f32>(b[u32(r.x)]); }\n";
+    DiagCode:un = DiagCode.EShdUnsupported;
+    DiagList:dl = raw diag_list_new(64i64);
+    Result<string>:fine = kernel_of(gui, true, "g_cpu_fb", "./q16_rt.npk", "", @dl);
+    if (fine.is_error || (dl.items.count != 0i64)) { pass 70i32; }
+    if (!(raw refused("@compute @workgroup_size(1) fn c() { }\n", true, "g_cpu_fb", "./q16_rt.npk", "./g.npk", un, "only @gui_fragment entry points have a CPU kernel"))) { pass 71i32; }
+    if (!(raw refused(gui, true, "2g", "./q16_rt.npk", "./g.npk", un, "not a usable module name or import path")))         { pass 72i32; }
+    if (!(raw refused(gui, true, "g_cpu_fb", "a\"b", "./g.npk", un, "not a usable module name or import path")))          { pass 73i32; }
+    if (!(raw refused(open_loop, false, "g_cpu_fb", "./q16_rt.npk", "./g.npk", DiagCode.EShdLoopBound, "loop reached the CPU kernel generator without a bound"))) { pass 74i32; }
+    if (!(raw refused(big, true, "g_cpu_fb", "./q16_rt.npk", "./g.npk", DiagCode.EShdLimit, "the CPU kernel would need more than 256 KiB of stack"))) { pass 75i32; }
+    pass 0i32;
+};
+
+func:ranges_of = CpuRangeReport(string:src, bool:deny, DiagList->:dl) {
+    NpkShaderIR:ir = relay safe_ir(src, SHADER_DEFAULT_LIMITS, dl);
+    pass relay check_cpu_range(@ir, deny, dl);
+};
+
+func:test_deny = int32() never fails {
+    string:hash = "@gui_fragment fn g(uv: vec2<f32>, r: vec2<f32>, t: f32) -> vec4<f32> {\n let a = r.x * r.y;\n return vec4<f32>(a * 0.5, 0.0, 0.0, 1.0); }\n";
+    string:fine = "@gui_fragment fn g(uv: vec2<f32>, r: vec2<f32>, t: f32) -> vec4<f32> { return vec4<f32>(uv, 0.0, 1.0); }\n";
+    // 24 * 24 trips over an array of 16,000 words: too much to run through.
+    string:huge = "@gui_fragment fn g(uv: vec2<f32>, r: vec2<f32>, t: f32) -> vec4<f32> { var a: array<f32, 16000>; for (var i = 0; i < 24; i++) { for (var j = 0; j < 24; j++) { if uv.x > 0.5 { a[i] = uv.y; } } } return vec4<f32>(a[1]); }\n";
+
+    DiagList:dl = raw diag_list_new(64i64);
+    Result<CpuRangeReport>:w = ranges_of(hash, false, @dl);
+    if (w.is_error) { pass 80i32; }
+    if (dl.items.count != 1i64) { pass 89i32; }
+    if ((w.value.reports != 1i32) || (!w.value.complete)) { pass 81i32; }
+    if ((dl.items[0i64].code != DiagCode.WShdCpuRange) || (dl.items[0i64].severity != DiagSeverity.Warning) || (dl.items[0i64].line != 2i32)) { pass 82i32; }
+    if (!string_equals(dl.items[0i64].message, "result can reach 67108864, outside the CPU kernel's Q16.16 range of -32768 to 32768")) { pass 83i32; }
+
+    DiagList:d2 = raw diag_list_new(64i64);
+    Result<CpuRangeReport>:e = ranges_of(hash, true, @d2);
+    if ((!e.is_error) || (d2.items.count != 1i64)) { pass 84i32; }
+    if ((d2.items[0i64].code != DiagCode.EShdCpuRange) || (d2.items[0i64].severity != DiagSeverity.Error)) { pass 85i32; }
+
+    DiagList:d3 = raw diag_list_new(64i64);
+    Result<CpuRangeReport>:ok = ranges_of(fine, true, @d3);
+    if (ok.is_error || (d3.items.count != 0i64)) { pass 86i32; }
+
+    DiagList:d4 = raw diag_list_new(64i64);
+    Result<CpuRangeReport>:big = ranges_of(huge, false, @d4);
+    if (big.is_error) { pass 87i32; }
+    if (d4.items.count != 1i64) { pass 79i32; }
+    if (big.value.complete || (!(raw starts_with(d4.items[0i64].message, "shader is too large to check")))) { pass 88i32; }
+    pass 0i32;
+};
+
+// --- Concrete & Symbolic NIKOS Harnesses -----------------------------------
+
+pub func:nikos_proof_harness = int32() pure never fails {
+    Span64:p = raw operator_range(BinaryOp.Mul, raw span(-65536i64, 131072i64), raw span(65536i64, 196608i64), false);
+    Span64:q = raw operator_range(BinaryOp.Div, raw span(65536i64, 131072i64), raw span(65536i64, 131072i64), false);
+    Span64:r = raw integer_range(BinaryOp.Shl, ScalarKind.U32, raw span(1i64, 3i64), raw span(0i64, 4i64));
+    Span64:s = raw builtin_range(BuiltinFunc.Clamp, raw span(-RANGE_BIG, RANGE_BIG), raw span(0i64, 0i64), raw span(65536i64, 65536i64));
+    if ((p.lo != -196608i64) || (p.hi != 393216i64) || (q.lo != 32768i64) || (q.hi != 131072i64)) { pass 1i32; }
+    if ((r.lo != 1i64) || (r.hi != 48i64) || (s.lo != 0i64) || (s.hi != 65536i64)) { pass 2i32; }
+    pass 0i32;
+};
+
+pub func:nikos_symbolic_range_harness = int32(int32:a, int32:b, int32:c, int32:e, uint32:bits) pure never fails {
+    Span64:x = raw span(a => int64, b => int64);
+    Span64:y = raw span(c => int64, e => int64);
+    Span64:p = raw operator_range(BinaryOp.Mul, x, y, false);
+    Span64:q = raw operator_range(BinaryOp.Div, x, y, false);
+    Span64:r = raw operator_range(BinaryOp.Mod, x, y, false);
+    Span64:i = raw integer_range(BinaryOp.Div, ScalarKind.I32, x, y);
+    Span64:j = raw integer_range(BinaryOp.Mul, ScalarKind.I32, x, y);
+    Span64:k = raw integer_range(BinaryOp.Shl, ScalarKind.I32, x, y);
+    Span64:m = raw builtin_range(BuiltinFunc.Mix, x, y, x);
+    Span64:f = raw span_of_f32_bits(bits);
+    if ((p.lo > p.hi) || (q.lo > q.hi) || (r.lo > r.hi) || (i.lo > i.hi) || (j.lo > j.hi) || (k.lo > k.hi) || (m.lo > m.hi) || (f.lo > f.hi)) { pass 1i32; }
+    pass 0i32;
+};
+
+// --- Modules for the Script ------------------------------------------------
+
+func:arg_text = string(cstring[]:argv, int64:i) never fails {
+    pass string_concat(string_from_bytes(argv[i].ptr, argv[i].len), "");
+};
+
+// Returns 0, or 100 + the index of the first source that was refused, whose first diagnostic is then in its
+// KERNEL.npk.
+func:write_modules = int32(cstring[]:argv) {
+    ShaderLimits:lim = SHADER_DEFAULT_LIMITS;
+    int64:i = 1i64;
+    while ((i +% 5i64) < argv.len) decreases (argv.len - i) {
+        DiagList:dl = raw diag_list_new(64i64);
+        string:src = relay read_file(argv[i]);
+        Result<NIL>:r = write_one(argv, i, src, lim, @dl);
+        if (r.is_error) {
+            if (dl.items.count > 0i64) { relay write_file(argv[i +% 4i64], dl.items[0i64].message); }
+            pass (100i32 +% (((i -% 1i64) / 6i64) =>! int32));
+        }
+        i = i +% 6i64;
+    }
+    pass 0i32;
+};
+
+func:write_one = NIL(cstring[]:argv, int64:i, string:src, ShaderLimits:lim, DiagList->:dl) {
+    NpkShaderIR:ir = relay safe_ir(src, lim, dl);
+    ModuleLayoutPlan:plan = relay solve_module_layouts(@ir, BundleLayout.Scalar, lim, dl);
+    string:refl = relay emit_nitpick_reflection_npk(@ir, @plan, raw arg_text(argv, i +% 1i64), "./q16_rt.npk", dl);
+    relay write_file(argv[i +% 2i64], refl);
+    string:refl_import = string_concat("./", string_concat(raw arg_text(argv, i +% 1i64), ".npk"));
+    string:kernel = relay emit_nitpick_cpu_simd_tile_npk(@ir, raw arg_text(argv, i +% 3i64), "./q16_rt.npk", refl_import, lim, dl);
+    relay write_file(argv[i +% 4i64], kernel);
+
+    CpuRangeReport:rep = relay check_cpu_range(@ir, false, dl);
+    if ((rep.reports => int64) != dl.items.count) { fail EShdIrInvalid; }
+    drop diag_sort(dl);
+    List<uint8>:t = raw list_init::<uint8>(64i64);
+    int64:k = 0i64;
+    while (k < dl.items.count) decreases (dl.items.count - k) {
+        drop put_int(@t, dl.items[k].line => int64);
+        drop put(@t, " ");
+        drop put(@t, dl.items[k].message);
+        drop put(@t, "\n");
+        k = k +% 1i64;
+    }
+    relay write_file(argv[i +% 5i64], raw to_text(@t));
+    pass NIL;
+};
+
+func:main = int32(cstring[]:argv) {
+    int32:r0 = raw nikos_proof_harness();
+    if (r0 != 0i32) { exit r0; }
+    int32:r1 = raw test_builtin_ranges();
+    if (r1 != 0i32) { exit r1; }
+    int32:r2 = raw test_operator_ranges();
+    if (r2 != 0i32) { exit r2; }
+    int32:r3 = raw test_integer_ranges();
+    if (r3 != 0i32) { exit r3; }
+    int32:r4 = raw test_constant_ranges();
+    if (r4 != 0i32) { exit r4; }
+    int32:r5 = raw test_refusals();
+    if (r5 != 0i32) { exit r5; }
+    int32:r6 = raw test_deny();
+    if (r6 != 0i32) { exit r6; }
+    if (argv.len >= 2i64) {
+        int32:r = write_modules(argv) ?! EShdIrInvalid;
+        if (r != 0i32) { exit r; }
+    }
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (EShdType)           { exit 220i32; },
+        (EShdLimit)          { exit 221i32; },
+        (EShdLayout)         { exit 222i32; },
+        (EShdIrInvalid)      { exit 223i32; },
+        (EShdCpuRange)       { exit 234i32; },
+        (EShdRecursion)      { exit 224i32; },
+        (EShdPurity)         { exit 225i32; },
+        (EShdLoopBound)      { exit 226i32; },
+        (EShdUniformity)     { exit 227i32; },
+        (EShdImport)         { exit 228i32; },
+        (EShdLex)            { exit 229i32; },
+        (EShdParse)          { exit 230i32; },
+        (EShdUnsupported)    { exit 231i32; },
+        (EShdTargetDeferred) { exit 232i32; },
+        (EShdModuleTooLarge) { exit 233i32; },
+        (CastRange)          { exit 90i32; },
+        (*)                  { exit 99i32; }
+    }
+    exit 9i32;
+};

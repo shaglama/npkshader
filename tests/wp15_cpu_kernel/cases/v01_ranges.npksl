@@ -1,0 +1,97 @@
+// What the range analysis reports, and what it must stay silent about. `//~ TEXT | TEXT` lists the reports a line
+// must give; every other line must give none.
+struct Dials {
+    @range(0.0, 1.0) k: f32,
+    @range(1.0, 8.0) n: f32,
+    free: f32,
+    @range(-3.0, 12.0) i: i32,
+    @range(0.0, 3.0) few: i32,
+    @range(0.0, 4096.0) wide: f32,
+};
+
+fn grow(x: f32, n: i32) -> f32 {
+    var s = x;
+    for (var i = 0; i < 32; i++) {
+        if i >= n { return s; }
+        s = s + s;                                      //~ can reach 32768
+    }
+    return s;
+}
+
+fn in_loops(uv: vec2<f32>) -> f32 {
+    var acc = 0.0;
+    for (var i = 0; i < 16; i++) {
+        var s = 1.0;                                    // starts over in each trip
+        s = s * 2.0;
+        if uv.x > 0.5 { s = s + 1.0; } else { s = s * 3.0; }
+        acc += 1.0 / s;                                 // never zero
+    }
+    var j = 0;
+    @max_trips(9) loop {
+        if j > 6 { break; }
+        var t = uv.y + 1.0;
+        if t > 1.5 { j++; continue; }
+        t = t * 8000.0;                                 // the pixels that went on do not meet this t again
+        t = t * 0.001;
+        t = t * 100.0;
+        acc += t;
+        j++;
+    }
+    for (var row = 0; row < 32; row++) {
+        for (var col = 0; col < 24; col++) { acc += uv.x * f32(row + 1) * 0.1; }
+    }
+    return acc;
+}
+
+fn limited(uv: vec2<f32>, p: Dials) -> f32 {
+    // Each of these limits a value that does not fit.
+    var x = saturate((uv.x - 0.5) * p.free);
+    x += smoothstep(0.5 - p.k, 0.5 + p.k, uv.x);
+    x += clamp(p.free * p.free, -1.0, 1.0) + min(p.free * p.free, 1.0) * 0.5 + max(-abs(p.free * 3.0), -2.0);
+    x += step(p.free * 4.0, 1.0) + sign(p.free * p.n) + exp(-abs(p.free * 2.0)) + atan(uv.x / p.k);
+    if p.free * 2.0 > 100.0 { x += 0.5; }
+    x += sqrt(min(p.free * p.free, 4.0));               // a square is not negative
+    var q = uv * p.free;
+    x += 1.0 / (min(q.x * q.x, 1.0) + 1.0);
+    x += select(p.free * p.free, 0.25, true);
+    return x;
+}
+
+@gui_fragment
+fn dials(in_uv: vec2<f32>, rect_px: vec2<f32>, time_s: f32, params: Dials) -> vec4<f32> {
+    let area = params.wide * params.wide * 0.5;         //~ can reach 16777216
+    let up = params.free + 1.0;                         //~ can reach 32768
+    let twice = up * 2.0;                               //~ can reach -65534 and 65535
+    let whole = f32(params.i * 4000) * 1.0;             //~ can reach 48000
+    let share = 1.0 / params.k;                         //~ can reach any large value
+    let shares = share + 1.0 / params.n;                //~ can reach 32768
+    let sum = shares + twice;
+
+    var w = 0.0;
+    switch params.few {
+        case 0: { w = 40000.0; }                        //~ constant is 40000
+        case 1: { w = 1.0; }
+        case 4: { w = 1000.0 * 1000.0; }                // params.few is at most 3
+        default: { w = 2.0; }
+    }
+    let half_w = w * 0.5;
+    var cells: array<f32, 4>;
+    cells[1] = 5.0;
+    cells[params.few] = 30000.0;
+    let pair = cells[1] + cells[2];                     //~ can reach 60000
+    let all_cells = (pair + cells[3]) * 0.001;          //~ can reach 62767
+
+    let v = vec3<f32>(rect_px, time_s);
+    let len = length(v) + distance(v, v.yzx);
+    let sq = dot(v, v) * 0.001;                         //~ can reach 150994944
+    let near = dot(v.xy, v.yx * 0.0001) * 0.1;
+    let ints = params.i * 1000000000 + (params.i << 30u);           // integers wrap, as on the GPU
+    let low = i32(params.free * 2.0);                   //~ can reach -65536 and 65535
+    let hash = fract(sin(rect_px.x) * 43758.5453);      //~ constant is 43758
+    let past = params.free * 2.0 >= 50000.0;            //~ can reach -65536 and 65535
+    let far = params.wide * 100.0 < params.free * 3.0;  //~ can reach 409600 | can reach -98304 and 98303
+    let one_side = params.wide * 100.0 > -(params.wide * 100.0);   // both can leave the range, but not together
+    let small = saturate(vec4<f32>(in_loops(in_uv), limited(in_uv, params), sum, whole + half_w));
+    let large = saturate(vec4<f32>(grow(in_uv.y, 14) * 0.5 + grow(in_uv.y, 17) * 0.25, all_cells + len, sq + near, area * 0.5));
+    return select(small, large, (far && one_side) || past) * (f32(ints & 7) + f32(low & 1) + hash) * 0.1;
+}

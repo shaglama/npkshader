@@ -32,6 +32,7 @@ pub use "../contracts/ast_types.npk".*;
 pub use "../contracts/shader_ir.npk".*;
 pub use "../sema_safety/layout_solver.npk".*;
 use "../rt/q16_rt.npk".{q16_from_f32_bits_clamped};
+use "./text_out.npk".*;
 
 // Vulkan's own numbers, so a consumer passes the table's fields on unchanged.
 fixed int64:VK_DESCRIPTOR_SAMPLER = 0i64;
@@ -89,48 +90,6 @@ func:f32_order = int64(uint32:bits) pure never fails {
 };
 
 // --- Text ------------------------------------------------------------------
-
-func:put = NIL(List<uint8>->:out, string:s) never fails {
-    fixed uint8[]:b = string_bytes(s);
-    int64:n = b.len;
-    int64:i = 0i64;
-    while (i < n) decreases (n - i) {
-        drop list_push(out, b[i]);
-        i = i +% 1i64;
-    }
-    pass NIL;
-};
-
-func:put_int = NIL(List<uint8>->:out, int64:v) never fails {
-    uint8[20]:digits = [48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8];
-    int64:x = is (v < 0i64) : (0i64 -% v) : v;
-    if (v < 0i64) { drop list_push(out, 45u8); }
-    int64:n = 0i64;
-    while ((n < 20i64) && ((x > 0i64) || (n == 0i64))) decreases (20i64 - n) {
-        digits[n] = (48i64 +% (x % 10i64)) =>! uint8;
-        x = x / 10i64;
-        n = n +% 1i64;
-    }
-    while (n > 0i64) decreases n {
-        n = n -% 1i64;
-        drop list_push(out, digits[n]);
-    }
-    pass NIL;
-};
-
-// `-2147483648i32` is no literal: its digits are read before the sign.
-func:put_i32_literal = NIL(List<uint8>->:out, int64:v) never fails {
-    if (v <= -2147483648i64) { drop put(out, "(-2147483647i32 -% 1i32)"); pass NIL; }
-    drop put_int(out, v);
-    drop put(out, "i32");
-    pass NIL;
-};
-
-func:to_text = string(List<uint8>->:b) never fails {
-    if (b.count == 0i64) { pass string_concat("", ""); }
-    fixed uint8[]:view = (<-b)[0i64...b.count];
-    pass string_concat(string_from_bytes(view.ptr, view.len), "");
-};
 
 func:is_upper = bool(uint8:c) pure never fails { pass ((c >= 65u8) && (c <= 90u8)); };
 func:is_lower = bool(uint8:c) pure never fails { pass ((c >= 97u8) && (c <= 122u8)); };
@@ -200,13 +159,13 @@ func:host_type_name = string(string:name) never fails {
     pass string_concat(name, "");
 };
 
-func:host_member_name = string(string:name) never fails {
+pub func:host_member_name = string(string:name) never fails {
     if (raw is_nitpick_reserved_word(name)) { pass string_concat(name, "_"); }
     pass string_concat(name, "");
 };
 
 // Generated module and import names go into the text, so they are held to plain characters.
-func:is_module_name = bool(string:s) never fails {
+pub func:is_module_name = bool(string:s) never fails {
     fixed uint8[]:b = string_bytes(s);
     if ((b.len == 0i64) || (b.len > 200i64) || (raw is_digit(b[0i64])) || (raw is_nitpick_reserved_word(s))) { pass false; }
     int64:i = 0i64;
@@ -217,7 +176,7 @@ func:is_module_name = bool(string:s) never fails {
     pass true;
 };
 
-func:is_import_path = bool(string:s) never fails {
+pub func:is_import_path = bool(string:s) never fails {
     fixed uint8[]:b = string_bytes(s);
     if ((b.len == 0i64) || (b.len > 4096i64)) { pass false; }
     int64:i = 0i64;

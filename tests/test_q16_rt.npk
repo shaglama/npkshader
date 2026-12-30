@@ -53,6 +53,16 @@ pub func:nikos_proof_harness = int32(int32:x, int32:y, int32:z, flt32:fx) never 
     acc = acc +% (raw q16_from_f32_bits_clamped(x)) +% (raw q16_from_f32_bits_clamped_x4(a))[0i64];
     acc = acc +% (raw q16_from_f32_clamped(fx)) +% (raw q16_from_f32_range(fx, 0.0f32, 1.0f32));
     acc = acc +% (raw q16_from_f32_clamped_x4(simd(fx, 1.0f32, -1.0f32, 40000.0f32)))[1i64];
+    // Kernel support (WP-SHD-15)
+    acc = acc +% (raw i32_div(x, y)) +% (raw i32_div_x4(a, b))[0i64] +% (raw i32_rem(x, y)) +% (raw i32_rem_x4(a, b))[1i64];
+    acc = acc +% (raw u32_div(x, y)) +% (raw u32_div_x4(a, b))[2i64] +% (raw u32_rem(x, y)) +% (raw u32_rem_x4(a, b))[3i64];
+    acc = acc +% (raw i32_shl(x, y)) +% (raw i32_shl_x4(a, b))[0i64] +% (raw i32_shr(x, y)) +% (raw i32_shr_x4(a, b))[1i64];
+    acc = acc +% (raw u32_shr(x, y)) +% (raw u32_shr_x4(a, b))[2i64] +% (raw u32_less(x, y)) +% (raw u32_less_x4(a, b))[3i64];
+    acc = acc +% (raw i32_abs(x)) +% (raw i32_abs_x4(a))[0i64];
+    acc = acc +% (raw q16_from_u32_clamped(x)) +% (raw q16_from_u32_clamped_x4(a))[1i64];
+    acc = acc +% (raw q16_to_u32_trunc(x)) +% (raw q16_to_u32_trunc_x4(a))[2i64];
+    acc = acc +% (raw q16_pixel_centre(x, y)) +% (raw q16_pixel_centre_x4(y, z))[3i64];
+    if (raw q16_tile_ok(x => int64, y => int64, x, y, z, x ^ y, y, z)) { acc = acc +% 1i32; }
     pass (acc & 0i32);
 };
 
@@ -373,6 +383,140 @@ func:prng_next = uint64(uint64:s) pure never fails {
     pass (x *% 2685821657736338717u64);
 };
 
+// Kernel support (WP-SHD-15): every integer function against the same operation in wider arithmetic, on
+// all pairs of edge values and on random ones, and each four-lane form against its scalar form.
+func:check_integer_pair = int32(int32:a, int32:b) never fails {
+    int64:sa = a => int64;
+    int64:sb = b => int64;
+    int64:ua = sa & 4294967295i64;
+    int64:ub = sb & 4294967295i64;
+    int64:n = sb & 31i64;
+    if ((raw i32_div(a, b)) != ((is (sb == 0i64) : sa : (sa / (is (sb == 0i64) : 1i64 : sb))) =>! int32)) { pass 90i32; }
+    if (((raw i32_rem(a, b)) => int64) != (is (sb == 0i64) : 0i64 : (sa % (is (sb == 0i64) : 1i64 : sb)))) { pass 91i32; }
+    if ((raw u32_div(a, b)) != ((is (ub == 0i64) : ua : (ua / (is (ub == 0i64) : 1i64 : ub))) =>! int32)) { pass 92i32; }
+    if ((raw u32_rem(a, b)) != ((is (ub == 0i64) : 0i64 : (ua % (is (ub == 0i64) : 1i64 : ub))) =>! int32)) { pass 93i32; }
+    if ((raw i32_shl(a, b)) != ((ua << n) =>! int32)) { pass 94i32; }
+    if (((raw i32_shr(a, b)) => int64) != (sa >> n)) { pass 95i32; }
+    if ((raw u32_shr(a, b)) != ((ua >> n) =>! int32)) { pass 96i32; }
+    if ((raw u32_less(a, b)) != (is (ua < ub) : -1i32 : 0i32)) { pass 97i32; }
+    if ((raw i32_abs(a)) != ((is (sa < 0i64) : (0i64 - sa) : sa) =>! int32)) { pass 98i32; }
+    if ((raw q16_from_u32_clamped(a)) != (is (ua > 32767i64) : Q16_MAX : ((ua * 65536i64) =>! int32))) { pass 99i32; }
+    if (((raw q16_to_u32_trunc(a)) => int64) != (is (sa <= 0i64) : 0i64 : (sa / 65536i64))) { pass 100i32; }
+
+    simd<int32, 4>:va = simd(a, b, a ^ b, 0i32 -% a);
+    simd<int32, 4>:vb = simd(b, a, 7i32, b);
+    int64:l = 0i64;
+    while (l < 4i64) decreases (4i64 - l) {
+        int32:p = va[l];
+        int32:q = vb[l];
+        if (((raw i32_div_x4(va, vb))[l] != raw i32_div(p, q)) || ((raw i32_rem_x4(va, vb))[l] != raw i32_rem(p, q))) { pass 101i32; }
+        if (((raw u32_div_x4(va, vb))[l] != raw u32_div(p, q)) || ((raw u32_rem_x4(va, vb))[l] != raw u32_rem(p, q))) { pass 102i32; }
+        if (((raw i32_shl_x4(va, vb))[l] != raw i32_shl(p, q)) || ((raw i32_shr_x4(va, vb))[l] != raw i32_shr(p, q))) { pass 103i32; }
+        if (((raw u32_shr_x4(va, vb))[l] != raw u32_shr(p, q)) || ((raw u32_less_x4(va, vb))[l] != raw u32_less(p, q))) { pass 104i32; }
+        if (((raw i32_abs_x4(va))[l] != raw i32_abs(p)) || ((raw q16_from_u32_clamped_x4(va))[l] != raw q16_from_u32_clamped(p))) { pass 105i32; }
+        if ((raw q16_to_u32_trunc_x4(va))[l] != raw q16_to_u32_trunc(p)) { pass 106i32; }
+        l = l + 1i64;
+    }
+    pass 0i32;
+};
+
+// Each component of a unit vector is within one step of `part * 65536 / sqrt(squares)`, compared as squares:
+// (|q| - 1)^2 * squares <= (part * 65536)^2 <= (|q| + 1)^2 * squares.
+func:unit_part_ok = bool(int32:q, int32:part, int128:squares) never fails {
+    int64:mag = is (q < 0i32) : (0i64 - (q => int64)) : (q => int64);
+    int128:m = mag => int128;
+    int128:want = ((part => int64) * 65536i64) => int128;
+    int128:lo = is (mag > 1i64) : (m - 1i128) : 0i128;
+    if ((q != 0i32) && (part != 0i32) && ((q < 0i32) != (part < 0i32))) { pass false; }
+    pass (((lo * lo * squares) <= (want * want)) && ((want * want) <= ((m + 1i128) * (m + 1i128) * squares)));
+};
+
+func:check_normalize = int32(int32:x, int32:y, int32:z, int32:w) never fails {
+    Q16Vec4:n = raw q16_normalize4(x, y, z, w);
+    if ((x == 0i32) && (y == 0i32) && (z == 0i32) && (w == 0i32)) {
+        pass is ((n.x == 0i32) && (n.y == 0i32) && (n.z == 0i32) && (n.w == 0i32)) : 0i32 : 110i32;
+    }
+    int128:sq = 0i128;
+    int32[4]:v = [x, y, z, w];
+    int64:i = 0i64;
+    while (i < 4i64) decreases (4i64 - i) {
+        int128:c = (v[i] => int64) => int128;
+        sq = sq + (c * c);
+        i = i + 1i64;
+    }
+    if ((!(raw unit_part_ok(n.x, x, sq))) || (!(raw unit_part_ok(n.y, y, sq))) || (!(raw unit_part_ok(n.z, z, sq))) || (!(raw unit_part_ok(n.w, w, sq)))) { pass 111i32; }
+    Q16Lanes4:l = raw q16_normalize4_x4(simd(y, x, 0i32, 1i32), simd(z, y, 0i32, x), simd(w, z, 0i32, 0i32), simd(x, w, 0i32, -5i32));
+    if ((l.x[1i64] != n.x) || (l.y[1i64] != n.y) || (l.z[1i64] != n.z) || (l.w[1i64] != n.w) || (l.x[2i64] != 0i32)) { pass 112i32; }
+    pass 0i32;
+};
+
+func:test_kernel_support = int32() never fails {
+    fixed int32[14]:EDGE = [0i32, 1i32, -1i32, 2i32, -2i32, 31i32, 32i32, 33i32, 65535i32, 65536i32, 32767i32, 2147483647i32, -2147483647i32 -% 1i32, -2147483647i32];
+    int64:i = 0i64;
+    while (i < 14i64) decreases (14i64 - i) {
+        int64:j = 0i64;
+        while (j < 14i64) decreases (14i64 - j) {
+            int32:e = raw check_integer_pair(EDGE[i], EDGE[j]);
+            if (e != 0i32) { pass e; }
+            e = raw check_normalize(EDGE[i], EDGE[j], EDGE[(i + j) % 14i64], 0i32);
+            if (e != 0i32) { pass e; }
+            j = j + 1i64;
+        }
+        i = i + 1i64;
+    }
+    uint64:st = 88172645463325252u64;
+    int64:k = 0i64;
+    while (k < 100000i64) decreases (100000i64 - k) {
+        st = raw prng_next(st);
+        int32:a = (st & 4294967295u64) =>! int32;
+        int32:b = (st >> 32u64) =>! int32;
+        st = raw prng_next(st);
+        int32:down = (st & 31u64) =>! int32;
+        int32:e = raw check_integer_pair(a, b >> down);
+        if (e != 0i32) { pass e; }
+        e = raw check_normalize(a >> down, b >> down, (a ^ b) >> down, (a +% b) >> down);
+        if (e != 0i32) { pass e; }
+        k = k + 1i64;
+    }
+
+    // Indexed access: inside, below and past the end, and lanes that are masked out.
+    simd<int32, 4>[6]:arr = [simd(10i32, 11i32, 12i32, 13i32), simd(20i32), simd(30i32), simd(40i32), simd(50i32), simd(60i32, 61i32, 62i32, 63i32)];
+    simd<int32, 4>:got = raw q16_gather_x4(arr[0i64...6i64], simd(0i32, 2i32, -1i32, 3i32), 2i64, 1i64);
+    if ((got[0i64] != 20i32) || (got[1i64] != 61i32) || (got[2i64] != 0i32) || (got[3i64] != 0i32)) { pass 150i32; }
+    int32[4]:block = [5i32, 6i32, 7i32, 8i32];
+    got = raw q16_gather_block_x4(block[0i64...4i64], simd(3i32, 0i32, 4i32, Q16_MIN), 1i64, 0i64);
+    if ((got[0i64] != 8i32) || (got[1i64] != 5i32) || (got[2i64] != 0i32) || (got[3i64] != 0i32)) { pass 151i32; }
+    drop q16_scatter_x4(arr[0i64...6i64], simd(0i32, 1i32, 9i32, 5i32), 0i64, simd(-1i32, 0i32, -1i32, -1i32), simd(-7i32));
+    if ((arr[0i64][0i64] != -7i32) || (arr[0i64][1i64] != 11i32) || (arr[1i64][1i64] != 20i32) || (arr[5i64][3i64] != -7i32) || (arr[5i64][2i64] != 62i32)) { pass 152i32; }
+    simd<int32, 4>[2]:two = [simd(1i32), simd(2i32)];
+    drop q16_blend_x4(two[0i64...2i64], simd(0i32, -1i32, 0i32, -1i32), arr[4i64...6i64]);
+    if ((two[0i64][0i64] != 1i32) || (two[0i64][1i64] != 50i32) || (two[1i64][3i64] != -7i32) || (two[1i64][2i64] != 2i32)) { pass 153i32; }
+    drop q16_spread_block_x4(two[0i64...2i64], block[2i64...4i64]);
+    if ((two[0i64][3i64] != 7i32) || (two[1i64][0i64] != 8i32)) { pass 154i32; }
+
+    // Tiles: (dst_len, stride, x0, y0, w, h, rect_w, rect_h)
+    if (!(raw q16_tile_ok(64i64, 16i64, 0i32, 0i32, 4i32, 4i32, 4i32, 4i32)))      { pass 155i32; }
+    if (!(raw q16_tile_ok(60i64, 48i64, 5i32, 7i32, 3i32, 2i32, 8i32, 9i32)))      { pass 156i32; }     // no padding after the last row
+    if (raw q16_tile_ok(59i64, 48i64, 5i32, 7i32, 3i32, 2i32, 8i32, 9i32))         { pass 157i32; }
+    if (raw q16_tile_ok(640i64, 11i64, 0i32, 0i32, 3i32, 2i32, 8i32, 8i32))        { pass 158i32; }     // rows would overlap
+    if (raw q16_tile_ok(640i64, 32i64, 6i32, 0i32, 3i32, 1i32, 8i32, 8i32))        { pass 159i32; }
+    if (raw q16_tile_ok(640i64, 32i64, 0i32, -1i32, 3i32, 1i32, 8i32, 8i32))       { pass 160i32; }
+    if (raw q16_tile_ok(640i64, 32i64, 0i32, 0i32, 3i32, 1i32, 8193i32, 8i32))     { pass 161i32; }
+    if (raw q16_tile_ok(640i64, 32i64, 2147483647i32, 0i32, 2147483647i32, 1i32, 8i32, 8i32)) { pass 162i32; }
+    if (raw q16_tile_ok(640i64, 4611686018427387904i64, 0i32, 0i32, 1i32, 8i32, 8i32, 8i32))  { pass 163i32; }
+    if (!(raw q16_tile_ok(0i64, 0i64, 8i32, 8i32, 0i32, 0i32, 8i32, 8i32)))        { pass 164i32; }
+
+    // Pixel centres, and a stored pixel with its neighbours untouched.
+    if (((raw q16_pixel_centre(0i32, 1i32)) != Q16_HALF) || ((raw q16_pixel_centre(3i32, 4i32)) != 57344i32) || ((raw q16_pixel_centre(0i32, 8192i32)) != 4i32)) { pass 165i32; }
+    if (((raw q16_pixel_centre(1i32, 3i32)) != Q16_HALF) || ((raw q16_pixel_centre(0i32, 3i32)) != 10923i32) || ((raw q16_pixel_centre(5i32, 0i32)) != 0i32)) { pass 166i32; }
+    uint8[12]:px = [9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8];
+    drop q16_store_bgra8_x4(px[0i64...12i64], 4i64, 1i32, simd(Q16_ONE), simd(Q16_HALF), simd(-5i32), simd(Q16_MAX));
+    if ((px[3i64] != 9u8) || (px[4i64] != 0u8) || (px[5i64] != 128u8) || (px[6i64] != 255u8) || (px[7i64] != 255u8) || (px[8i64] != 9u8)) { pass 167i32; }
+    drop q16_store_bgra8_x4(px[0i64...12i64], 8i64, 4i32, simd(0i32), simd(0i32), simd(0i32), simd(0i32));       // three lanes past the end
+    if ((px[11i64] != 0u8) || (px[7i64] != 255u8)) { pass 168i32; }
+    pass 0i32;
+};
+
 // Test 3: AT-SHD-25 1,000,000 pseudo-random int32 inputs per function (250,000 4-lane batches)
 // verifying 100% bit-exact scalar == _x4 lane equality AND zero traps.
 func:test_prng_1m_lane_equality = int32() never fails {
@@ -478,6 +622,8 @@ func:main = int32(cstring[]:argv) {
     if (r1 != 0i32) { exit r1; }
     int32:r2 = raw test_extra_contracts();
     if (r2 != 0i32) { exit r2; }
+    int32:r5 = raw test_kernel_support();
+    if (r5 != 0i32) { exit r5; }
     int32:r3 = raw test_prng_1m_lane_equality();
     if (r3 != 0i32) { exit r3; }
     int32:r4 = raw test_2p20_full_int32_trap_sweep();

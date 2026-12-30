@@ -1,0 +1,177 @@
+// Host program of wp15_cpu_kernel.py: runs every generated kernel. The script fills in the places between `@`.
+//
+//   runner spans                                    what a kernel accepts as its tile
+//   runner (KERNEL RECT_W RECT_H TIME_Q16 PARAMS OUT)...
+//        renders KERNEL whole into OUT, and shows that no pixel depends on how the target is cut into tiles
+//        and that nothing outside a tile is written
+mod:runner;
+
+@IMPORTS@
+fixed uint8:UNTOUCHED = 167u8;
+fixed int64:GUARD = 64i64;           // bytes before and after the image
+fixed int64:GAP = 12i64;             // bytes between its rows
+
+func:number = int32(cstring:a) never fails {
+    int64:v = 0i64;
+    int64:i = 0i64;
+    bool:minus = false;
+    while (i < a.len) decreases (a.len - i) {
+        int64:c = (a.ptr[i] =>! uint8) => int64;
+        if (c == 45i64) { minus = true; } else { v = (v *% 10i64) +% c -% 48i64; }
+        i = i + 1i64;
+    }
+    pass (is (minus) : (0i64 -% v) : v) =>! int32;
+};
+
+// `pb` holds the parameters as the host struct of the reflection module.
+func:draw = NIL(
+    int32:which, uint8[]:dst, int64:stride, int32:x0, int32:y0, int32:w, int32:h, int32:rw, int32:rh, int32:t, string:pb
+) {
+@CALLS@    pass NIL;
+};
+
+func:filled = List<uint8>(int64:n) never fails {
+    List<uint8>:b = raw list_init::<uint8>(n);
+    while (b.count < n) decreases (n - b.count) { drop list_push(@b, UNTOUCHED); }
+    pass b;
+};
+
+// Renders in tiles of at most `tw` by `th`, each through a slice that ends with the tile's last pixel.
+func:render = NIL(List<uint8>->:b, int32:which, int32:rw, int32:rh, int32:t, string:pb, int32:tw, int32:th) {
+    int64:stride = ((rw => int64) *% 4i64) +% GAP;
+    int32:y = 0i32;
+    while (y < rh) decreases (rh - y) {
+        int32:h = is ((rh - y) < th) : (rh - y) : th;
+        int32:x = 0i32;
+        while (x < rw) decreases (rw - x) {
+            int32:w = is ((rw - x) < tw) : (rw - x) : tw;
+            int64:from = GUARD +% ((y => int64) *% stride) +% ((x => int64) *% 4i64);
+            int64:to = from +% (((h => int64) -% 1i64) *% stride) +% ((w => int64) *% 4i64);
+            relay draw(which, (<-b)[from...to], stride, x, y, w, h, rw, rh, t, pb);
+            x = x + w;
+        }
+        y = y + h;
+    }
+    pass NIL;
+};
+
+func:check_untouched = int32(List<uint8>->:b, int32:rw, int32:rh) never fails {
+    int64:row = (rw => int64) *% 4i64;
+    int64:i = 0i64;
+    while (i < b.count) decreases (b.count - i) {
+        int64:at = i -% GUARD;
+        bool:inside = (at >= 0i64) && ((at / (row +% GAP)) < (rh => int64)) && ((at % (row +% GAP)) < row);
+        if ((!inside) && ((<-b)[i] != UNTOUCHED)) { pass 20i32; }
+        i = i + 1i64;
+    }
+    pass 0i32;
+};
+
+func:run = int32(cstring[]:argv) {
+    int64:i = 1i64;
+    while ((i + 5i64) < argv.len) decreases (argv.len - i) {
+        int32:which = raw number(argv[i]);
+        int32:rw = raw number(argv[i + 1i64]);
+        int32:rh = raw number(argv[i + 2i64]);
+        int32:t = raw number(argv[i + 3i64]);
+        string:pb = relay read_file(argv[i + 4i64]);
+        int64:n = (GUARD *% 2i64) +% ((rh => int64) *% (((rw => int64) *% 4i64) +% GAP));
+        List<uint8>:whole = raw filled(n);
+        relay render(@whole, which, rw, rh, t, pb, rw, rh);
+        int32:c0 = raw check_untouched(@whole, rw, rh);
+        if (c0 != 0i32) { pass c0; }
+
+        fixed int32[6]:CUTS = [13i32, 5i32, 1i32, 1i32, 6i32, 64i32];
+        int64:k = 0i64;
+        while (k < 6i64) decreases (6i64 - k) {
+            List<uint8>:tiled = raw filled(n);
+            relay render(@tiled, which, rw, rh, t, pb, CUTS[k], CUTS[k + 1i64]);
+            int64:j = 0i64;
+            while (j < n) decreases (n - j) {
+                if (tiled[j] != whole[j]) { pass (30i32 + (k =>! int32)); }
+                j = j + 1i64;
+            }
+            k = k + 2i64;
+        }
+
+        List<uint8>:out = raw list_init::<uint8>(n);
+        int64:y = 0i64;
+        while (y < (rh => int64)) decreases ((rh => int64) - y) {
+            int64:x = 0i64;
+            while (x < ((rw => int64) * 4i64)) decreases (((rw => int64) * 4i64) - x) {
+                uint8:v = whole[GUARD +% (y *% (((rw => int64) *% 4i64) +% GAP)) +% x];
+                drop list_push(@out, v);
+                x = x + 1i64;
+            }
+            y = y + 1i64;
+        }
+        fixed uint8[]:v = out[0i64...out.count];
+        relay write_file(argv[i + 5i64], string_from_bytes(v.ptr, v.len));
+        i = i + 6i64;
+    }
+    pass 0i32;
+};
+
+#[derive(Copy)]
+struct:Span = { int64:len; int64:stride; int32:x0; int32:y0; int32:w; int32:h; int32:rw; int32:rh; bool:fine; };
+
+func:check_spans = int32() never fails {
+    fixed int32:BIG = 2147483647i32;
+    fixed int32:LOW = -2147483647i32;
+    fixed Span[24]:SPANS = [
+        Span{ len: 64i64, stride: 16i64, x0: 0i32, y0: 0i32, w: 4i32, h: 4i32, rw: 4i32, rh: 4i32, fine: true },
+        Span{ len: 63i64, stride: 16i64, x0: 0i32, y0: 0i32, w: 4i32, h: 4i32, rw: 4i32, rh: 4i32, fine: false },
+        Span{ len: 64i64, stride: 15i64, x0: 0i32, y0: 0i32, w: 4i32, h: 4i32, rw: 4i32, rh: 4i32, fine: false },
+        Span{ len: 60i64, stride: 16i64, x0: 1i32, y0: 0i32, w: 3i32, h: 4i32, rw: 4i32, rh: 4i32, fine: true },
+        Span{ len: 60i64, stride: 16i64, x0: 2i32, y0: 0i32, w: 3i32, h: 4i32, rw: 4i32, rh: 4i32, fine: false },
+        Span{ len: 60i64, stride: 16i64, x0: 0i32, y0: 1i32, w: 3i32, h: 4i32, rw: 4i32, rh: 4i32, fine: false },
+        Span{ len: 60i64, stride: 16i64, x0: -1i32, y0: 0i32, w: 3i32, h: 4i32, rw: 4i32, rh: 4i32, fine: false },
+        Span{ len: 60i64, stride: 16i64, x0: 0i32, y0: -1i32, w: 3i32, h: 4i32, rw: 4i32, rh: 4i32, fine: false },
+        Span{ len: 60i64, stride: 16i64, x0: 0i32, y0: 0i32, w: -1i32, h: 4i32, rw: 4i32, rh: 4i32, fine: false },
+        Span{ len: 60i64, stride: 16i64, x0: 0i32, y0: 0i32, w: 3i32, h: -4i32, rw: 4i32, rh: 4i32, fine: false },
+        Span{ len: 0i64, stride: 0i64, x0: 4i32, y0: 0i32, w: 0i32, h: 4i32, rw: 4i32, rh: 4i32, fine: true },
+        Span{ len: 0i64, stride: 0i64, x0: 0i32, y0: 4i32, w: 4i32, h: 0i32, rw: 4i32, rh: 4i32, fine: true },
+        Span{ len: 0i64, stride: 0i64, x0: 0i32, y0: 0i32, w: 0i32, h: 0i32, rw: 0i32, rh: 0i32, fine: true },
+        Span{ len: 0i64, stride: 16i64, x0: 0i32, y0: 0i32, w: 1i32, h: 1i32, rw: 4i32, rh: 4i32, fine: false },
+        Span{ len: 4i64, stride: 4i64, x0: 8191i32, y0: 8191i32, w: 1i32, h: 1i32, rw: 8192i32, rh: 8192i32, fine: true },
+        Span{ len: 4i64, stride: 4i64, x0: 8192i32, y0: 0i32, w: 1i32, h: 1i32, rw: 8193i32, rh: 4i32, fine: false },
+        Span{ len: 4i64, stride: 4i64, x0: 0i32, y0: 8192i32, w: 1i32, h: 1i32, rw: 4i32, rh: 8193i32, fine: false },
+        Span{ len: 64i64, stride: 16i64, x0: BIG, y0: 0i32, w: BIG, h: 1i32, rw: 4i32, rh: 4i32, fine: false },
+        Span{ len: 64i64, stride: 16i64, x0: 0i32, y0: BIG, w: 1i32, h: BIG, rw: 4i32, rh: 4i32, fine: false },
+        Span{ len: 64i64, stride: 16i64, x0: LOW, y0: LOW, w: LOW, h: LOW, rw: LOW, rh: LOW, fine: false },
+        Span{ len: 64i64, stride: 9223372036854775807i64, x0: 0i32, y0: 0i32, w: 4i32, h: 4i32, rw: 4i32, rh: 4i32, fine: false },
+        Span{ len: 64i64, stride: 9223372036854775807i64, x0: 0i32, y0: 0i32, w: 4i32, h: 1i32, rw: 4i32, rh: 4i32, fine: true },
+        Span{ len: 64i64, stride: -16i64, x0: 0i32, y0: 0i32, w: 4i32, h: 4i32, rw: 4i32, rh: 4i32, fine: false },
+        Span{ len: 64i64, stride: 4611686018427387904i64, x0: 0i32, y0: 0i32, w: 1i32, h: 4i32, rw: 4i32, rh: 4i32, fine: false }
+    ];
+    int64:k = 0i64;
+    while (k < 24i64) decreases (24i64 - k) {
+        Span:s = SPANS[k];
+        List<uint8>:b = raw filled(192i64);
+        Result<NIL>:r = draw(@SPANS_KERNEL@i32, b[64i64...(64i64 +% s.len)], s.stride, s.x0, s.y0, s.w, s.h, s.rw, s.rh, 0i32, "");
+        if (r.is_error == s.fine) { pass (100i32 + (k =>! int32)); }
+        if (r.is_error) { if (r.err != EShdKernelSpan) { pass 98i32; } }
+        int64:touched = 0i64;
+        int64:j = 0i64;
+        while (j < 192i64) decreases (192i64 - j) {
+            if (b[j] != UNTOUCHED) {
+                if ((j < 64i64) || (j >= (64i64 +% s.len))) { pass 99i32; }
+                touched = touched + 1i64;
+            }
+            j = j + 1i64;
+        }
+        int64:want = is (s.fine) : (((s.w => int64) * (s.h => int64)) * 4i64) : 0i64;
+        if (touched != want) { pass (130i32 + (k =>! int32)); }
+        k = k + 1i64;
+    }
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len == 2i64) { exit (raw check_spans()); }
+    Result<int32>:r = run(argv);
+    if (r.is_error) { exit 3i32; }
+    exit r.value;
+};
+
+@FAILSAFE@

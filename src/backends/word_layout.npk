@@ -1,0 +1,60 @@
+// Shared by the CPU side (WP-SHD-15, WP-SHD-34): a value as consecutive 32-bit words. Scalars are one word, a
+// vector its components, a matrix its columns, an array its elements, a struct its members in declaration
+// order, all without padding. `<Name>ParamsQ16` (PORT-SHD-09) has the same order.
+//
+// Zero C/C++ dependencies, zero floating-point ops, zero recursion, zero wildx.
+mod:word_layout;
+
+pub use "../contracts/ast_types.npk".*;
+pub use "../contracts/shader_ir.npk".*;
+
+// Words per value of every type of the arena, at most `cap + 1`. A type the CPU side has no values of gets 0.
+pub func:type_word_counts = List<int64>(NpkShaderIR->:ir, int64:cap) never fails {
+    int64:n = ir.types.types.count;
+    int64:top = cap +% 1i64;
+    List<int64>:out = raw list_init::<int64>(n);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        ShaderType:t = ir.types.types[i];
+        int64:words = 0i64;
+        if (t.kind == ShaderTypeKind.Scalar)      { words = 1i64; }
+        else if (t.kind == ShaderTypeKind.Vector) { words = t.lanes => int64; }
+        else if (t.kind == ShaderTypeKind.Matrix) { words = (t.lanes => int64) *% (t.cols => int64); }
+        else if (t.kind == ShaderTypeKind.FixedArray) { words = out[t.elem_type.id => int64] *% (t.arr_len => int64); }
+        else if (t.kind == ShaderTypeKind.Struct) {
+            StructTypeMeta:sm = ir.types.structs[t.struct_idx => int64];
+            int64:k = 0i64;
+            while (k < (sm.field_count => int64)) decreases ((sm.field_count => int64) - k) {
+                int64:part_words = out[ir.types.fields[(sm.field_start => int64) +% k].ty.id => int64];
+                if (part_words == 0i64) { words = 0i64; break; }
+                words = words +% part_words;
+                k = k +% 1i64;
+            }
+        }
+        drop list_push(@out, is (words > top) : top : words);
+        i = i +% 1i64;
+    }
+    pass out;
+};
+
+// First word of struct member `m`.
+pub func:member_word = int64(NpkShaderIR->:ir, List<int64>->:words, ShaderType:st, int64:m) never fails {
+    StructTypeMeta:sm = ir.types.structs[st.struct_idx => int64];
+    int64:at = 0i64;
+    int64:k = 0i64;
+    while ((k < m) && (k < (sm.field_count => int64))) decreases (m - k) {
+        at = at +% (<-words)[ir.types.fields[(sm.field_start => int64) +% k].ty.id => int64];
+        k = k +% 1i64;
+    }
+    pass at;
+};
+
+// The type one index step leads to: a member, a column, a component or an element.
+pub func:step_type = ShaderTypeId(NpkShaderIR->:ir, ShaderType:t, int64:member) {
+    if (t.kind == ShaderTypeKind.Struct) {
+        pass ir.types.fields[(ir.types.structs[t.struct_idx => int64].field_start => int64) +% member].ty;
+    }
+    if (t.kind == ShaderTypeKind.Matrix) { pass relay type_vec_id(ScalarKind.F32, t.lanes); }
+    if (t.kind == ShaderTypeKind.Vector) { pass raw type_scalar_id(t.scalar); }
+    pass t.elem_type;
+};

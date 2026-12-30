@@ -1,0 +1,53 @@
+// Arrays, structs and matrices with an index per pixel: tables, local arrays written in divergent code and
+// read before and after, arrays of structs, helper parameters and results, columns and components.
+struct Stop { at_pos: f32, @range(0.0, 1.0) color: vec3<f32>, };
+struct Deck {
+    stops: array<Stop, 4>,
+    warp: mat3x2<f32>,
+    weights: array<f32, 5>,
+    grid: array<array<vec2<i32>, 3>, 2>,
+    @range(0.0, 1.0) gain: f32,
+};
+struct Pair { a: vec2<f32>, list: array<i32, 4>, m: mat2x2<f32>, };
+
+fn make_pair(i: i32, v: vec2<f32>) -> Pair {
+    var p: Pair;
+    p.a = v;
+    p.list = array<i32, 4>(i, i * 2, i * 3, i * 4);
+    p.list[i & 3] = 50;
+    p.m = mat2x2<f32>(v, v.yx);
+    return p;
+}
+fn ramp(s: array<Stop, 4>, t: f32) -> vec3<f32> {
+    let i = i32(t * 3.0);
+    return mix(s[i].color, s[i + 1].color, fract(t * 3.0));
+}
+fn sum_of(l: array<i32, 4>, from_i: i32) -> i32 { return l[from_i] + l[(from_i + 1) & 3]; }
+
+@gui_fragment
+fn deck(in_uv: vec2<f32>, rect_px: vec2<f32>, time_s: f32, params: Deck) -> vec4<f32> {
+    let px = i32(floor(in_uv.x * rect_px.x));
+    let py = i32(floor(in_uv.y * rect_px.y));
+    let primes = array<u32, 6>(2u, 3u, 5u, 7u, 11u, 13u);
+    let q = primes[px % 6] + primes[py % 9];
+    var acc = array<i32, 4>(1, 2, 3, 4);
+    let before = acc;
+    if px > py { acc[px & 3] = py; } else { acc[2] = px; }
+    acc[(px + 1) & 3] += 7;
+    let mixed = before[px & 3] + acc[px & 3] * 3 + acc[(py + 1) & 3];
+    var p = make_pair(px & 7, in_uv);
+    let held = p;
+    p.list[py & 3] = -5;
+    if py > 9 { p = held; p.m[px & 1] = vec2<f32>(0.25, 0.5); }
+    var cells: array<array<f32, 3>, 2>;
+    cells[py & 1][px % 3] = 0.5;
+    let cell = cells[1][px % 3] + cells[px & 1][1];
+    let g = params.grid[px & 1][py % 4];
+    let w = params.warp * vec3<f32>(in_uv, 0.5);        //~ can reach -81920 and 81919
+    var v = vec4<f32>(w, params.weights[px % 7], cell);
+    v[px & 3] = params.warp[py & 3].y;
+    let col = p.m[py & 1] * params.gain;
+    let rgb = ramp(params.stops, in_uv.x) * (0.5 + params.stops[py & 3].at_pos);  //~ can reach 32768
+    let ints = f32((i32(q) + mixed + sum_of(p.list, px & 3) + held.list[py & 3] + g.x - g.y) & 255) / 255.0;
+    return vec4<f32>(rgb.x * 0.5 + v.x * 0.25, ints, clamp(v.y + v.z * 0.5 + col.x, 0.0, 1.0), rgb.z * 0.5 + v[(px + 2) & 3] * 0.25 + col.y * 0.25);  //~ can reach -49152 and 49151
+}

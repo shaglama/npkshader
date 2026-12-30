@@ -94,6 +94,11 @@ stage = "program"
 path  = "tests/wp14_npk_reflection"
 
 [[test]]
+name  = "wp15"
+stage = "program"
+path  = "tests/wp15_cpu_kernel"
+
+[[test]]
 name  = "wp33"
 stage = "program"
 path  = "tests/wp33_q16_rt"

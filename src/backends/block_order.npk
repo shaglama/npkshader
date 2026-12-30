@@ -1,0 +1,165 @@
+// Shared by the back ends (WP-SHD-11, WP-SHD-15, WP-SHD-34): the order in which they visit the blocks of a
+// function, and what control flow says about each block.
+//
+// Zero C/C++ dependencies, zero floating-point ops, zero recursion, zero wildx.
+mod:block_order;
+
+pub use "../contracts/ast_types.npk".*;
+pub use "../contracts/shader_ir.npk".*;
+
+func:filled_i32 = List<int32>(int64:n, int32:v) never fails {
+    List<int32>:out = raw list_init::<int32>(is (n > 0i64) : n : 1i64);
+    while (out.count < n) decreases (n - out.count) { drop list_push(@out, v); }
+    pass out;
+};
+
+pub struct:BlockPlan = {
+    List<int32>:order;        // blocks to emit, relative to the function's first
+    List<int32>:reachable;    // 1 = control can reach the block
+    List<int32>:latch_of;     // loop header whose continue target this is, or -1
+    List<int32>:demote_to;    // where a `discard` block continues, or -1 to return
+    bool:entry_is_target;     // something branches to the first block
+};
+
+pub func:successor_count = int64(IrBlock:b) never fails {
+    pick (b.term_kind) {
+        (IrTermKind.TermBranch)     { pass 1i64; },
+        (IrTermKind.TermLoop)       { pass 1i64; },
+        (IrTermKind.TermCondBranch) { pass 2i64; },
+        (IrTermKind.TermSwitch)     { pass (1i64 +% (b.case_count => int64)); },
+        (*)                         { pass 0i64; }
+    }
+};
+
+pub func:successor = IrBlockId(NpkShaderIR->:ir, IrBlock:b, int64:k) never fails {
+    if (k == 0i64) { pass b.target0; }
+    if (b.term_kind == IrTermKind.TermCondBranch) { pass b.target1; }
+    pass ir.switch_cases[(b.case_start => int64) +% k -% 1i64].target;
+};
+
+// Emission order: reverse postorder of the control-flow graph with an edge from each header to its
+// merge block and continue target, the merge visited first. That puts every block after the blocks
+// that dominate it, a loop's continue target after its body, and a merge block after its construct,
+// and it keeps the merge and continue blocks SPIR-V needs even where control cannot reach them.
+pub func:plan_blocks = BlockPlan(NpkShaderIR->:ir, IrFunc:f) {
+    int64:b0 = f.block_start => int64;
+    int64:bn = f.block_count => int64;
+    BlockPlan:bp = BlockPlan{
+        order: raw list_init::<int32>(bn),
+        reachable: raw filled_i32(bn, 0i32),
+        latch_of: raw filled_i32(bn, -1i32),
+        demote_to: raw filled_i32(bn, -1i32),
+        entry_is_target: false
+    };
+
+    // 1. Blocks control can reach.
+    List<int32>:work = raw list_init::<int32>(bn);
+    bp.reachable[0i64] = 1i32;
+    drop list_push(@work, 0i32);
+    int64:head = 0i64;
+    while ((head < work.count) && (head < bn)) decreases (bn - head) {
+        IrBlock:b = ir.blocks[b0 +% (work[head] => int64)];
+        int64:sn = raw successor_count(b);
+        int64:k = 0i64;
+        while (k < sn) decreases (sn - k) {
+            int64:t = ((raw successor(ir, b, k)).id => int64) -% b0;
+            if ((t < 0i64) || (t >= bn)) { fail EShdIrInvalid; }
+            if (t == 0i64) { bp.entry_is_target = true; }
+            if (bp.reachable[t] == 0i32) {
+                bp.reachable[t] = 1i32;
+                drop list_push(@work, t =>! int32);
+            }
+            k = k +% 1i64;
+        }
+        if (b.term_kind == IrTermKind.TermLoop) {
+            bp.latch_of[(b.target1.id => int64) -% b0] = work[head];
+        }
+        head = head +% 1i64;
+    }
+
+    // 2. Postorder with the structural edges. Successors come out in reverse of the order they are
+    //    visited in, so the merge goes first and the `then` arm last.
+    List<int32>:seen = raw filled_i32(bn, 0i32);
+    List<int32>:stk = raw list_init::<int32>(16i64);
+    List<int64>:cursor = raw list_init::<int64>(16i64);
+    List<int32>:post = raw list_init::<int32>(bn);
+    drop list_push(@stk, 0i32);
+    drop list_push(@cursor, 0i64);
+    seen[0i64] = 1i32;
+    int64:fuel = (bn +% ir.switch_cases.count) *% 4i64 +% 4i64;
+    while ((stk.count > 0i64) && (fuel > 0i64)) decreases fuel {
+        fuel = fuel -% 1i64;
+        int64:top = stk.count -% 1i64;
+        int64:u = stk[top] => int64;
+        IrBlock:b = ir.blocks[b0 +% u];
+        int64:sn = raw successor_count(b);
+        int64:extra = 0i64;
+        if (b.term_kind == IrTermKind.TermLoop) { extra = 2i64; }
+        if (b.term_kind == IrTermKind.TermSwitch) { extra = 1i64; }
+        if ((b.term_kind == IrTermKind.TermCondBranch) && (bp.latch_of[u] < 0i32)) { extra = 1i64; }
+        if (bp.reachable[u] == 0i32) { sn = 0i64; extra = 0i64; }
+
+        int64:c = cursor[top];
+        if (c >= (sn +% extra)) {
+            drop list_push(@post, u =>! int32);
+            discard(raw list_pop(@stk));
+            discard(raw list_pop(@cursor));
+            continue;
+        }
+        cursor[top] = c +% 1i64;
+        IrBlockId:nxt = b.merge_blk;
+        if (c >= extra)     { nxt = raw successor(ir, b, sn -% 1i64 -% (c -% extra)); }
+        else if (c == 1i64) { nxt = b.target1; }                     // a loop's continue target
+        int64:t = (nxt.id => int64) -% b0;
+        if ((t < 0i64) || (t >= bn)) { fail EShdIrInvalid; }
+        if (seen[t] == 0i32) {
+            seen[t] = 1i32;
+            drop list_push(@stk, t =>! int32);
+            drop list_push(@cursor, 0i64);
+        }
+    }
+    if (stk.count != 0i64) { fail EShdIrInvalid; }
+    int64:pi = post.count -% 1i64;
+    while (pi >= 0i64) decreases (pi + 1i64) {
+        drop list_push(@bp.order, post[pi]);
+        pi = pi -% 1i64;
+    }
+
+    // 3. The merge block of the innermost `if`/`switch` around each block, within its loop. A
+    //    demoted invocation goes on running there, as WGSL's `discard` says it does.
+    List<int32>:around = raw filled_i32(bn, -2i32);                // -2 = not known yet, -1 = none
+    around[0i64] = -1i32;
+    int64:oi = 0i64;
+    while (oi < bp.order.count) decreases (bp.order.count - oi) {
+        int64:u = bp.order[oi] => int64;
+        oi = oi +% 1i64;
+        if (bp.reachable[u] == 0i32) { continue; }
+        IrBlock:b = ir.blocks[b0 +% u];
+        int32:here = is (around[u] == -2i32) : -1i32 : around[u];
+        int32:inside = here;
+        if (b.term_kind == IrTermKind.TermLoop) {
+            int64:m = (b.merge_blk.id => int64) -% b0;
+            if (around[m] == -2i32) { around[m] = here; }
+            around[(b.target1.id => int64) -% b0] = -1i32;
+            inside = -1i32;
+        } else if ((b.term_kind == IrTermKind.TermSwitch)
+            || ((b.term_kind == IrTermKind.TermCondBranch) && (bp.latch_of[u] < 0i32))) {
+            int64:m = (b.merge_blk.id => int64) -% b0;
+            if (around[m] == -2i32) { around[m] = here; }
+            inside = m =>! int32;
+        } else if ((b.term_kind == IrTermKind.TermDiscard) && (here >= 0i32)) {
+            int64:m = here => int64;
+            if ((bp.reachable[m] != 0i32) && (ir.blocks[b0 +% m].term_kind != IrTermKind.TermUnreachable)) {
+                bp.demote_to[u] = here;
+            }
+        }
+        int64:sn = raw successor_count(b);
+        int64:k = 0i64;
+        while (k < sn) decreases (sn - k) {
+            int64:t = ((raw successor(ir, b, k)).id => int64) -% b0;
+            if (around[t] == -2i32) { around[t] = inside; }
+            k = k +% 1i64;
+        }
+    }
+    pass bp;
+};

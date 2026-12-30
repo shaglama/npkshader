@@ -1,0 +1,1243 @@
+// PORT-SHD-10 (WP-SHD-15): finds the values of a `@gui_fragment` shader that can leave the `Q16.16` range on
+// the CPU, and reports each as `WShdCpuRange` (blueprint section 2.5).
+//
+// The shader is run once on intervals instead of numbers. The inputs start from section 2.1: `in_uv` in 0..1,
+// `rect_px` in 1..8192, `time_s` in 0..4096, and each member of `params` in its `@range`, or anywhere in its
+// type without one. Every instruction gives an interval that holds each value it can have.
+//   - Both arms of a branch are run unless its condition is decided, each from the variables as they were at the
+//     branch. Where arms meet, a variable holds what either arm left in it.
+//   - A loop is run trip by trip, as long as its condition may hold and at most as often as its bound allows, so
+//     a sum over sixteen trips has a sixteen-fold range and not an unlimited one.
+//   - Calls are run in place, with the ranges of their arguments.
+//
+// What is reported. The CPU value of an operation is the exact one saturated to the `Q16.16` range. That is
+// harmless where the use would have limited it anyway: `saturate`, `clamp`, `min` and `max` against a value in
+// range, a comparison, `step`, `exp` of a large negative number, or the pixel itself. So a value outside the
+// range is carried on as it is, and the operation that made it is reported when another use needs the value.
+// The usual antialiased edge is the reason: `smoothstep` divides by the width of the edge, which the analysis
+// cannot tell from zero, and saturates the quotient at once.
+//
+// The analysis says nothing about precision, only about range.
+//
+// Zero C/C++ dependencies, zero floating-point ops, zero recursion, zero wildx.
+mod:cpu_range;
+
+pub use "../contracts/ast_types.npk".*;
+pub use "../contracts/shader_ir.npk".*;
+use "./block_order.npk".*;
+use "./word_layout.npk".*;
+use "./text_out.npk".*;
+use "./emit_npk_reflection.npk".{int_from_f32_bits};
+use "../rt/q16_rt.npk".{
+    q16_sqrt, q16_inv_sqrt, q16_exp, q16_exp2, q16_log, q16_log2, q16_pow, q16_atan, q16_tan, q16_length4, i32_div
+};
+
+// --- Intervals -------------------------------------------------------------
+
+// `f32` ranges are in steps of 2^-16, up to this magnitude (about 1.7e10); integers and `bool` as they are.
+pub fixed int64:RANGE_BIG = 1125899906842624i64;       // 2^50
+fixed int64:Q_MIN = -2147483648i64;
+fixed int64:Q_MAX = 2147483647i64;
+fixed int64:U_MAX = 4294967295i64;
+fixed int64:Q_ONE = 65536i64;
+
+#[derive(Copy)]
+pub struct:Span64 = {
+    int64:lo;
+    int64:hi;
+    int32:from;        // the instruction whose result left the range, or -1
+};
+
+pub func:span = Span64(int64:lo, int64:hi) pure never fails {
+    int64:l = is (lo < -RANGE_BIG) : -RANGE_BIG : (is (lo > RANGE_BIG) : RANGE_BIG : lo);
+    int64:h = is (hi > RANGE_BIG) : RANGE_BIG : (is (hi < -RANGE_BIG) : -RANGE_BIG : hi);
+    pass Span64{ lo: is (l < h) : l : h, hi: is (l < h) : h : l, from: -1i32 };
+};
+
+func:min64 = int64(int64:a, int64:b) pure never fails { pass is (a < b) : a : b; };
+func:max64 = int64(int64:a, int64:b) pure never fails { pass is (a > b) : a : b; };
+func:sign64 = int64(int64:a) pure never fails { pass is (a < 0i64) : -1i64 : (is (a > 0i64) : 1i64 : 0i64); };
+func:mag64 = int64(int64:a) pure never fails { pass is (a < 0i64) : (0i64 -% a) : a; };
+
+pub func:span_out_of_range = bool(Span64:s) pure never fails {
+    pass ((s.lo < Q_MIN) || (s.hi > Q_MAX));
+};
+
+func:join = Span64(Span64:a, Span64:b) pure never fails {
+    Span64:r = raw span(raw min64(a.lo, b.lo), raw max64(a.hi, b.hi));
+    r.from = is (a.from >= 0i32) : a.from : b.from;
+    pass r;
+};
+
+func:keep_from = Span64(Span64:r, int32:from) pure never fails {
+    Span64:k = r;
+    k.from = from;
+    pass k;
+};
+
+func:limit_to_range = Span64(Span64:s) pure never fails {
+    pass raw span(raw max64(raw min64(s.lo, Q_MAX), Q_MIN), raw min64(raw max64(s.hi, Q_MIN), Q_MAX));
+};
+
+// The least and the greatest product of two ranges of steps, both inside the `Q16.16` range, in units of 2^-32.
+func:products = Span64(Span64:a, Span64:b, bool:same) pure never fails {
+    int64:p = a.lo *% b.lo;
+    int64:q = a.lo *% b.hi;
+    int64:r = a.hi *% b.lo;
+    int64:t = a.hi *% b.hi;
+    if (same) {                                   // x * x
+        pass Span64{ lo: is ((a.lo <= 0i64) && (a.hi >= 0i64)) : 0i64 : (raw min64(p, t)), hi: raw max64(p, t), from: -1i32 };
+    }
+    pass Span64{ lo: raw min64(raw min64(p, q), raw min64(r, t)), hi: raw max64(raw max64(p, q), raw max64(r, t)), from: -1i32 };
+};
+
+// Rounded as `q16_mul` rounds.
+pub func:span_mul = Span64(Span64:a, Span64:b, bool:same) pure never fails {
+    Span64:p = raw products(a, b, same);
+    pass raw span((p.lo +% 32768i64) >> 16i64, (p.hi +% 32768i64) >> 16i64);
+};
+
+func:quotient = int64(int64:a, int64:b) pure never fails {           // rounded as `q16_div` rounds
+    int64:ub = raw max64(raw mag64(b), 1i64);
+    int64:q = (((raw mag64(a)) << 16i64) +% (ub >> 1i64)) / ub;
+    pass is ((a < 0i64) != (b < 0i64)) : (0i64 -% q) : q;
+};
+
+// Quotient of two ranges of steps, both inside the `Q16.16` range. A divisor that can be zero gives any value
+// of the possible signs; zero itself counts as positive.
+pub func:span_div = Span64(Span64:a, Span64:b) pure never fails {
+    if ((b.lo <= 0i64) && (b.hi >= 0i64)) {
+        if ((a.lo == 0i64) && (a.hi == 0i64)) { pass raw span(0i64, 0i64); }
+        bool:up = (a.hi > 0i64) || ((a.lo < 0i64) && (b.lo < 0i64));
+        bool:down = (a.lo < 0i64) || ((a.hi > 0i64) && (b.lo < 0i64));
+        pass raw span(is (down) : -RANGE_BIG : 0i64, is (up) : RANGE_BIG : 0i64);
+    }
+    int64:p = raw quotient(a.lo, b.lo);
+    int64:q = raw quotient(a.lo, b.hi);
+    int64:r = raw quotient(a.hi, b.lo);
+    int64:t = raw quotient(a.hi, b.hi);
+    pass raw span(raw min64(raw min64(p, q), raw min64(r, t)), raw max64(raw max64(p, q), raw max64(r, t)));
+};
+
+// `a % b` has the sign of `a` and is no larger than either.
+func:remainder = Span64(Span64:a, Span64:b) pure never fails {
+    int64:m = raw min64(raw max64(raw mag64(a.lo), raw mag64(a.hi)), raw max64(raw mag64(b.lo), raw mag64(b.hi)));
+    pass raw span(is (a.lo < 0i64) : (0i64 -% m) : 0i64, is (a.hi > 0i64) : m : 0i64);
+};
+
+// The value of an `f32` in steps of 2^-16, rounded outwards by at most one, up to `RANGE_BIG`.
+pub func:span_of_f32_bits = Span64(uint32:bits) pure never fails {
+    int64:exp = ((bits >> 23u32) & 255u32) => int64;
+    bool:minus = ((bits >> 31u32) != 0u32);
+    if ((bits & 2147483647u32) == 0u32) { pass raw span(0i64, 0i64); }
+    if (exp < 60i64) { pass raw span(-1i64, 1i64); }
+    if (exp >= 150i64) {                           // a whole number of 2^23 or more
+        int64:whole = (((bits & 8388607u32) | 8388608u32) => int64) << ((is (exp > 160i64) : 160i64 : exp) -% 134i64);
+        int64:v = is (exp > 160i64) : RANGE_BIG : whole;
+        pass is (minus) : (raw span(0i64 -% v, 0i64 -% v)) : (raw span(v, v));
+    }
+    uint32:scaled = bits +% 134217728u32;          // times 2^16: 16 more in the exponent
+    pass raw span(raw int_from_f32_bits(scaled, false), raw int_from_f32_bits(scaled, true));
+};
+
+// `0`: false, `1`: true, `0..1`: undecided.
+func:truth = Span64(bool:can_be_false, bool:can_be_true) pure never fails {
+    pass raw span(is (can_be_false) : 0i64 : 1i64, is (can_be_true) : 1i64 : 0i64);
+};
+
+// Steps to a whole number, towards zero.
+func:whole_part = int64(int64:v) pure never fails {
+    pass is (v < 0i64) : (0i64 -% ((0i64 -% v) >> 16i64)) : (v >> 16i64);
+};
+
+pub func:compare = Span64(BinaryOp:bop, Span64:a, Span64:b, bool:same) pure never fails {
+    pick (bop) {
+        (BinaryOp.Lt) { pass is (same) : (raw truth(true, false)) : (raw truth(a.hi >= b.lo, a.lo < b.hi)); },
+        (BinaryOp.Le) { pass is (same) : (raw truth(false, true)) : (raw truth(a.hi > b.lo, a.lo <= b.hi)); },
+        (BinaryOp.Gt) { pass is (same) : (raw truth(true, false)) : (raw truth(a.lo <= b.hi, a.hi > b.lo)); },
+        (BinaryOp.Ge) { pass is (same) : (raw truth(false, true)) : (raw truth(a.lo < b.hi, a.hi >= b.lo)); },
+        (BinaryOp.Eq) {
+            if (same) { pass raw truth(false, true); }
+            bool:point = (a.lo == a.hi) && (b.lo == b.hi) && (a.lo == b.lo);
+            pass raw truth(!point, (a.lo <= b.hi) && (b.lo <= a.hi));
+        },
+        (*) {
+            if (same) { pass raw truth(true, false); }
+            bool:point = (a.lo == a.hi) && (b.lo == b.hi) && (a.lo == b.lo);
+            pass raw truth((a.lo <= b.hi) && (b.lo <= a.hi), !point);
+        }
+    }
+};
+
+// --- Integer Ranges --------------------------------------------------------
+
+func:whole_type = Span64(ScalarKind:sk) pure never fails {
+    pick (sk) {
+        (ScalarKind.F32)  { pass raw span(Q_MIN, Q_MAX); },
+        (ScalarKind.I32)  { pass raw span(Q_MIN, Q_MAX); },
+        (ScalarKind.U32)  { pass raw span(0i64, U_MAX); },
+        (ScalarKind.Bool) { pass raw span(0i64, 1i64); }
+    }
+};
+
+// An integer result that does not fit its type wraps around: anything is possible.
+func:wrapped = Span64(int64:lo, int64:hi, ScalarKind:sk) pure never fails {
+    Span64:w = raw whole_type(sk);
+    if ((lo < w.lo) || (hi > w.hi)) { pass w; }
+    pass raw span(lo, hi);
+};
+
+// The least 2^k - 1 that is at least `v` (`v` in 0 .. 2^32).
+func:ones_above = int64(int64:v) pure never fails {
+    int64:m = 0i64;
+    int64:left = 33i64;
+    while ((left > 0i64) && (m < v)) decreases left {
+        m = (m *% 2i64) +% 1i64;
+        left = left -% 1i64;
+    }
+    pass m;
+};
+
+pub func:integer_range = Span64(BinaryOp:bop, ScalarKind:sk, Span64:a, Span64:b) pure never fails {
+    Span64:any_v = raw whole_type(sk);
+    bool:both_positive = (a.lo >= 0i64) && (b.lo >= 0i64);
+    pick (bop) {
+        (BinaryOp.Add) { pass raw wrapped(a.lo +% b.lo, a.hi +% b.hi, sk); },
+        (BinaryOp.Sub) { pass raw wrapped(a.lo -% b.hi, a.hi -% b.lo, sk); },
+        (BinaryOp.Mul) {
+            int64:ma = raw max64(raw mag64(a.lo), raw mag64(a.hi));
+            int64:mb = raw max64(raw mag64(b.lo), raw mag64(b.hi));
+            if ((ma > 0i64) && (mb > (U_MAX / (raw max64(ma, 1i64))))) { pass any_v; }
+            int64:p = a.lo *% b.lo;
+            int64:q = a.lo *% b.hi;
+            int64:r = a.hi *% b.lo;
+            int64:t = a.hi *% b.hi;
+            pass raw wrapped(raw min64(raw min64(p, q), raw min64(r, t)), raw max64(raw max64(p, q), raw max64(r, t)), sk);
+        },
+        (BinaryOp.Div) {
+            if (both_positive) {
+                // `x / 0` is `x`.
+                pass raw span(is (b.lo == 0i64) : 0i64 : (a.lo / (raw max64(b.hi, 1i64))), a.hi / (raw max64(b.lo, 1i64)));
+            }
+            int64:m = raw max64(raw mag64(a.lo), raw mag64(a.hi));
+            pass raw wrapped(0i64 -% m, m, sk);
+        },
+        (BinaryOp.Mod) { pass raw remainder(a, b); },
+        (BinaryOp.BitAnd) {
+            if (both_positive) { pass raw span(0i64, raw min64(a.hi, b.hi)); }
+            if (a.lo >= 0i64)  { pass raw span(0i64, a.hi); }
+            if (b.lo >= 0i64)  { pass raw span(0i64, b.hi); }
+            pass any_v;
+        },
+        (BinaryOp.Shl) {
+            if ((a.lo >= 0i64) && (b.lo >= 0i64) && (b.hi <= 31i64) && (a.hi <= (any_v.hi >> (b.hi & 31i64)))) {
+                pass raw span(a.lo << (b.lo & 31i64), a.hi << (b.hi & 31i64));
+            }
+            pass any_v;
+        },
+        (BinaryOp.Shr) {
+            if ((a.lo >= 0i64) && (b.lo >= 0i64) && (b.hi <= 31i64)) { pass raw span(a.lo >> (b.hi & 31i64), a.hi >> (b.lo & 31i64)); }
+            pass raw span(raw min64(a.lo, 0i64), raw max64(a.hi, 0i64));
+        },
+        (*) {                                       // | and ^
+            if (both_positive) { pass raw span(0i64, raw ones_above(raw max64(a.hi, b.hi))); }
+            pass any_v;
+        }
+    }
+};
+
+// --- Analyzer State --------------------------------------------------------
+
+#[derive(Copy)]
+struct:RunFrame = {
+    int32:func_idx;
+    int64:at;            // position in the function's block order
+    IrInstId:next;       // instruction to run next in that block
+    bool:in_block;
+    IrInstId:caller;     // the call that waits for the result
+    int64:loop_base;     // loops of the callers
+};
+
+#[derive(Copy)]
+struct:LoopRun = {
+    int64:header;        // block, in the module
+    int64:from_at;
+    int64:end_at;
+    int64:left;
+};
+
+// What the variables of a function hold on the way to a block.
+#[derive(Copy)]
+struct:SavedState = {
+    int32:func_idx;
+    bool:used;
+    int64:at;            // first cell in `saved`
+};
+
+struct:RangeRun = {
+    List<int64>:words;           // per type
+    List<Span64>:cells;          // every value and variable, word by word
+    List<int64>:inst_at;         // first cell of each instruction's value
+    List<int64>:local_at;        // of each variable; those of a function are consecutive
+    List<int64>:param_at;        // per IR parameter
+    List<int64>:result_at;       // per function
+    List<bool>:result_set;
+    // Block orders of the functions, planned once
+    List<int64>:order_at;        // per function: first entry in `order`, or -1
+    List<int64>:order_n;
+    List<int32>:order;           // blocks, in the module
+    List<int64>:pos;             // per block: position in its function's order
+    List<int64>:arrives;         // per block: the state pixels arrive with, an index into `states`, or -1 for none
+    List<SavedState>:states;
+    List<Span64>:saved;
+
+    List<RunFrame>:frames;
+    List<LoopRun>:loops;
+    int64:fuel;
+    List<bool>:reported;         // per instruction
+    int32:reports;
+    bool:deny;
+};
+
+pub struct:CpuRangeReport = {
+    int32:reports;
+    bool:complete;               // false: the shader was too large to run to the end
+};
+
+fixed int64:RANGE_MAX_CELLS = 1048576i64;
+fixed int64:RANGE_MAX_STEPS = 4000000i64;
+
+func:zeros = List<int64>(int64:n, int64:v) never fails {
+    List<int64>:out = raw list_init::<int64>(is (n > 0i64) : n : 1i64);
+    while (out.count < n) decreases (n - out.count) { drop list_push(@out, v); }
+    pass out;
+};
+
+func:flags = List<bool>(int64:n) never fails {
+    List<bool>:out = raw list_init::<bool>(is (n > 0i64) : n : 1i64);
+    while (out.count < n) decreases (n - out.count) { drop list_push(@out, false); }
+    pass out;
+};
+
+func:put_steps = NIL(List<uint8>->:t, int64:v) never fails {
+    if (v >= RANGE_BIG)       { drop put(t, "any large value"); pass NIL; }
+    if (v <= -RANGE_BIG)      { drop put(t, "any large negative value"); pass NIL; }
+    drop put_int(t, v / Q_ONE);
+    pass NIL;
+};
+
+// Reports the operation behind a value outside the range, once.
+func:report = NIL(RangeRun->:r, NpkShaderIR->:ir, Span64:s, DiagList->:diags) never fails {
+    if ((s.from < 0i32) || r.reported[s.from => int64]) { pass NIL; }
+    r.reported[s.from => int64] = true;
+    r.reports = r.reports +% 1i32;
+    List<uint8>:t = raw list_init::<uint8>(128i64);
+    drop put(@t, is (ir.insts[s.from => int64].op == IrOp.ConstF32) : "constant is " : "result can reach ");
+    if (s.lo < Q_MIN) { drop put_steps(@t, s.lo); }
+    if ((s.lo < Q_MIN) && (s.hi > Q_MAX)) { drop put(@t, " and "); }
+    if (s.hi > Q_MAX) { drop put_steps(@t, s.hi); }
+    drop put(@t, ", outside the CPU kernel's Q16.16 range of -32768 to 32768");
+    drop diag_push(diags, is (r.deny) : DiagSeverity.Error : DiagSeverity.Warning, is (r.deny) : DiagCode.EShdCpuRange : DiagCode.WShdCpuRange,
+        ir.insts[s.from => int64].span, raw to_text(@t));
+    pass NIL;
+};
+
+// An operand of an operation that needs the exact value: outside the range is a report, and the analysis goes
+// on with what the CPU has.
+func:exact = Span64(RangeRun->:r, NpkShaderIR->:ir, Span64:s, DiagList->:diags) never fails {
+    if (!(raw span_out_of_range(s))) { pass s; }
+    drop report(r, ir, s, diags);
+    pass raw limit_to_range(s);
+};
+
+func:cell = Span64(RangeRun->:r, IrInstId:x, int64:k) never fails {
+    pass r.cells[r.inst_at[x.id => int64] +% k];
+};
+
+func:n_words = int64(RangeRun->:r, ShaderTypeId:ty) never fails {
+    pass r.words[ty.id => int64];
+};
+
+func:operand_words = int64(RangeRun->:r, NpkShaderIR->:ir, IrInstId:x) never fails {
+    pass r.words[ir.insts[x.id => int64].ty.id => int64];
+};
+
+// Component `k` of an operand; a scalar is every component.
+func:lane = Span64(RangeRun->:r, NpkShaderIR->:ir, IrInstId:x, int64:k) never fails {
+    pass raw cell(r, x, is ((raw operand_words(r, ir, x)) == 1i64) : 0i64 : k);
+};
+
+// Gives component `k` of instruction `x` its range; an `f32` outside the range remembers where it came from.
+func:define = NIL(RangeRun->:r, NpkShaderIR->:ir, IrInstId:x, int64:k, Span64:s, bool:is_f32) never fails {
+    Span64:v = s;
+    if (is_f32 && (raw span_out_of_range(s))) { if (v.from < 0i32) { v.from = x.id; } } else { v.from = -1i32; }
+    r.cells[r.inst_at[x.id => int64] +% k] = v;
+    pass NIL;
+};
+
+// --- Built-in Functions ----------------------------------------------------
+
+func:rt_in = int32(int64:v) pure never fails {
+    pass (raw max64(raw min64(v, Q_MAX), Q_MIN)) =>! int32;
+};
+
+// A runtime result that saturated stands for anything above it.
+func:rt_top = int64(int32:v) pure never fails {
+    pass is (v == 2147483647i32) : RANGE_BIG : ((v => int64) +% 4i64);
+};
+
+// x^y over the corners of the ranges. A base of zero or less never gets here: Pass S4 has replaced it.
+func:pow_range = Span64(Span64:x, Span64:y) pure never fails {
+    int32:x0 = raw rt_in(raw max64(x.lo, 1i64));
+    int32:x1 = raw rt_in(raw max64(x.hi, 1i64));
+    int32:y0 = raw rt_in(y.lo);
+    int32:y1 = raw rt_in(y.hi);
+    int64:a = raw rt_top(raw q16_pow(x0, y0));
+    int64:b = raw rt_top(raw q16_pow(x0, y1));
+    int64:c = raw rt_top(raw q16_pow(x1, y0));
+    int64:d = raw rt_top(raw q16_pow(x1, y1));
+    int64:top = raw max64(raw max64(a, b), raw max64(c, d));
+    if ((x.lo <= 0i64) && (y.lo < 0i64)) { top = RANGE_BIG; }
+    // The runtime's `x^y` is off by a few parts in 2^12 where it is large, and not always rising.
+    pass raw span(0i64, raw max64(top +% (top >> 10i64), Q_ONE));
+};
+
+func:mix_range = Span64(Span64:a, Span64:b, Span64:t) pure never fails {
+    if ((t.lo >= 0i64) && (t.hi <= Q_ONE)) { pass raw span(raw min64(a.lo, b.lo), raw max64(a.hi, b.hi)); }
+    // a + (b - a) * t; b - a may take 33 bits.
+    int64:d = raw max64(raw mag64(b.hi -% a.lo), raw mag64(b.lo -% a.hi));
+    int64:m = raw max64(raw mag64(t.lo), raw mag64(t.hi));
+    int64:s = (((d >> 8i64) +% 1i64) *% ((m >> 8i64) +% 1i64)) +% 1i64;
+    pass raw span(a.lo -% s, a.hi +% s);
+};
+
+// Built-in functions for which an operand outside the `Q16.16` range does no harm: they limit it, or carry it on
+// in the result.
+pub func:takes_any_value = bool(BuiltinFunc:bf) pure never fails {
+    pick (bf) {
+        (BuiltinFunc.Saturate) { pass true; }, (BuiltinFunc.Min)   { pass true; }, (BuiltinFunc.Max)   { pass true; },
+        (BuiltinFunc.Clamp)    { pass true; }, (BuiltinFunc.Abs)   { pass true; }, (BuiltinFunc.Sign)  { pass true; },
+        (BuiltinFunc.Floor)    { pass true; }, (BuiltinFunc.Ceil)  { pass true; }, (BuiltinFunc.Round) { pass true; },
+        (BuiltinFunc.Trunc)    { pass true; }, (BuiltinFunc.Step)  { pass true; }, (BuiltinFunc.Exp)   { pass true; },
+        (BuiltinFunc.Exp2)     { pass true; }, (BuiltinFunc.Atan)  { pass true; },
+        (*)                    { pass false; }
+    }
+};
+
+// Range of a component-wise `f32` built-in, in steps of 2^-16. Unless `takes_any_value`, the operands are inside
+// the `Q16.16` range.
+pub func:builtin_range = Span64(BuiltinFunc:bf, Span64:a, Span64:b, Span64:c) pure never fails {
+    int32:from = is (a.from >= 0i32) : a.from : (is (b.from >= 0i32) : b.from : c.from);
+    pick (bf) {
+        (BuiltinFunc.Saturate) { pass raw span(raw min64(raw max64(a.lo, 0i64), Q_ONE), raw min64(raw max64(a.hi, 0i64), Q_ONE)); },
+        (BuiltinFunc.Min)      { pass raw keep_from(raw span(raw min64(a.lo, b.lo), raw min64(a.hi, b.hi)), from); },
+        (BuiltinFunc.Max)      { pass raw keep_from(raw span(raw max64(a.lo, b.lo), raw max64(a.hi, b.hi)), from); },
+        (BuiltinFunc.Clamp) {
+            pass raw keep_from(raw span(raw min64(raw max64(a.lo, b.lo), c.lo), raw min64(raw max64(a.hi, b.hi), c.hi)), from);
+        },
+        (BuiltinFunc.Abs) {
+            int64:lo = is ((a.lo <= 0i64) && (a.hi >= 0i64)) : 0i64 : (raw min64(raw mag64(a.lo), raw mag64(a.hi)));
+            pass raw keep_from(raw span(lo, raw max64(raw mag64(a.lo), raw mag64(a.hi))), from);
+        },
+        (BuiltinFunc.Sign)  { pass raw span((raw sign64(a.lo)) *% Q_ONE, (raw sign64(a.hi)) *% Q_ONE); },
+        (BuiltinFunc.Floor) { pass raw keep_from(raw span((a.lo >> 16i64) << 16i64, (a.hi >> 16i64) << 16i64), from); },
+        (BuiltinFunc.Ceil)  { pass raw keep_from(raw span(((a.lo +% 65535i64) >> 16i64) << 16i64, ((a.hi +% 65535i64) >> 16i64) << 16i64), from); },
+        (BuiltinFunc.Round) { pass raw keep_from(raw span((a.lo >> 16i64) << 16i64, ((a.hi +% 65535i64) >> 16i64) << 16i64), from); },
+        (BuiltinFunc.Trunc) { pass raw keep_from(raw span((raw whole_part(a.lo)) *% Q_ONE, (raw whole_part(a.hi)) *% Q_ONE), from); },
+        (BuiltinFunc.Step)  { pass raw span(is (b.lo < a.hi) : 0i64 : Q_ONE, is (b.hi >= a.lo) : Q_ONE : 0i64); },
+        (BuiltinFunc.Exp)   { pass raw span(0i64, is (a.hi >= 681391i64) : RANGE_BIG : (raw rt_top(raw q16_exp(raw rt_in(a.hi))))); },      // ln 32768
+        (BuiltinFunc.Exp2)  { pass raw span(0i64, is (a.hi >= 983040i64) : RANGE_BIG : (raw rt_top(raw q16_exp2(raw rt_in(a.hi))))); },     // 15
+        (BuiltinFunc.Atan)  { pass raw span(((raw q16_atan(raw rt_in(a.lo))) => int64) -% 4i64, ((raw q16_atan(raw rt_in(a.hi))) => int64) +% 4i64); },
+
+        (BuiltinFunc.Fract)       { pass raw span(0i64, 65535i64); },
+        (BuiltinFunc.Sin)         { pass raw span(-Q_ONE, Q_ONE); },
+        (BuiltinFunc.Cos)         { pass raw span(-Q_ONE, Q_ONE); },
+        (BuiltinFunc.Normalize)   { pass raw span(-Q_ONE, Q_ONE); },
+        (BuiltinFunc.Tan) {
+            // Between -1.556 and 1.556, short of pi/2, it only rises.
+            if ((a.lo > -102000i64) && (a.hi < 102000i64)) {
+                int64:lo = (raw q16_tan(raw rt_in(a.lo))) => int64;
+                int64:hi = (raw q16_tan(raw rt_in(a.hi))) => int64;
+                pass raw span(lo -% ((raw mag64(lo)) >> 8i64) -% 4i64, hi +% ((raw mag64(hi)) >> 8i64) +% 4i64);
+            }
+            pass raw span(-RANGE_BIG, RANGE_BIG);
+        },
+        (BuiltinFunc.Atan2)       { pass raw span(-205890i64, 205890i64); },
+        (BuiltinFunc.Sqrt)        { pass raw span(0i64, ((raw q16_sqrt(raw rt_in(a.hi))) => int64) +% 1i64); },
+        (BuiltinFunc.InverseSqrt) { pass raw span(0i64, is (a.lo <= 0i64) : RANGE_BIG : (raw rt_top(raw q16_inv_sqrt(raw rt_in(a.lo))))); },
+        (BuiltinFunc.Log) {
+            pass raw span(is (a.lo <= 0i64) : -52428800i64 : (((raw q16_log(raw rt_in(a.lo))) => int64) -% 8i64), raw max64(((raw q16_log(raw rt_in(raw max64(a.hi, 1i64)))) => int64) +% 8i64, 0i64));
+        },
+        (BuiltinFunc.Log2) {
+            pass raw span(is (a.lo <= 0i64) : -52428800i64 : (((raw q16_log2(raw rt_in(a.lo))) => int64) -% 8i64), raw max64(((raw q16_log2(raw rt_in(raw max64(a.hi, 1i64)))) => int64) +% 8i64, 0i64));
+        },
+        (BuiltinFunc.Pow)         { pass raw pow_range(a, b); },
+        (BuiltinFunc.Smoothstep)  { pass raw span(0i64, Q_ONE); },
+        (BuiltinFunc.Mix)         { pass raw mix_range(a, b, c); },
+        (*)                       { pass raw span(-RANGE_BIG, RANGE_BIG); }
+    }
+};
+
+// Range of an `f32` operator, for operands inside the `Q16.16` range.
+pub func:operator_range = Span64(BinaryOp:bop, Span64:x, Span64:y, bool:same) pure never fails {
+    pick (bop) {
+        (BinaryOp.Add) { pass raw span(x.lo +% y.lo, x.hi +% y.hi); },
+        (BinaryOp.Sub) { pass is (same) : (raw span(0i64, 0i64)) : (raw span(x.lo -% y.hi, x.hi -% y.lo)); },
+        (BinaryOp.Mul) { pass raw span_mul(x, y, same); },
+        (BinaryOp.Div) { pass raw span_div(x, y); },
+        (*)            { pass raw remainder(x, y); }
+    }
+};
+
+pub func:integer_builtin_range = Span64(BuiltinFunc:bf, ScalarKind:sk, Span64:a, Span64:b, Span64:c) pure never fails {
+    pick (bf) {
+        (BuiltinFunc.Min)   { pass raw span(raw min64(a.lo, b.lo), raw min64(a.hi, b.hi)); },
+        (BuiltinFunc.Max)   { pass raw span(raw max64(a.lo, b.lo), raw max64(a.hi, b.hi)); },
+        (BuiltinFunc.Clamp) { pass raw span(raw min64(raw max64(a.lo, b.lo), c.lo), raw min64(raw max64(a.hi, b.hi), c.hi)); },
+        (BuiltinFunc.Sign)  { pass raw span(raw sign64(a.lo), raw sign64(a.hi)); },
+        (BuiltinFunc.Abs) {
+            int64:lo = is ((a.lo <= 0i64) && (a.hi >= 0i64)) : 0i64 : (raw min64(raw mag64(a.lo), raw mag64(a.hi)));
+            pass raw wrapped(lo, raw max64(raw mag64(a.lo), raw mag64(a.hi)), sk);
+        },
+        (*) { pass raw whole_type(sk); }
+    }
+};
+
+// --- Instructions ----------------------------------------------------------
+
+func:length_of = Span64(RangeRun->:r, NpkShaderIR->:ir, List<Span64>->:parts, DiagList->:diags) never fails {
+    int32[4]:hi = [0i32, 0i32, 0i32, 0i32];
+    int64:k = 0i64;
+    while ((k < parts.count) && (k < 4i64)) decreases (4i64 - k) {
+        Span64:p = raw exact(r, ir, (<-parts)[k], diags);
+        hi[k] = raw rt_in(raw max64(raw mag64(p.lo), raw mag64(p.hi)));
+        k = k +% 1i64;
+    }
+    pass raw span(0i64, raw rt_top(raw q16_length4(hi[0i64], hi[1i64], hi[2i64], hi[3i64])));
+};
+
+func:run_operator = Span64(
+    RangeRun->:r, NpkShaderIR->:ir, BinaryOp:bop, Span64:a, Span64:b, bool:same, DiagList->:diags
+) never fails {
+    Span64:x = raw exact(r, ir, a, diags);
+    Span64:y = raw exact(r, ir, b, diags);
+    pass raw operator_range(bop, x, y, same);
+};
+
+func:run_f32_builtin = Span64(
+    RangeRun->:r, NpkShaderIR->:ir, BuiltinFunc:bf, Span64:a, Span64:b, Span64:c, DiagList->:diags
+) never fails {
+    bool:any_v = raw takes_any_value(bf);
+    if (bf == BuiltinFunc.Step) {
+        Span64:t = raw run_compare(r, ir, BinaryOp.Ge, b, a, false, diags);
+        pass raw span(t.lo *% Q_ONE, t.hi *% Q_ONE);
+    }
+    if (any_v) { pass raw builtin_range(bf, a, b, c); }
+    Span64:x = raw exact(r, ir, a, diags);
+    Span64:y = raw exact(r, ir, b, diags);
+    Span64:z = raw exact(r, ir, c, diags);
+    pass raw builtin_range(bf, x, y, z);
+};
+
+// A dot product: the terms are added in 64 bits, so only the sum has to be in range.
+func:add_product = Span64(RangeRun->:r, NpkShaderIR->:ir, Span64:acc, Span64:a, Span64:b, bool:same, DiagList->:diags) never fails {
+    Span64:p = raw products(raw exact(r, ir, a, diags), raw exact(r, ir, b, diags), same);
+    pass raw span(acc.lo +% (p.lo >> 16i64), acc.hi +% ((p.hi +% 65535i64) >> 16i64));
+};
+
+// Whether two operands are one value: `p.x * p.x` reads the component twice, but is a square all the same.
+func:same_value = bool(NpkShaderIR->:ir, IrInstId:first, IrInstId:second) never fails {
+    int32:a = first.id;
+    int32:b = second.id;
+    int64:left = 16i64;
+    while (left > 0i64) decreases left {
+        left = left -% 1i64;
+        if (a == b) { pass true; }
+        IrInst:x = ir.insts[a => int64];
+        IrInst:y = ir.insts[b => int64];
+        if ((x.op != y.op) || (x.imm_i32 != y.imm_i32) || (x.imm_u32 != y.imm_u32) || (x.ty.id != y.ty.id)) { pass false; }
+        if (x.op == IrOp.Param) { pass true; }                       // both belong to the running function
+        if (x.op == IrOp.LocalLoad) {
+            // Unless something between the two stores to the variable. (`a` is the earlier one in its block.)
+            int64:steps = 64i64;
+            IrInstId:at = x.next_inst;
+            while ((steps > 0i64) && (at.id >= 0i32) && (at.id != b)) decreases steps {
+                steps = steps -% 1i64;
+                IrInst:i = ir.insts[at.id => int64];
+                if (((i.op == IrOp.LocalStore) || (i.op == IrOp.LocalElemStore)) && (i.imm_i32 == x.imm_i32)) { pass false; }
+                at = i.next_inst;
+            }
+            pass (at.id == b);
+        }
+        if ((x.op != IrOp.FieldExtract) && (x.op != IrOp.ElemExtractConst) && (x.op != IrOp.Swizzle)) { pass false; }
+        a = x.op0.id;
+        b = y.op0.id;
+    }
+    pass false;
+};
+
+// An operand of a comparison both sides of which leave the range. A constant is not what to change, and may be a
+// bound that Pass S4 compares with.
+func:compared = Span64(RangeRun->:r, NpkShaderIR->:ir, Span64:s, DiagList->:diags) never fails {
+    if ((s.from >= 0i32) && (ir.insts[s.from => int64].op == IrOp.ConstF32)) { pass raw limit_to_range(s); }
+    pass raw exact(r, ir, s, diags);
+};
+
+// A comparison of saturated values: wrong where both saturate to the same end and the exact values differ.
+func:run_compare = Span64(RangeRun->:r, NpkShaderIR->:ir, BinaryOp:bop, Span64:a, Span64:b, bool:same, DiagList->:diags) never fails {
+    Span64:v = raw compare(bop, a, b, same);
+    if (((a.lo < Q_MIN) && (b.lo < Q_MIN)) || ((a.hi > Q_MAX) && (b.hi > Q_MAX))) {
+        Span64:tie = raw compare(bop, a, a, true);
+        if ((v.lo != tie.lo) || (v.hi != tie.hi)) { pass raw compare(bop, raw compared(r, ir, a, diags), raw compared(r, ir, b, diags), same); }
+    }
+    pass v;
+};
+
+func:run_binary = NIL(RangeRun->:r, NpkShaderIR->:ir, IrInstId:x, IrInst:ins, DiagList->:diags) never fails {
+    ShaderType:lt = ir.types.types[ir.insts[ins.op0.id => int64].ty.id => int64];
+    ShaderType:rt = ir.types.types[ir.insts[ins.op1.id => int64].ty.id => int64];
+    ScalarKind:sk = lt.scalar;
+    bool:lm = (lt.kind == ShaderTypeKind.Matrix);
+    bool:rm = (rt.kind == ShaderTypeKind.Matrix);
+    bool:products = (ins.binary_op == BinaryOp.Mul)
+        && ((lm && rm) || (lm && (rt.kind == ShaderTypeKind.Vector)) || (rm && (lt.kind == ShaderTypeKind.Vector)));
+    bool:is_compare = (ins.binary_op == BinaryOp.Eq) || (ins.binary_op == BinaryOp.Ne) || (ins.binary_op == BinaryOp.Lt)
+        || (ins.binary_op == BinaryOp.Le) || (ins.binary_op == BinaryOp.Gt) || (ins.binary_op == BinaryOp.Ge);
+    bool:same = raw same_value(ir, ins.op0, ins.op1);
+    int64:n = raw n_words(r, ins.ty);
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) {
+        Span64:v = raw span(0i64, 0i64);
+        if (products) {
+            int64:terms = is (lm) : (lt.cols => int64) : (lt.lanes => int64);
+            int64:rows = lt.lanes => int64;
+            int64:j = 0i64;
+            while (j < terms) decreases (terms - j) {
+                Span64:a = is (lm) : (raw cell(r, ins.op0, (k % rows) +% (j *% rows))) : (raw cell(r, ins.op0, j));
+                Span64:b = is (lm) : (raw cell(r, ins.op1, ((k / rows) *% terms) +% j)) : (raw cell(r, ins.op1, (k *% terms) +% j));
+                v = raw add_product(r, ir, v, a, b, false, diags);
+                j = j +% 1i64;
+            }
+        } else {
+            Span64:a = raw lane(r, ir, ins.op0, k);
+            Span64:b = raw lane(r, ir, ins.op1, k);
+            if (is_compare) {
+                v = is (sk == ScalarKind.F32) : (raw run_compare(r, ir, ins.binary_op, a, b, same, diags)) : (raw compare(ins.binary_op, a, b, same));
+            }
+            else if (sk == ScalarKind.F32)  { v = raw run_operator(r, ir, ins.binary_op, a, b, same, diags); }
+            else if (sk == ScalarKind.Bool) {
+                bool:is_and = (ins.binary_op == BinaryOp.LogAnd) || (ins.binary_op == BinaryOp.BitAnd);
+                v = is (is_and) : (raw span(raw min64(a.lo, b.lo), raw min64(a.hi, b.hi))) : (raw span(raw max64(a.lo, b.lo), raw max64(a.hi, b.hi)));
+            }
+            else { v = raw integer_range(ins.binary_op, sk, a, b); }
+        }
+        drop define(r, ir, x, k, v, (sk == ScalarKind.F32) && (!is_compare));
+        k = k +% 1i64;
+    }
+    pass NIL;
+};
+
+func:run_cast = NIL(RangeRun->:r, NpkShaderIR->:ir, IrInstId:x, IrInst:ins, DiagList->:diags) never fails {
+    ScalarKind:from = ir.types.types[ir.insts[ins.op0.id => int64].ty.id => int64].scalar;
+    ScalarKind:to = ir.types.types[ins.ty.id => int64].scalar;
+    int64:n = raw n_words(r, ins.ty);
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) {
+        Span64:a = raw cell(r, ins.op0, k);
+        Span64:v = a;
+        if (from == to) { v = a; }
+        else if (to == ScalarKind.Bool) { v = raw compare(BinaryOp.Ne, a, raw span(0i64, 0i64), false); }
+        else if (from == ScalarKind.Bool) { v = is (to == ScalarKind.F32) : (raw span(a.lo *% Q_ONE, a.hi *% Q_ONE)) : a; }
+        else if (to == ScalarKind.F32) { v = raw span(a.lo *% Q_ONE, a.hi *% Q_ONE); }
+        else if (from == ScalarKind.F32) {
+            Span64:e = raw exact(r, ir, a, diags);
+            v = raw span(raw whole_part(e.lo), raw whole_part(e.hi));
+            if ((to == ScalarKind.U32) && (v.lo < 0i64)) { v = raw span(0i64, raw max64(v.hi, 0i64)); }
+        }
+        else { v = raw wrapped(a.lo, a.hi, to); }      // between i32 and u32
+        drop define(r, ir, x, k, v, to == ScalarKind.F32);
+        k = k +% 1i64;
+    }
+    pass NIL;
+};
+
+func:run_builtin = NIL(RangeRun->:r, NpkShaderIR->:ir, IrInstId:x, IrInst:ins, DiagList->:diags) never fails {
+    int64:es = ins.extra_start => int64;
+    int64:ec = ins.extra_count => int64;
+    if (ec < 1i64) { pass NIL; }
+    IrInstId:a = ir.arg_vals[es];
+    IrInstId:b = is (ec > 1i64) : ir.arg_vals[es +% 1i64] : a;
+    IrInstId:c = is (ec > 2i64) : ir.arg_vals[es +% 2i64] : a;
+    ScalarKind:sk = ir.types.types[ir.insts[a.id => int64].ty.id => int64].scalar;
+    BuiltinFunc:bf = ins.builtin_fn;
+    int64:na = raw operand_words(r, ir, a);
+    bool:same = raw same_value(ir, a, b);
+
+    if ((bf == BuiltinFunc.All) || (bf == BuiltinFunc.Any)) {
+        Span64:v = raw cell(r, a, 0i64);
+        int64:k = 1i64;
+        while (k < na) decreases (na - k) {
+            Span64:e = raw cell(r, a, k);
+            v = is (bf == BuiltinFunc.All) : (raw span(raw min64(v.lo, e.lo), raw min64(v.hi, e.hi))) : (raw span(raw max64(v.lo, e.lo), raw max64(v.hi, e.hi)));
+            k = k +% 1i64;
+        }
+        drop define(r, ir, x, 0i64, v, false);
+        pass NIL;
+    }
+    if (bf == BuiltinFunc.Dot) {
+        Span64:v = raw span(0i64, 0i64);
+        int64:k = 0i64;
+        while (k < na) decreases (na - k) {
+            v = raw add_product(r, ir, v, raw cell(r, a, k), raw cell(r, b, k), same, diags);
+            k = k +% 1i64;
+        }
+        drop define(r, ir, x, 0i64, v, true);
+        pass NIL;
+    }
+    if ((bf == BuiltinFunc.Length) || (bf == BuiltinFunc.Distance)) {
+        List<Span64>:parts = raw list_init::<Span64>(4i64);
+        int64:k = 0i64;
+        while (k < na) decreases (na - k) {
+            Span64:p = raw cell(r, a, k);
+            if (bf == BuiltinFunc.Distance) {
+                p = raw run_operator(r, ir, BinaryOp.Sub, p, raw cell(r, b, k), same, diags);
+                if (raw span_out_of_range(p)) { p.from = x.id; }
+            }
+            drop list_push(@parts, p);
+            k = k +% 1i64;
+        }
+        drop define(r, ir, x, 0i64, raw length_of(r, ir, @parts, diags), true);
+        pass NIL;
+    }
+    int64:n = raw n_words(r, ins.ty);
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) {
+        Span64:pa = raw lane(r, ir, a, k);
+        Span64:pb = raw lane(r, ir, b, k);
+        Span64:pc = raw lane(r, ir, c, k);
+        Span64:v = pa;
+        if (sk == ScalarKind.F32) { v = raw run_f32_builtin(r, ir, bf, pa, pb, pc, diags); }
+        else                      { v = raw integer_builtin_range(bf, sk, pa, pb, pc); }
+        drop define(r, ir, x, k, v, sk == ScalarKind.F32);
+        k = k +% 1i64;
+    }
+    pass NIL;
+};
+
+// Moves `n` words as they are, so that a value outside the range keeps its origin.
+func:copy_cells = NIL(RangeRun->:r, int64:to, int64:from, int64:n) never fails {
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) {
+        Span64:s = r.cells[from +% k];
+        r.cells[to +% k] = s;
+        k = k +% 1i64;
+    }
+    pass NIL;
+};
+
+func:run_elem_store = NIL(RangeRun->:r, NpkShaderIR->:ir, IrInst:ins) {
+    // The words the steps can lead to: a first word, and for each dynamic step a distance and a count.
+    ShaderTypeId:cur = ir.locals[ins.imm_i32 => int64].ty;
+    int64:base = r.local_at[ins.imm_i32 => int64];
+    int64:n = raw operand_words(r, ir, ins.op0);
+    List<int64>:places = raw list_init::<int64>(8i64);
+    drop list_push(@places, base);
+    int64:s = 0i64;
+    while (s < (ins.extra_count => int64)) decreases ((ins.extra_count => int64) - s) {
+        IrIndexStep:st = ir.index_steps[(ins.extra_start => int64) +% s];
+        ShaderType:t = ir.types.types[cur.id => int64];
+        ShaderTypeId:next = relay step_type(ir, t, st.const_idx => int64);
+        int64:w = raw n_words(r, next);
+        int64:first = 0i64;
+        int64:last = 0i64;
+        if (st.is_const) {
+            first = st.const_idx => int64;
+            last = first;
+        } else {
+            int64:len = (raw n_words(r, cur)) / (raw max64(w, 1i64));
+            Span64:i = raw cell(r, st.dyn_idx, 0i64);
+            first = raw min64(raw max64(i.lo, 0i64), len -% 1i64);
+            last = raw max64(raw min64(i.hi, len -% 1i64), first);
+        }
+        int64:have = places.count;
+        int64:p = 0i64;
+        while (p < have) decreases (have - p) {
+            int64:from = places[p];
+            if (t.kind == ShaderTypeKind.Struct) {
+                places[p] = from +% (raw member_word(ir, @r.words, t, first));
+            } else {
+                places[p] = from +% (first *% w);
+                int64:e = first +% 1i64;
+                while (e <= last) decreases (last +% 1i64 - e) {
+                    drop list_push(@places, from +% (e *% w));
+                    e = e +% 1i64;
+                }
+            }
+            p = p +% 1i64;
+        }
+        cur = next;
+        s = s +% 1i64;
+    }
+    int64:p = 0i64;
+    while (p < places.count) decreases (places.count - p) {
+        int64:k = 0i64;
+        while (k < n) decreases (n - k) {
+            Span64:v = raw cell(r, ins.op0, k);
+            if (places.count > 1i64) { v = raw join(v, r.cells[places[p] +% k]); }
+            r.cells[places[p] +% k] = v;
+            k = k +% 1i64;
+        }
+        p = p +% 1i64;
+    }
+    pass NIL;
+};
+
+// Runs one instruction other than a call.
+func:run_inst = NIL(RangeRun->:r, NpkShaderIR->:ir, IrInstId:x, DiagList->:diags) {
+    IrInst:ins = ir.insts[x.id => int64];
+    int64:n = raw n_words(r, ins.ty);
+    int64:at = r.inst_at[x.id => int64];
+    bool:is_f32 = (ir.types.types[ins.ty.id => int64].scalar == ScalarKind.F32);
+    pick (ins.op) {
+        (IrOp.ConstBool) { drop define(r, ir, x, 0i64, raw span(ins.imm_i32 => int64, ins.imm_i32 => int64), false); },
+        (IrOp.ConstI32)  { drop define(r, ir, x, 0i64, raw span(ins.imm_i32 => int64, ins.imm_i32 => int64), false); },
+        (IrOp.ConstU32)  { drop define(r, ir, x, 0i64, raw span(ins.imm_u32 => int64, ins.imm_u32 => int64), false); },
+        (IrOp.ConstF32)  { drop define(r, ir, x, 0i64, raw span_of_f32_bits(ins.imm_u32), true); },
+        (IrOp.ConstZero) {
+            int64:k = 0i64;
+            while (k < n) decreases (n - k) { r.cells[at +% k] = raw span(0i64, 0i64); k = k +% 1i64; }
+        },
+        (IrOp.Param) {
+            IrFunc:f = ir.funcs[ir.blocks[ins.parent_block.id => int64].parent_func.id => int64];
+            drop copy_cells(r, at, r.param_at[(f.param_start => int64) +% (ins.imm_i32 => int64)], n);
+        },
+        (IrOp.LocalLoad)  { drop copy_cells(r, at, r.local_at[ins.imm_i32 => int64], n); },
+        (IrOp.LocalStore) { drop copy_cells(r, r.local_at[ins.imm_i32 => int64], r.inst_at[ins.op0.id => int64], raw operand_words(r, ir, ins.op0)); },
+        (IrOp.LocalElemStore) { relay run_elem_store(r, ir, ins); },
+        (IrOp.FieldExtract) {
+            ShaderType:st = ir.types.types[ir.insts[ins.op0.id => int64].ty.id => int64];
+            drop copy_cells(r, at, r.inst_at[ins.op0.id => int64] +% (raw member_word(ir, @r.words, st, ins.imm_i32 => int64)), n);
+        },
+        (IrOp.ElemExtractConst) { drop copy_cells(r, at, r.inst_at[ins.op0.id => int64] +% ((ins.imm_i32 => int64) *% n), n); },
+        (IrOp.ElemExtract) {
+            int64:len = (raw operand_words(r, ir, ins.op0)) / (raw max64(n, 1i64));
+            Span64:i = raw cell(r, ins.op1, 0i64);
+            int64:first = raw min64(raw max64(i.lo, 0i64), len -% 1i64);
+            int64:last = raw max64(raw min64(i.hi, len -% 1i64), first);
+            int64:k = 0i64;
+            while (k < n) decreases (n - k) {
+                Span64:v = raw cell(r, ins.op0, (first *% n) +% k);
+                int64:e = first +% 1i64;
+                while (e <= last) decreases (last +% 1i64 - e) {
+                    v = raw join(v, raw cell(r, ins.op0, (e *% n) +% k));
+                    e = e +% 1i64;
+                }
+                r.cells[at +% k] = v;
+                k = k +% 1i64;
+            }
+        },
+        (IrOp.Swizzle) {
+            int64:k = 0i64;
+            while (k < n) decreases (n - k) {
+                Span64:v = raw cell(r, ins.op0, ((ins.imm_u32 >> ((k * 2i64) =>! uint32)) & 3u32) => int64);
+                r.cells[at +% k] = v;
+                k = k +% 1i64;
+            }
+        },
+        (IrOp.VectorInsert) {
+            drop copy_cells(r, at, r.inst_at[ins.op0.id => int64], n);
+            Span64:v = raw cell(r, ins.op1, 0i64);
+            r.cells[at +% (ins.imm_i32 => int64)] = v;
+        },
+        (IrOp.Construct) {
+            int64:to = at;
+            int64:k = 0i64;
+            while (k < (ins.extra_count => int64)) decreases ((ins.extra_count => int64) - k) {
+                IrInstId:a = ir.arg_vals[(ins.extra_start => int64) +% k];
+                int64:w = raw operand_words(r, ir, a);
+                drop copy_cells(r, to, r.inst_at[a.id => int64], w);
+                to = to +% w;
+                k = k +% 1i64;
+            }
+            while ((to < (at +% n)) && (to > at)) decreases ((at +% n) - to) {       // one scalar for every component
+                Span64:v = r.cells[at];
+                r.cells[to] = v;
+                to = to +% 1i64;
+            }
+        },
+        (IrOp.Unary) {
+            ScalarKind:sk = ir.types.types[ins.ty.id => int64].scalar;
+            int64:k = 0i64;
+            while (k < n) decreases (n - k) {
+                Span64:a = raw cell(r, ins.op0, k);
+                Span64:v = a;
+                if (ins.unary_op == UnaryOp.Not)        { v = raw span(1i64 -% a.hi, 1i64 -% a.lo); }
+                else if (ins.unary_op == UnaryOp.BitNot) { v = is (sk == ScalarKind.U32) : (raw span(U_MAX -% a.hi, U_MAX -% a.lo)) : (raw span(-1i64 -% a.hi, -1i64 -% a.lo)); }
+                else if (sk == ScalarKind.F32)          { v = raw keep_from(raw span(0i64 -% a.hi, 0i64 -% a.lo), a.from); }
+                else                                    { v = raw wrapped(0i64 -% a.hi, 0i64 -% a.lo, sk); }
+                drop define(r, ir, x, k, v, is_f32);
+                k = k +% 1i64;
+            }
+        },
+        (IrOp.Binary) { drop run_binary(r, ir, x, ins, diags); },
+        (IrOp.Cast)   { drop run_cast(r, ir, x, ins, diags); },
+        (IrOp.Select) {
+            int64:k = 0i64;
+            while (k < n) decreases (n - k) {
+                Span64:c = raw lane(r, ir, ins.op0, k);
+                Span64:v = raw cell(r, ins.op1, k);
+                if (c.lo == 1i64)      { v = raw cell(r, ins.op2, k); }
+                else if (c.hi != 0i64) { v = raw join(v, raw cell(r, ins.op2, k)); }
+                r.cells[at +% k] = v;
+                k = k +% 1i64;
+            }
+        },
+        (IrOp.BuiltinCall) { drop run_builtin(r, ir, x, ins, diags); },
+        (*) { fail EShdUnsupported; }
+    }
+    pass NIL;
+};
+
+// --- Running Functions -----------------------------------------------------
+
+func:plan_function = NIL(RangeRun->:r, NpkShaderIR->:ir, int64:fi) {
+    if (r.order_at[fi] >= 0i64) { pass NIL; }
+    int64:b0 = ir.funcs[fi].block_start => int64;
+    BlockPlan:bp = relay plan_blocks(ir, ir.funcs[fi]);
+    r.order_at[fi] = r.order.count;
+    r.order_n[fi] = bp.order.count;
+    int64:i = 0i64;
+    while (i < bp.order.count) decreases (bp.order.count - i) {
+        int64:b = b0 +% (bp.order[i] => int64);
+        drop list_push(@r.order, b =>! int32);
+        r.pos[b] = i;
+        i = i +% 1i64;
+    }
+    pass NIL;
+};
+
+// First cell and number of cells of the variables of function `fi`.
+func:first_local_cell = int64(RangeRun->:r, NpkShaderIR->:ir, int64:fi) never fails {
+    IrFunc:f = ir.funcs[fi];
+    pass is (f.local_count > 0i32) : r.local_at[f.local_start => int64] : 0i64;
+};
+
+func:local_cells = int64(RangeRun->:r, NpkShaderIR->:ir, int64:fi) never fails {
+    IrFunc:f = ir.funcs[fi];
+    if (f.local_count <= 0i32) { pass 0i64; }
+    int64:last = (f.local_start => int64) +% (f.local_count => int64) -% 1i64;
+    pass r.local_at[last] +% (raw n_words(r, ir.locals[last].ty)) -% r.local_at[f.local_start => int64];
+};
+
+func:spend = NIL(RangeRun->:r, int64:n) never fails {
+    r.fuel = is (r.fuel > n) : (r.fuel -% n) : 0i64;
+    pass NIL;
+};
+
+// Sends the pixels of the running block on to block `b`, with the variables as they are now.
+func:go_to = NIL(RangeRun->:r, NpkShaderIR->:ir, int64:fi, int64:b) never fails {
+    int64:from = raw first_local_cell(r, ir, fi);
+    int64:n = raw local_cells(r, ir, fi);
+    drop spend(r, n / 8i64);
+    int64:st = r.arrives[b];
+    int64:k = 0i64;
+    if (st >= 0i64) {
+        int64:at = r.states[st].at;
+        while (k < n) decreases (n - k) {
+            Span64:v = raw join(r.saved[at +% k], r.cells[from +% k]);
+            r.saved[at +% k] = v;
+            k = k +% 1i64;
+        }
+        pass NIL;
+    }
+    st = 0i64;
+    while ((st < r.states.count) && (r.states[st].used || (r.states[st].func_idx != (fi =>! int32)))) decreases (r.states.count - st) { st = st +% 1i64; }
+    if (st == r.states.count) {
+        if ((r.saved.count +% n) > RANGE_MAX_CELLS) { r.fuel = 0i64; pass NIL; }
+        drop list_push(@r.states, SavedState{ func_idx: fi =>! int32, used: false, at: r.saved.count });
+        while (k < n) decreases (n - k) { drop list_push(@r.saved, raw span(0i64, 0i64)); k = k +% 1i64; }
+    }
+    r.states[st].used = true;
+    r.arrives[b] = st;
+    int64:at = r.states[st].at;
+    k = 0i64;
+    while (k < n) decreases (n - k) {
+        Span64:v = r.cells[from +% k];
+        r.saved[at +% k] = v;
+        k = k +% 1i64;
+    }
+    pass NIL;
+};
+
+// Takes the pixels that arrived at block `b`. False when there are none.
+func:arrive = bool(RangeRun->:r, NpkShaderIR->:ir, int64:fi, int64:b) never fails {
+    int64:st = r.arrives[b];
+    if (st < 0i64) { pass false; }
+    int64:to = raw first_local_cell(r, ir, fi);
+    int64:n = raw local_cells(r, ir, fi);
+    int64:at = r.states[st].at;
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) {
+        Span64:v = r.saved[at +% k];
+        r.cells[to +% k] = v;
+        k = k +% 1i64;
+    }
+    r.states[st].used = false;
+    r.arrives[b] = -1i64;
+    pass true;
+};
+
+func:enter = NIL(RangeRun->:r, NpkShaderIR->:ir, int64:fi, IrInstId:caller) {
+    relay plan_function(r, ir, fi);
+    r.result_set[fi] = false;
+    drop go_to(r, ir, fi, ir.funcs[fi].block_start => int64);
+    drop list_push(@r.frames, RunFrame{
+        func_idx: fi =>! int32, at: 0i64, next: NO_IR_INST, in_block: false, caller: caller, loop_base: r.loops.count
+    });
+    pass NIL;
+};
+
+func:finish_block = NIL(RangeRun->:r, NpkShaderIR->:ir, IrBlock:blk, int64:fi) never fails {
+    int64:n = raw successor_count(blk);
+    bool:matched = false;                          // a decided selector goes to one case
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) {
+        bool:possible = true;
+        if (blk.term_kind == IrTermKind.TermCondBranch) {
+            Span64:c = raw cell(r, blk.term_val, 0i64);
+            possible = is (k == 0i64) : (c.hi != 0i64) : (c.lo == 0i64);
+        }
+        if ((blk.term_kind == IrTermKind.TermSwitch) && (k > 0i64)) {
+            Span64:s = raw cell(r, blk.term_val, 0i64);
+            int64:v = ir.switch_cases[(blk.case_start => int64) +% k -% 1i64].val_bits => int64;
+            if ((ir.types.types[ir.insts[blk.term_val.id => int64].ty.id => int64].scalar == ScalarKind.U32) && (v < 0i64)) { v = v +% (U_MAX +% 1i64); }
+            possible = (v >= s.lo) && (v <= s.hi);
+            if (possible && (s.lo == s.hi)) { matched = true; }
+        }
+        // The default case, the first successor of a `switch`, comes last.
+        if (possible && ((blk.term_kind != IrTermKind.TermSwitch) || (k > 0i64))) { drop go_to(r, ir, fi, (raw successor(ir, blk, k)).id => int64); }
+        k = k +% 1i64;
+    }
+    if ((blk.term_kind == IrTermKind.TermSwitch) && (!matched)) { drop go_to(r, ir, fi, blk.target0.id => int64); }
+    if ((blk.term_kind == IrTermKind.TermReturn) && (blk.term_val.id >= 0i32)) {
+        int64:w = raw n_words(r, ir.funcs[fi].ret_type);
+        k = 0i64;
+        while (k < w) decreases (w - k) {
+            Span64:v = raw cell(r, blk.term_val, k);
+            if (r.result_set[fi]) { v = raw join(v, r.cells[r.result_at[fi] +% k]); }
+            r.cells[r.result_at[fi] +% k] = v;
+            k = k +% 1i64;
+        }
+        r.result_set[fi] = true;
+    }
+    pass NIL;
+};
+
+// Moves the innermost function to its next block, or back to its caller.
+func:next_block = NIL(RangeRun->:r, NpkShaderIR->:ir) never fails {
+    int64:top = r.frames.count -% 1i64;
+    RunFrame:fr = r.frames[top];
+    int64:fi = fr.func_idx => int64;
+    int64:base = r.order_at[fi];
+    if (r.loops.count > fr.loop_base) {
+        LoopRun:lp = r.loops[r.loops.count -% 1i64];
+        if (lp.end_at == fr.at) {                      // the end of a trip
+            if ((r.arrives[lp.header] >= 0i64) && (lp.left > 0i64)) {
+                r.loops[r.loops.count -% 1i64].left = lp.left -% 1i64;
+                discard(raw arrive(r, ir, fi, lp.header));
+                r.frames[top].at = lp.from_at;
+                r.frames[top].next = ir.blocks[lp.header].inst_head;
+                r.frames[top].in_block = true;
+            } else {
+                discard(raw arrive(r, ir, fi, lp.header));
+                discard(raw list_pop(@r.loops));
+            }
+            pass NIL;
+        }
+    }
+    if (fr.at >= r.order_n[fi]) {
+        discard(raw list_pop(@r.frames));
+        if (fr.caller.id >= 0i32) {
+            drop copy_cells(r, r.inst_at[fr.caller.id => int64], r.result_at[fi], raw n_words(r, ir.funcs[fi].ret_type));
+        }
+        pass NIL;
+    }
+    int64:b = r.order[base +% fr.at] => int64;
+    IrBlock:blk = ir.blocks[b];
+    if (!(raw arrive(r, ir, fi, b))) { r.frames[top].at = fr.at +% 1i64; pass NIL; }
+    if (blk.term_kind == IrTermKind.TermLoop) {
+        // The kernel generator refuses a loop without a bound.
+        drop list_push(@r.loops, LoopRun{
+            header: b, from_at: fr.at, end_at: r.pos[blk.merge_blk.id => int64], left: is (blk.has_max_trips) : (blk.max_trips => int64) : 0i64
+        });
+    }
+    r.frames[top].next = blk.inst_head;
+    r.frames[top].in_block = true;
+    pass NIL;
+};
+
+// Runs entry point `e`. False when the shader is too large to finish.
+func:run_entry = bool(RangeRun->:r, NpkShaderIR->:ir, int64:e, DiagList->:diags) {
+    r.fuel = RANGE_MAX_STEPS;
+    relay enter(r, ir, ir.entries[e].func_id.id => int64, NO_IR_INST);
+    while ((r.frames.count > 0i64) && (r.fuel > 0i64)) decreases r.fuel {
+        drop spend(r, 1i64);
+        int64:top = r.frames.count -% 1i64;
+        RunFrame:fr = r.frames[top];
+        if (!fr.in_block) { drop next_block(r, ir); continue; }
+        int64:fi = fr.func_idx => int64;
+        if (fr.next.id < 0i32) {
+            drop finish_block(r, ir, ir.blocks[r.order[r.order_at[fi] +% fr.at] => int64], fi);
+            r.frames[top].in_block = false;
+            r.frames[top].at = fr.at +% 1i64;
+            continue;
+        }
+        IrInst:ins = ir.insts[fr.next.id => int64];
+        r.frames[top].next = ins.next_inst;
+        if (ins.op != IrOp.Call) {
+            relay run_inst(r, ir, fr.next, diags);
+            drop spend(r, (raw n_words(r, ins.ty)) / 8i64);
+            continue;
+        }
+        IrFunc:callee = ir.funcs[ins.imm_i32 => int64];
+        int64:k = 0i64;
+        while (k < (ins.extra_count => int64)) decreases ((ins.extra_count => int64) - k) {
+            IrInstId:a = ir.arg_vals[(ins.extra_start => int64) +% k];
+            drop copy_cells(r, r.param_at[(callee.param_start => int64) +% k], r.inst_at[a.id => int64], raw operand_words(r, ir, a));
+            k = k +% 1i64;
+        }
+        relay enter(r, ir, ins.imm_i32 => int64, fr.next);
+    }
+    bool:finished = (r.frames.count == 0i64);
+    drop list_clear(@r.frames);
+    drop list_clear(@r.loops);
+    pass finished;
+};
+
+// The ranges `params` starts with, word by word.
+func:set_param_ranges = NIL(RangeRun->:r, NpkShaderIR->:ir, int64:at, ShaderTypeId:root) never fails {
+    List<int32>:todo = raw list_init::<int32>(8i64);           // struct types and their first words
+    List<int64>:places = raw list_init::<int64>(8i64);
+    drop list_push(@todo, root.id);
+    drop list_push(@places, at);
+    int64:fuel = RANGE_MAX_CELLS;
+    while ((todo.count > 0i64) && (fuel > 0i64)) decreases fuel {
+        fuel = fuel -% 1i64;
+        int32:ty = raw list_pop(@todo);
+        int64:to = raw list_pop(@places);
+        ShaderType:t = ir.types.types[ty => int64];
+        if (t.kind != ShaderTypeKind.Struct) { continue; }
+        StructTypeMeta:sm = ir.types.structs[t.struct_idx => int64];
+        int64:k = 0i64;
+        while (k < (sm.field_count => int64)) decreases ((sm.field_count => int64) - k) {
+            StructFieldMeta:m = ir.types.fields[(sm.field_start => int64) +% k];
+            ShaderTypeId:base = m.ty;
+            int64:hops = ir.types.types.count;
+            while ((ir.types.types[base.id => int64].kind == ShaderTypeKind.FixedArray) && (hops > 0i64)) decreases hops {
+                hops = hops -% 1i64;
+                base = ir.types.types[base.id => int64].elem_type;
+            }
+            ShaderType:bt = ir.types.types[base.id => int64];
+            int64:n = raw n_words(r, m.ty);
+            if (bt.kind == ShaderTypeKind.Struct) {
+                int64:w = raw max64(raw n_words(r, base), 1i64);
+                int64:j = 0i64;
+                while (j < n) decreases (n - j) {
+                    drop list_push(@todo, base.id);
+                    drop list_push(@places, to +% j);
+                    j = j +% w;
+                }
+            } else {
+                Span64:s = raw whole_type(bt.scalar);
+                if (m.has_range) {
+                    Span64:g = s;
+                    if (bt.scalar == ScalarKind.F32) { g = raw span((raw span_of_f32_bits(m.range_lo_bits)).lo, (raw span_of_f32_bits(m.range_hi_bits)).hi); }
+                    else { g = raw span(raw int_from_f32_bits(m.range_lo_bits, true), raw int_from_f32_bits(m.range_hi_bits, false)); }
+                    s = raw span(raw max64(g.lo, s.lo), raw min64(g.hi, s.hi));
+                }
+                int64:j = 0i64;
+                while (j < n) decreases (n - j) { r.cells[to +% j] = s; j = j +% 1i64; }
+            }
+            to = to +% n;
+            k = k +% 1i64;
+        }
+    }
+    pass NIL;
+};
+
+// --- Public Entry Point ----------------------------------------------------
+
+// Reports every operation of the `@gui_fragment` entry points of `ir` whose value can leave the `Q16.16`
+// range where it matters: a `WShdCpuRange` warning each, or with `deny` an `EShdCpuRange` error and failure.
+// A shader too large to analyze is reported as such. `ir` is what the kernel is generated from.
+pub func:check_cpu_range = CpuRangeReport(NpkShaderIR->:ir, bool:deny, DiagList->:diags) {
+    int64:n_inst = ir.insts.count;
+    RangeRun:r = RangeRun{
+        words: raw type_word_counts(ir, RANGE_MAX_CELLS), cells: raw list_init::<Span64>(1024i64),
+        inst_at: raw list_init::<int64>(n_inst +% 1i64), local_at: raw list_init::<int64>(ir.locals.count +% 1i64),
+        param_at: raw list_init::<int64>(ir.params.count +% 1i64), result_at: raw list_init::<int64>(ir.funcs.count +% 1i64),
+        result_set: raw flags(ir.funcs.count),
+        order_at: raw zeros(ir.funcs.count, -1i64), order_n: raw zeros(ir.funcs.count, 0i64), order: raw list_init::<int32>(64i64),
+        pos: raw zeros(ir.blocks.count, -1i64), arrives: raw zeros(ir.blocks.count, -1i64),
+        states: raw list_init::<SavedState>(16i64), saved: raw list_init::<Span64>(256i64),
+        frames: raw list_init::<RunFrame>(16i64), loops: raw list_init::<LoopRun>(8i64), fuel: 0i64,
+        reported: raw flags(n_inst), reports: 0i32, deny: deny
+    };
+    // Cells: instructions, locals, parameters, results.
+    int64:total = 0i64;
+    int64:i = 0i64;
+    while (i < n_inst) decreases (n_inst - i) {
+        drop list_push(@r.inst_at, total);
+        if (ir.insts[i].alive) { total = total +% (raw n_words(@r, ir.insts[i].ty)); }
+        i = i +% 1i64;
+    }
+    i = 0i64;
+    while (i < ir.locals.count) decreases (ir.locals.count - i) {
+        drop list_push(@r.local_at, total);
+        total = total +% (raw n_words(@r, ir.locals[i].ty));
+        i = i +% 1i64;
+    }
+    i = 0i64;
+    while (i < ir.params.count) decreases (ir.params.count - i) {
+        drop list_push(@r.param_at, total);
+        total = total +% (raw n_words(@r, ir.params[i].ty));
+        i = i +% 1i64;
+    }
+    i = 0i64;
+    while (i < ir.funcs.count) decreases (ir.funcs.count - i) {
+        drop list_push(@r.result_at, total);
+        total = total +% (raw n_words(@r, ir.funcs[i].ret_type));
+        i = i +% 1i64;
+    }
+
+    bool:complete = (total <= RANGE_MAX_CELLS);
+    if (complete) {
+        while (r.cells.count < total) decreases (total - r.cells.count) { drop list_push(@r.cells, raw span(0i64, 0i64)); }
+    }
+    int64:e = 0i64;
+    while (e < ir.entries.count) decreases (ir.entries.count - e) {
+        IrEntryPoint:ep = ir.entries[e];
+        if (ep.stage == ShaderStage.GuiFragment) {
+            if (complete) {
+                int64:ps = ir.funcs[ep.func_id.id => int64].param_start => int64;
+                r.cells[r.param_at[ps]] = raw span(0i64, Q_ONE);
+                r.cells[r.param_at[ps] +% 1i64] = raw span(0i64, Q_ONE);
+                r.cells[r.param_at[ps +% 1i64]] = raw span(Q_ONE, 536870912i64);
+                r.cells[r.param_at[ps +% 1i64] +% 1i64] = raw span(Q_ONE, 536870912i64);
+                r.cells[r.param_at[ps +% 2i64]] = raw span(0i64, 268435456i64);
+                if (ep.gui_params_global.id >= 0i32) { drop set_param_ranges(@r, ir, r.param_at[ps +% 3i64], ir.params[ps +% 3i64].ty); }
+                bool:finished = relay run_entry(@r, ir, e, diags);
+                if (!finished) { complete = false; }
+            }
+            if (!complete) {
+                r.reports = r.reports +% 1i32;
+                drop diag_push(diags, is (deny) : DiagSeverity.Error : DiagSeverity.Warning, is (deny) : DiagCode.EShdCpuRange : DiagCode.WShdCpuRange,
+                    ep.span, "shader is too large to check its values against the CPU kernel's Q16.16 range");
+                break;
+            }
+        }
+        e = e +% 1i64;
+    }
+    if (deny && (r.reports > 0i32)) { fail EShdCpuRange; }
+    pass CpuRangeReport{ reports: r.reports, complete: complete };
+};
