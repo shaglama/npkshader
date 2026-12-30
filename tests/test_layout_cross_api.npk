@@ -1,0 +1,197 @@
+// WP-SHD-21, Tier 0 half (AT-SHD-11, AT-SHD-16): offsets, strides and sizes of struct members under the three layout
+// rules, against tables written by hand from the Vulkan specification ("Offset and Stride Assignment").
+//
+//   test_layout_cross_api                       the tables
+//   test_layout_cross_api OUT FILE.npksl...     for each file: OUT/<name>.txt with the same text for its bindings 0 and 1,
+//        one line for each bundle layout, and its host modules OUT/<name>_{scalar,std}_refl.npk
+//
+// tests/wp21_layout/wp21_layout.py runs both. The half that needs a GPU is tests/test_layout_lavapipe_roundtrip.npk,
+// which can be written once `npkvulkan` exists. Exit code 0, or the number of the case that failed.
+mod:test_layout_cross_api;
+
+use "../src/api_cli/compiler_driver.npk".*;
+use "../src/sema_safety/layout_solver.npk".{ModuleLayoutPlan, StructLayoutPlan, FieldLayout};
+use "../src/backends/text_out.npk".{put, put_int, to_text};
+
+// A struct as text: the offset of every member, with `/` and the stride if it is an array, `|` and the stride of the columns
+// if it is a matrix; then `=` and the size, or `...` if the last array has no length.
+func:show_struct = NIL(List<uint8>->:t, ModuleLayoutPlan->:plan, int32:idx) never fails {
+    StructLayoutPlan:s = plan.structs[idx => int64];
+    int64:k = 0i64;
+    while (k < (s.field_count => int64)) decreases ((s.field_count => int64) - k) {
+        FieldLayout:f = plan.fields[(s.field_start => int64) +% k];
+        drop put_int(t, f.offset_bytes);
+        if (f.array_stride > 0i64)  { drop put(t, "/"); drop put_int(t, f.array_stride); }
+        if (f.matrix_stride > 0i64) { drop put(t, "|"); drop put_int(t, f.matrix_stride); }
+        drop put(t, " ");
+        k = k +% 1i64;
+    }
+    if (s.has_runtime_array) { drop put(t, "..."); } else { drop put(t, "="); drop put_int(t, s.size_bytes); }
+    pass NIL;
+};
+
+// The structs of the first bindings of a shader: under `scalar` the first only, since every binding has the same rule.
+func:show = string(string:src, bool:std_rules, int64:how_many) never fails {
+    CompileOptions:o = raw default_compile_options("m");
+    if (std_rules) { o.layout = BundleLayout.Std; }
+    o.targets = 4u32;
+    ShaderSourceSet:set = raw source_set_new();
+    Result<int64>:added = source_set_add(@set, "m", src, o.limits);
+    if (added.is_error) { pass "too long"; }
+    DiagList:diags = raw diag_list_new(8i64);
+    Result<AnalyzedShader>:r = analyze_shader(@set, "m", @o, @diags);
+    if (r.is_error) { pass string_concat("error: ", diags.items[0i64].message); }
+    AnalyzedShader:sh = move(r.value);
+    List<uint8>:t = raw list_init::<uint8>(64i64);
+    int64:g = 0i64;
+    while (g < how_many) decreases (how_many - g) {
+        if (g > 0i64) { drop put(@t, "; "); }
+        drop show_struct(@t, @sh.plan, sh.plan.globals[g].struct_plan_idx);
+        g = g +% 1i64;
+    }
+    pass raw to_text(@t);
+};
+
+struct:Row = { string:before; string:members; string:scalar; string:std430; string:std140; };
+
+// Each struct as a uniform block (`std140` in the bundle layout `std`) and as a storage block (`std430`).
+func:test_tables = int32() never fails {
+    Row[15]:rows = [
+        Row{ before: "", members: "a: f32, b: vec2<f32>, c: f32, d: vec3<f32>, e: f32, f: vec4<f32>, g: f32",
+             scalar: "0 4 12 16 28 32 48 =52", std430: "0 8 16 32 44 48 64 =80", std140: "0 8 16 32 44 48 64 =80" },
+        Row{ before: "", members: "a: vec3<f32>, b: vec2<f32>, c: vec3<u32>, d: i32",
+             scalar: "0 12 20 32 =36", std430: "0 16 32 44 =48", std140: "0 16 32 44 =48" },
+        Row{ before: "", members: "a: mat2x2<f32>, b: f32, c: mat2x3<f32>, d: mat2x4<f32>",
+             scalar: "0|8 16 20|12 44|16 =76", std430: "0|8 16 32|16 64|16 =96", std140: "0|16 32 48|16 80|16 =112" },
+        Row{ before: "", members: "a: f32, b: mat3x2<f32>, c: mat3x3<f32>, d: mat3x4<f32>",
+             scalar: "0 4|8 28|12 64|16 =112", std430: "0 8|8 32|16 80|16 =128", std140: "0 16|16 64|16 112|16 =160" },
+        Row{ before: "", members: "a: mat4x2<f32>, b: f32, c: mat4x3<f32>, d: f32, e: mat4x4<f32>",
+             scalar: "0|8 32 36|12 84 88|16 =152", std430: "0|8 32 48|16 112 128|16 =192", std140: "0|16 64 80|16 144 160|16 =224" },
+        Row{ before: "", members: "a: array<f32, 3>, b: f32, c: array<vec2<f32>, 2>, d: array<vec3<f32>, 2>, e: array<vec4<f32>, 2>",
+             scalar: "0/4 12 16/8 32/12 56/16 =88", std430: "0/4 12 16/8 32/16 64/16 =96", std140: "0/16 48 64/16 96/16 128/16 =160" },
+        Row{ before: "", members: "a: array<mat2x2<f32>, 2>, b: f32, c: array<mat3x3<f32>, 2>",
+             scalar: "0/16 32 36/36 =108", std430: "0/16 32 48/48 =144", std140: "0/32 64 80/48 =176" },
+        Row{ before: "struct In { x: f32, y: vec2<f32>, };\n", members: "a: f32, b: In, c: f32, d: array<In, 2>, e: vec2<f32>",
+             scalar: "0 4 16 20/12 44 =52", std430: "0 8 24 32/16 64 =72", std140: "0 16 32 48/16 80 =96" },
+        Row{ before: "struct One { x: f32, };\n", members: "a: One, b: f32, c: array<One, 3>, d: f32",
+             scalar: "0 4 8/4 20 =24", std430: "0 4 8/4 20 =24", std140: "0 16 32/16 80 =96" },
+        Row{ before: "struct Three { v: vec3<f32>, };\n", members: "a: Three, b: f32", scalar: "0 12 =16", std430: "0 16 =32", std140: "0 16 =32" },
+        Row{ before: "", members: "a: bool, b: vec3<bool>, c: bool, d: array<bool, 2>",
+             scalar: "0 4 16 20/4 =28", std430: "0 16 28 32/4 =48", std140: "0 16 28 32/16 =64" },
+        Row{ before: "", members: "a: array<array<f32, 3>, 2>, b: array<array<vec3<f32>, 2>, 2>, c: f32",
+             scalar: "0/12 24/24 72 =76", std430: "0/12 32/32 96 =112", std140: "0/48 96/32 160 =176" },
+        // An array without a length is for storage blocks only.
+        Row{ before: "", members: "n: u32, a: array<vec3<f32>>", scalar: "0 4/12 ...", std430: "0 16/16 ...", std140: "" },
+        Row{ before: "struct In { x: f32, y: vec2<f32>, };\n", members: "h: vec3<f32>, n: f32, a: array<In>", scalar: "0 12 16/12 ...", std430: "0 12 16/16 ...", std140: "" },
+        Row{ before: "", members: "m: mat3x3<f32>, n: u32, a: array<f32>", scalar: "0|12 36 40/4 ...", std430: "0|16 48 52/4 ...", std140: "" }
+    ];
+    int64:k = 0i64;
+    while (k < 15i64) decreases (15i64 - k) {
+        bool:open = (rows[k].std140.len == 0i64);
+        string:head = string_concat(rows[k].before, string_concat("struct S { ", string_concat(rows[k].members, ", };\n")));
+        string:tail = is (open) : "@group(0) @binding(0) var<storage, read> s: S;\n@compute @workgroup_size(1) fn cs() { }\n"
+            : "@group(0) @binding(0) var<uniform> u: S;\n@group(0) @binding(1) var<storage, read> s: S;\n@compute @workgroup_size(1) fn cs() { }\n";
+        string:src = string_concat(head, tail);
+        string:std_want = is (open) : string_concat(rows[k].std430, "") : string_concat(rows[k].std140, string_concat("; ", rows[k].std430));
+        if (!(string_equals(raw show(src, false, 1i64), rows[k].scalar)))                             { pass (10i32 +% (k =>! int32)); }
+        if (!(string_equals(raw show(src, true, is (open) : 1i64 : 2i64), std_want)))                  { pass (30i32 +% (k =>! int32)); }
+        k = k +% 1i64;
+    }
+    // Push constants follow `std430` in the bundle layout `std`.
+    string:push = "struct S { a: f32, b: array<f32, 3>, c: mat2x2<f32>, };\n@push_constant var p: S;\n@compute @workgroup_size(1) fn cs() { }\n";
+    if (!(string_equals(raw show(push, false, 1i64), "0 4/4 16|8 =32"))) { pass 50i32; }
+    if (!(string_equals(raw show(push, true, 1i64), "0 4/4 16|8 =32")))  { pass 51i32; }
+    pass 0i32;
+};
+
+func:text_of = string(cstring:s) never fails {
+    pass string_concat(string_from_bytes(s.ptr, s.len), "");
+};
+
+func:stem_of = string(string:path) never fails {
+    fixed uint8[]:b = string_bytes(path);
+    int64:from = 0i64;
+    int64:stop = b.len;
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        if (b[i] == 47u8) { from = i +% 1i64; stop = b.len; }
+        if ((b[i] == 46u8) && (stop == b.len)) { stop = i; }
+        i = i +% 1i64;
+    }
+    if (stop <= from) { pass string_concat("m", ""); }
+    fixed uint8[]:part = b[from...stop];
+    pass string_concat(string_from_bytes(part.ptr, part.len), "");
+};
+
+func:show_files = int32(cstring[]:argv) {
+    string:out = string_concat(raw text_of(argv[1i64]), "/");
+    int64:i = 2i64;
+    while (i < argv.len) decreases (argv.len - i) {
+        string:src = relay read_file(argv[i]);
+        string:name = raw stem_of(raw text_of(argv[i]));
+        string:path = string_concat(out, name);
+        string:text = string_concat(raw show(src, false, 1i64), string_concat("\n", string_concat(raw show(src, true, 2i64), "\n")));
+        relay write_file(relay to_cstring(string_concat(path, ".txt")), text);
+        int32:l = 0i32;
+        while (l < 2i32) decreases (2i32 - l) {
+            string:module = string_concat(name, is (l == 0i32) : "_scalar" : "_std");
+            CompileOptions:o = raw default_compile_options(module);
+            if (l == 1i32) { o.layout = BundleLayout.Std; }
+            o.targets = 4u32;
+            ShaderSourceSet:set = raw source_set_new();
+            discard(relay source_set_add(@set, name, src, o.limits));
+            CompiledShaderBundle:b = raw compile_npksl_to_bundle(@set, name, @o);
+            if (!b.ok) { pass 60i32; }
+            relay write_file(relay to_cstring(string_concat(path, is (l == 0i32) : "_scalar_refl.npk" : "_std_refl.npk")), b.host_module);
+            l = l +% 1i32;
+        }
+        i = i +% 1i64;
+    }
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    int32:r0 = raw test_tables();
+    if (r0 != 0i32) { exit r0; }
+    if (argv.len < 3i64) { exit 0i32; }
+    int32:r1 = show_files(argv) ?! EShdIrInvalid;
+    exit r1;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (EShdType)           { exit 220i32; },
+        (EShdLimit)          { exit 221i32; },
+        (EShdLayout)         { exit 222i32; },
+        (EShdIrInvalid)      { exit 223i32; },
+        (EShdRecursion)      { exit 224i32; },
+        (EShdPurity)         { exit 225i32; },
+        (EShdLoopBound)      { exit 226i32; },
+        (EShdUniformity)     { exit 227i32; },
+        (EShdImport)         { exit 228i32; },
+        (EShdLex)            { exit 229i32; },
+        (EShdParse)          { exit 230i32; },
+        (EShdUnsupported)    { exit 231i32; },
+        (EShdTargetDeferred) { exit 232i32; },
+        (EShdModuleTooLarge) { exit 233i32; },
+        (EShdBundleCorrupt)  { exit 235i32; },
+        (EShdCpuRange)       { exit 234i32; },
+        (CastRange)          { exit 90i32; },
+        (*)                  { exit 99i32; }
+    }
+    exit 9i32;
+};

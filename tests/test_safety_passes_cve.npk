@@ -1,0 +1,256 @@
+// WP-SHD-20, Tier 0 half (AT-SHD-07, AT-SHD-08, AT-SHD-22): what the compiler must refuse so that no shader can hang a
+// GPU, leave values undefined or overrun a table, each next to the largest or plainest program that is still fine.
+// Everything goes through the driver, as an application or `npkshaderc` would send it.
+//
+// Exit code 0, or the number of the case below that failed. The half that needs a GPU is
+// tests/test_safety_lavapipe.npk, which can be written once `npkvulkan` exists.
+mod:test_safety_passes_cve;
+
+use "../src/api_cli/compiler_driver.npk".*;
+use "../src/backends/text_out.npk".{put, put_int, to_text};
+
+// Compiles `src`: "" if it does, else the code of the first error, ": " and its message.
+func:verdict = string(string:src, int64:push_cap) never fails {
+    CompileOptions:o = raw default_compile_options("m");
+    o.limits.max_push_constant_bytes = push_cap;
+    ShaderSourceSet:set = raw source_set_new();
+    Result<int64>:added = source_set_add(@set, "m", src, o.limits);
+    if (added.is_error) { pass "EShdLex: not taken into the source table"; }
+    CompiledShaderBundle:b = raw compile_npksl_to_bundle(@set, "m", @o);
+    if (b.ok) { pass ""; }
+    pass string_concat(raw diag_code_name(b.diags.items[0i64].code), string_concat(": ", b.diags.items[0i64].message));
+};
+
+func:fine = bool(string:src) never fails { pass ((raw verdict(src, 256i64)).len == 0i64); };
+
+// Refused with this code and a message that has `part` in it.
+func:refused = bool(string:src, string:code, string:part) never fails {
+    string:v = raw verdict(src, 256i64);
+    fixed uint8[]:t = string_bytes(v);
+    fixed uint8[]:c = string_bytes(code);
+    if (t.len <= c.len) { pass false; }
+    int64:i = 0i64;
+    while (i < c.len) decreases (c.len - i) { if (t[i] != c[i]) { pass false; } i = i +% 1i64; }
+    if (t[c.len] != 58u8) { pass false; }
+    fixed uint8[]:p = string_bytes(part);
+    i = 0i64;
+    while ((i +% p.len) <= t.len) decreases (t.len - i) {
+        int64:k = 0i64;
+        while (k < p.len) decreases (p.len - k) { if (t[i +% k] != p[k]) { break; } k = k +% 1i64; }
+        if (k == p.len) { pass true; }
+        i = i +% 1i64;
+    }
+    pass false;
+};
+
+func:join = string(string:a, string:b) never fails { pass string_concat(a, b); };
+
+// `count` times `piece`, in which `#` is the number of the copy, from 0.
+func:repeat = string(string:piece, int64:count) never fails {
+    fixed uint8[]:b = string_bytes(piece);
+    List<uint8>:t = raw list_init::<uint8>(1024i64);
+    int64:k = 0i64;
+    while (k < count) decreases (count - k) {
+        int64:i = 0i64;
+        while (i < b.len) decreases (b.len - i) { if (b[i] == 35u8) { drop put_int(@t, k); } else { drop list_push(@t, b[i]); } i = i +% 1i64; }
+        k = k +% 1i64;
+    }
+    pass raw to_text(@t);
+};
+
+// --- AT-SHD-08: what needs all invocations together --------------------------
+
+func:fragment = string(string:body) never fails {
+    pass raw join("@group(0) @binding(0) var t: texture_2d<f32>;\n@group(0) @binding(1) var s: sampler;\nstruct U { on: u32, n: i32, };\n@group(0) @binding(2) var<uniform> u: U;\nfn slope(x: f32) -> f32 { return dpdx(x); }\n@fragment fn fs(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {\n  var c = vec4<f32>(0.0);\n  ",
+        raw join(body, "\n  return c;\n}\n"));
+};
+
+func:compute = string(string:body) never fails {
+    pass raw join("struct U { on: u32, n: i32, };\n@group(0) @binding(0) var<uniform> u: U;\nstruct B { a: array<f32>, };\n@group(0) @binding(1) var<storage, read_write> b: B;\nfn sync() { workgroupBarrier(); }\n@compute @workgroup_size(8) fn cs(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(global_invocation_id) gid: vec3<u32>) {\n  ",
+        raw join(body, "\n}\n"));
+};
+
+func:test_uniformity = int32() never fails {
+    string:un = "EShdUniformity";
+    if (!(raw fine(raw fragment("if u.on == 1u { c = textureSample(t, s, uv) + vec4<f32>(dpdx(uv.x)); }")))) { pass 1i32; }
+    if (!(raw refused(raw fragment("if uv.x > 0.5 { c.x = dpdx(uv.x); }"), un, ""))) { pass 2i32; }
+    if (!(raw refused(raw fragment("if uv.x > 0.5 { c.x = dpdy(uv.x); }"), un, ""))) { pass 3i32; }
+    if (!(raw refused(raw fragment("if uv.x > 0.5 { c.x = 1.0; } else { c.x = fwidth(uv.x); }"), un, ""))) { pass 4i32; }
+    if (!(raw refused(raw fragment("switch i32(uv.x * 4.0) { case 1: { c = textureSample(t, s, uv); } default: { } }"), un, ""))) { pass 5i32; }
+    if (!(raw refused(raw fragment("for (var i = 0; i < 4; i++) { if f32(i) > uv.x { break; } c += textureSample(t, s, uv); }"), un, ""))) { pass 6i32; }
+    if (!(raw refused(raw fragment("if uv.x > 0.5 { return c; } c = textureSample(t, s, uv);"), un, ""))) { pass 7i32; }
+    if (!(raw refused(raw fragment("if uv.x > 0.5 { c.x = slope(uv.y); }"), un, ""))) { pass 8i32; }
+    if (!(raw fine(raw fragment("c.x = slope(uv.y); if uv.x > 0.5 { c = textureSampleLevel(t, s, uv, 0.0); }")))) { pass 9i32; }
+    if (!(raw fine(raw compute("if u.on == 1u { workgroupBarrier(); } sync();")))) { pass 10i32; }
+    if (!(raw refused(raw compute("if lid.x == 0u { workgroupBarrier(); }"), un, ""))) { pass 11i32; }
+    if (!(raw refused(raw compute("if b.a[gid.x] > 0.0 { sync(); }"), un, ""))) { pass 12i32; }
+    if (!(raw refused(raw compute("for (var i = 0u; i < 8u; i++) { if i == lid.x { continue; } storageBarrier(); }"), un, ""))) { pass 13i32; }
+    pass 0i32;
+};
+
+// --- AT-SHD-07: loops ------------------------------------------------------
+
+func:gui = string(string:body) never fails {
+    pass raw join("@gui_fragment fn g(uv: vec2<f32>, r: vec2<f32>, t: f32) -> vec4<f32> {\n  var c = 0.0;\n  ", raw join(body, "\n  return vec4<f32>(c);\n}\n"));
+};
+
+func:test_loops = int32() never fails {
+    string:lb = "EShdLoopBound";
+    if (!(raw refused(raw compute("while (true) { b.a[0] += 1.0; }"), lb, "")))                                        { pass 20i32; }
+    if (!(raw refused(raw compute("loop { b.a[0] += 1.0; }"), lb, "")))                                              { pass 21i32; }
+    if (!(raw refused(raw compute("while (b.a[0] < 9.0) { b.a[0] += 1.0; }"), lb, "")))                              { pass 22i32; }
+    if (!(raw refused(raw compute("for (var i = 0; i < u.n; i++) { b.a[0] += 1.0; }"), lb, "")))                     { pass 23i32; }
+    if (!(raw refused(raw compute("for (var i = 0; i < 9; i++) { i = 0; }"), lb, "")))                               { pass 24i32; }
+    if (!(raw refused(raw compute("for (var i = 0; i < 9; i += 0) { b.a[0] += 1.0; }"), lb, "")))                    { pass 25i32; }
+    if (!(raw refused(raw compute("for (var i = 0; i < 9; i--) { b.a[0] += 1.0; }"), lb, "")))                       { pass 26i32; }
+    if (!(raw fine(raw compute("@max_trips(64) while (true) { b.a[0] += 1.0; }"))))                                  { pass 27i32; }
+    if (!(raw fine(raw compute("@max_trips(65536) for (var i = 0; i < u.n; i++) { b.a[0] += 1.0; }"))))              { pass 28i32; }
+    if (!(raw refused(raw compute("@max_trips(65537) while (true) { b.a[0] += 1.0; }"), lb, "")))                    { pass 29i32; }
+    // Nests: every iteration of every loop counts, so 4,096 rounds of 4,095 are the 16,777,216 that are allowed, and one
+    // loop more, or one round more, is too much. Also through a call.
+    string:nest = "for (var i = 0; i < 4096; i++) { for (var j = 0; j < 4095; j++) { b.a[j] += 1.0; } }";
+    if (!(raw fine(raw compute(nest))))                                                                              { pass 30i32; }
+    if (!(raw refused(raw compute(raw join(nest, " for (var k = 0; k < 1; k++) { b.a[k] = 0.0; }")), lb, "total")))  { pass 31i32; }
+    if (!(raw refused(raw compute("for (var i = 0; i < 4096; i++) { for (var j = 0; j < 4096; j++) { b.a[j] += 1.0; } }"), lb, "total"))) { pass 36i32; }
+    string:called = "struct B { a: array<f32>, };\n@group(0) @binding(0) var<storage, read_write> b: B;\nfn many() { for (var i = 0; i < 65536; i++) { b.a[i] = 0.0; } }\n@compute @workgroup_size(1) fn cs() { for (var j = 0; j < 257; j++) { many(); } }\n";
+    if (!(raw refused(called, lb, "total"))) { pass 32i32; }
+    // Shaders of the user interface have less: 256 per loop, 1,024 in all.
+    if (!(raw fine(raw gui("for (var i = 0; i < 256; i++) { c += uv.x; }"))))                                        { pass 33i32; }
+    if (!(raw refused(raw gui("for (var i = 0; i < 257; i++) { c += uv.x; }"), lb, "stage loop cap"))) { pass 34i32; }
+    if (!(raw refused(raw gui("for (var i = 0; i < 33; i++) { for (var j = 0; j < 32; j++) { c += uv.x; } }"), lb, "total"))) { pass 35i32; }
+    pass 0i32;
+};
+
+// --- Caps ------------------------------------------------------------------
+
+func:struct_of = string(int64:fields) never fails {
+    pass raw join("struct S { ", raw join(raw repeat("f#: f32, ", fields), "};\n@group(0) @binding(0) var<uniform> u: S;\n@compute @workgroup_size(1) fn cs() { let x = u.f0; }\n"));
+};
+
+func:nested = string(int64:depth) never fails {
+    // S0 { a: f32 }, S1 { a: S0 }, ...
+    List<uint8>:t = raw list_init::<uint8>(256i64);
+    drop put(@t, "struct S0 { a: f32, };\n");
+    int64:k = 1i64;
+    while (k < depth) decreases (depth - k) {
+        drop put(@t, "struct S"); drop put_int(@t, k); drop put(@t, " { a: S"); drop put_int(@t, k -% 1i64); drop put(@t, ", };\n");
+        k = k +% 1i64;
+    }
+    drop put(@t, "@group(0) @binding(0) var<uniform> u: S"); drop put_int(@t, depth -% 1i64);
+    drop put(@t, ";\n@compute @workgroup_size(1) fn cs() { let x = u; }\n");
+    pass raw to_text(@t);
+};
+
+func:pushed = string(int64:vectors, string:rest) never fails {
+    List<uint8>:t = raw list_init::<uint8>(256i64);
+    drop put(@t, "struct P { a: array<vec4<f32>, "); drop put_int(@t, vectors); drop put(@t, ">, "); drop put(@t, rest);
+    drop put(@t, "};\n@push_constant var p: P;\n@compute @workgroup_size(1) fn cs() { let x = p.a[0]; }\n");
+    pass raw to_text(@t);
+};
+
+// f0 calls f1 calls f2 ... : `depth` functions deep below the entry point.
+func:calls = string(int64:depth) never fails {
+    List<uint8>:t = raw list_init::<uint8>(256i64);
+    int64:k = 0i64;
+    while (k < depth) decreases (depth - k) {
+        drop put(@t, "fn f"); drop put_int(@t, k); drop put(@t, "(x: f32) -> f32 { return ");
+        if ((k +% 1i64) < depth) { drop put(@t, "f"); drop put_int(@t, k +% 1i64); drop put(@t, "(x) + 1.0; }\n"); } else { drop put(@t, "x; }\n"); }
+        k = k +% 1i64;
+    }
+    drop put(@t, "@fragment fn fs(@location(0) x: f32) -> @location(0) vec4<f32> { return vec4<f32>(f0(x)); }\n");
+    pass raw to_text(@t);
+};
+
+func:test_caps = int32() never fails {
+    string:cs = "@compute @workgroup_size(1) fn cs() { }\n";
+    string:li = "EShdLimit";
+    // CVE-2026-40393: a struct with more members than the tables behind it were made for.
+    if (!(raw fine(raw struct_of(128i64))))                                         { pass 40i32; }
+    if (!(raw refused(raw struct_of(129i64), li, "max_struct_fields"))) { pass 41i32; }
+    if (!(raw refused(raw struct_of(5000i64), li, "max_struct_fields"))) { pass 42i32; }
+    if (!(raw fine(raw nested(8i64))))                                              { pass 43i32; }
+    if (!(raw refused(raw nested(9i64), "EShdLayout", "nesting > 8"))) { pass 44i32; }
+    if (!(raw refused("struct A { b: array<A, 2>, };\n@compute @workgroup_size(1) fn cs() { }\n", "EShdType", "unknown type name"))) { pass 45i32; }
+    // AT-SHD-22: 256 bytes, 128 under Vulkan 1.3, and how much is too much is said.
+    if (!(raw fine(raw pushed(16i64, ""))))                                         { pass 46i32; }
+    if (!(raw refused(raw pushed(16i64, "b: f32, "), li, "260")))          { pass 47i32; }
+    if ((raw verdict(raw pushed(8i64, ""), 128i64)).len != 0i64)                    { pass 48i32; }
+    if ((raw verdict(raw pushed(8i64, "b: f32, "), 128i64)).len == 0i64)            { pass 49i32; }
+    if (!(raw fine("var<workgroup> a: array<f32, 65536>;\n@compute @workgroup_size(1) fn cs() { a[0] = 1.0; }\n")))  { pass 50i32; }
+    if (!(raw refused("var<workgroup> a: array<f32, 65537>;\n@compute @workgroup_size(1) fn cs() { a[0] = 1.0; }\n", li, "1..65536"))) { pass 51i32; }
+    if (!(raw fine("@compute @workgroup_size(16, 16) fn cs() { }\n")))             { pass 52i32; }
+    if (!(raw refused("@compute @workgroup_size(257) fn cs() { }\n", li, "max_workgroup_invocations"))) { pass 53i32; }
+    if (!(raw refused("@compute @workgroup_size(65536, 65536, 65536) fn cs() { }\n", li, "max_workgroup_invocations"))) { pass 54i32; }
+    if (!(raw refused("fn f(x: f32) -> f32 { return f(x); }\n@compute @workgroup_size(1) fn cs() { }\n", "EShdRecursion", "")))                                     { pass 55i32; }
+    if (!(raw refused("fn f(x: f32) -> f32 { return g(x); }\nfn g(x: f32) -> f32 { return f(x); }\n@compute @workgroup_size(1) fn cs() { }\n", "EShdRecursion", ""))) { pass 56i32; }
+    if (!(raw fine(raw calls(16i64))))                                              { pass 57i32; }
+    if (!(raw refused(raw calls(18i64), "EShdRecursion", "")))                      { pass 58i32; }
+    // Deep and long sources end in a message, not in a stack or a table that is too small.
+    string:one = "@fragment fn fs(@location(0) x: f32) -> @location(0) vec4<f32> { return vec4<f32>(";
+    if (!(raw fine(raw join(one, raw join(raw repeat("(", 30i64), raw join("x", raw join(raw repeat(")", 30i64), "); }\n"))))))) { pass 59i32; }
+    if (!(raw refused(raw join(one, raw join(raw repeat("(", 20000i64), raw join("x", raw join(raw repeat(")", 20000i64), "); }\n")))), li, "max_ast_depth"))) { pass 60i32; }
+    if (!(raw refused(raw join(cs, raw repeat("fn f#() -> f32 { return 1.0 + 2.0 + 3.0 + 4.0 + 5.0 + 6.0 + 7.0 + 8.0 + 9.0; }\n", 9000i64)), li, "node count"))) { pass 61i32; }
+    string:huge = raw join(cs, raw repeat("//xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n", 40000i64));
+    if (!(raw refused(huge, "EShdLex", "source table"))) { pass 62i32; }
+    // What is long or wide but within the caps is looked at to its end.
+    if (!(raw fine(raw join(raw repeat("fn part#(x: f32) -> f32 { return x; }\n", 3000i64), cs))))                 { pass 63i32; }
+    string:wide = raw repeat("f#: f32, ", 127i64);
+    if (!(raw fine(raw join("struct In { a: vec3<f32>, b: f32, };\nstruct S { i: In, ", raw join(wide,
+        "};\n@group(0) @binding(0) var<uniform> u: S;\n@compute @workgroup_size(1) fn cs() { let x = u.i.a; }\n"))))) { pass 64i32; }
+    if (!(raw refused(raw join("struct S { b: bool, ", raw join(wide, "};\n@gui_fragment fn g(uv: vec2<f32>, r: vec2<f32>, t: f32, p: S) -> vec4<f32> { return vec4<f32>(p.f1); }\n")),
+        "EShdLayout", "disallowed type"))) { pass 65i32; }
+    if (!(raw refused(raw join("struct S { a: atomic<u32>, ", raw join(wide, "};\n@group(0) @binding(0) var<uniform> u: S;\n@compute @workgroup_size(1) fn cs() { }\n")),
+        "EShdType", "atomics"))) { pass 66i32; }
+    string:many = "@compute @workgroup_size(1) fn cs() { var x = 0; switch x { case ";
+    if (!(raw fine(raw join(many, raw join(raw repeat("#, ", 300i64), "300: { x = 1; } default: { } } }\n")))))     { pass 67i32; }
+    if (!(raw fine(raw join(cs, raw join("fn wide(", raw join(raw repeat("a#: f32, ", 255i64), ") -> f32 { return a254; }\n")))))) { pass 68i32; }
+    if (!(raw refused(raw join(cs, raw join("fn wide(", raw join(raw repeat("a#: f32, ", 256i64), ") -> f32 { return a254; }\n"))), li, "255 parameters"))) { pass 69i32; }
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    int32:a = raw test_uniformity();
+    if (a != 0i32) { exit a; }
+    int32:b = raw test_loops();
+    if (b != 0i32) { exit b; }
+    int32:c = raw test_caps();
+    exit (is (argv.len > 1000i64) : 1i32 : c);
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (EShdType)           { exit 220i32; },
+        (EShdLimit)          { exit 221i32; },
+        (EShdLayout)         { exit 222i32; },
+        (EShdIrInvalid)      { exit 223i32; },
+        (EShdRecursion)      { exit 224i32; },
+        (EShdPurity)         { exit 225i32; },
+        (EShdLoopBound)      { exit 226i32; },
+        (EShdUniformity)     { exit 227i32; },
+        (EShdImport)         { exit 228i32; },
+        (EShdLex)            { exit 229i32; },
+        (EShdParse)          { exit 230i32; },
+        (EShdUnsupported)    { exit 231i32; },
+        (EShdTargetDeferred) { exit 232i32; },
+        (EShdModuleTooLarge) { exit 233i32; },
+        (EShdBundleCorrupt)  { exit 235i32; },
+        (EShdCpuRange)       { exit 234i32; },
+        (CastRange)          { exit 90i32; },
+        (*)                  { exit 99i32; }
+    }
+    exit 9i32;
+};
