@@ -1,0 +1,195 @@
+// WP-SHD-29, WP-SHD-18: everything about a shader that its author can be told, before anything is written.
+//
+// `analyze_shader` parses, typechecks and runs the passes, solves the layout, and tries what a target asks for besides.
+// The compiler starts with it, and `check_npksl_diagnostics` is it: the list of diagnostics is the same by construction,
+// because nothing after it has a diagnostic of its own.
+//
+// Zero C/C++ dependencies, zero floating-point ops, zero recursion, zero wildx.
+mod:shader_analysis;
+
+pub use "../contracts/ast_types.npk".*;
+pub use "../contracts/shader_ir.npk".*;
+pub use "../frontend/parser_ast.npk".{FeatureFlag};
+pub use "../sema_safety/layout_solver.npk".{ModuleLayoutPlan};
+use "../contracts/word_layout.npk".{type_word_counts};
+use "../frontend/parser_ast.npk".{ResolvedProgram, resolve_static_if_imports};
+use "../sema_safety/typechecker.npk".{lower_and_typecheck};
+use "../sema_safety/uniformity_loops.npk".{verify_uniformity_and_loops};
+use "../sema_safety/bounds_arith_sanitize.npk".{inject_bounds_and_div_sanitizers};
+use "../sema_safety/const_fold_q16.npk".{EvalMode, fold_constants};
+use "../sema_safety/dead_binding_elim.npk".{prune_dead_code};
+use "../sema_safety/layout_solver.npk".{solve_module_layouts};
+use "../backends/emit_npk_reflection.npk".{emit_nitpick_reflection_npk};
+use "../backends/emit_cpu_simd_fb.npk".{emit_nitpick_cpu_simd_tile_npk};
+use "../backends/emit_spirv_1_6.npk".{emit_spirv_1_6_entry_words};
+use "../backends/cpu_range.npk".{check_cpu_range};
+
+pub struct:CompileOptions = {
+    uint32:targets;                 // TARGET_* of ast_types.npk
+    BundleLayout:layout;
+    ShaderLimits:limits;            // `max_push_constant_bytes` is the cap of the Vulkan version: 256 or 128
+    bool:deny_cpu_range;            // a value outside the CPU's range is an error, not a warning
+    List<FeatureFlag>:features;     // for `@if`
+    string:base_name;               // generated modules are `<base_name>_spv`, `_refl` and `_cpu_fb`
+    string:rt_import;               // the path generated modules import q16_rt.npk by
+};
+
+// SPIR-V and host module, `scalar` layout, Vulkan 1.4. Generated modules are named after the root module, with `_` for
+// every character a Nitpick module name cannot have.
+pub func:default_compile_options = CompileOptions(string:root_module) never fails {
+    fixed uint8[]:b = string_bytes(root_module);
+    List<uint8>:name = raw list_init::<uint8>(b.len +% 1i64);
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        uint8:c = b[i];
+        bool:letter = ((c >= 65u8) && (c <= 90u8)) || ((c >= 97u8) && (c <= 122u8)) || (c == 95u8);
+        bool:digit = (c >= 48u8) && (c <= 57u8);
+        if (digit && (i == 0i64)) { drop list_push(@name, 95u8); }
+        drop list_push(@name, is (letter || digit) : c : 95u8);
+        i = i +% 1i64;
+    }
+    fixed uint8[]:view = name[0i64...name.count];
+    pass CompileOptions{
+        targets: TARGET_SPIRV16 | TARGET_NPK_REFL,
+        layout: BundleLayout.Scalar,
+        limits: SHADER_DEFAULT_LIMITS,
+        deny_cpu_range: false,
+        features: raw list_init::<FeatureFlag>(1i64),
+        base_name: string_concat(string_from_bytes(view.ptr, view.len), ""),
+        rt_import: "./q16_rt.npk"
+    };
+};
+
+pub struct:AnalyzedShader = {
+    NpkShaderIR:ir;             // after every pass, integers folded: what each target starts from
+    ModuleLayoutPlan:plan;
+    string:host_module;         // `*_refl.npk`, if a target asks for it
+};
+
+pub func:has_target = bool(CompileOptions->:opts, uint32:target) never fails {
+    pass ((opts.targets & target) != 0u32);
+};
+
+// The module a target gets: a copy with constants folded its way, and without what is not needed.
+pub func:ir_for_target = NpkShaderIR(NpkShaderIR->:ir, EvalMode:mode, ShaderLimits:lim) {
+    NpkShaderIR:own = raw ir_copy(ir);
+    discard(relay fold_constants(@own, mode, lim));
+    discard(relay prune_dead_code(@own, lim));
+    relay verify_ir_module(@own, lim);
+    pass own;
+};
+
+pub func:kernel_text = string(AnalyzedShader->:sh, CompileOptions->:opts, DiagList->:diags) {
+    NpkShaderIR:cpu = relay ir_for_target(@sh.ir, EvalMode.Cpu, opts.limits);
+    pass relay emit_nitpick_cpu_simd_tile_npk(
+        @cpu, string_concat(opts.base_name, "_cpu_fb"), opts.rt_import,
+        string_concat("./", string_concat(opts.base_name, "_refl.npk")), opts.limits, diags
+    );
+};
+
+// Values in the module by their size in words, each at most 65,536. What a target writes grows with this number.
+func:value_words = int64(NpkShaderIR->:ir) never fails {
+    List<int64>:sizes = raw type_word_counts(ir, 65535i64);
+    int64:sum = 0i64;
+    int64:i = 0i64;
+    while (i < ir.insts.count) decreases (ir.insts.count - i) {
+        IrInst:ins = ir.insts[i];
+        sum = sum +% sizes[ins.ty.id => int64];
+        if (((ins.op == IrOp.LocalStore) || (ins.op == IrOp.GlobalStore) || (ins.op == IrOp.LocalElemStore) || (ins.op == IrOp.GlobalElemStore)) && (ins.op0.id >= 0i32)) {
+            sum = sum +% sizes[ir.insts[ins.op0.id => int64].ty.id => int64];
+        }
+        i = i +% 1i64;
+    }
+    i = 0i64;
+    while (i < ir.locals.count) decreases (ir.locals.count - i) { sum = sum +% sizes[ir.locals[i].ty.id => int64]; i = i +% 1i64; }
+    pass sum;
+};
+
+// Two limits are known only once a target is written: 1,048,576 words of SPIR-V, and 256 KiB of stack for a kernel. Far
+// below them there is nothing to try: a word of a value takes well under 32 words of SPIR-V and under 8 vectors of stack.
+fixed int64:VALUE_WORDS_SURE_SPIRV = 32768i64;
+fixed int64:VALUE_WORDS_SURE_KERNEL = 2048i64;
+
+func:reads_globals = bool(NpkShaderIR->:ir) never fails {
+    int64:i = 0i64;
+    while (i < ir.insts.count) decreases (ir.insts.count - i) {
+        if ((ir.insts[i].op == IrOp.GlobalLoad) || (ir.insts[i].op == IrOp.GlobalElemLoad)) { pass true; }
+        i = i +% 1i64;
+    }
+    pass false;
+};
+
+func:has_gui_entry = bool(NpkShaderIR->:ir) never fails {
+    int64:i = 0i64;
+    while (i < ir.entries.count) decreases (ir.entries.count - i) {
+        if (ir.entries[i].stage == ShaderStage.GuiFragment) { pass true; }
+        i = i +% 1i64;
+    }
+    pass false;
+};
+
+func:analyze = AnalyzedShader(ShaderSourceSet->:sources, string:root_module, CompileOptions->:opts, DiagList->:diags) {
+    ShaderLimits:lim = opts.limits;
+    if (raw has_target(opts, TARGET_MSL_DEFERRED | TARGET_HLSL_DEFERRED)) {
+        drop diag_push(diags, DiagSeverity.Error, DiagCode.EShdTargetDeferred, NO_SPAN, "MSL and HLSL are not written yet: they come with the ports to macOS and Windows");
+        fail EShdTargetDeferred;
+    }
+    ResolvedProgram:prog = relay resolve_static_if_imports(sources, root_module, opts.features[0i64...opts.features.count], lim, diags);
+    NpkShaderIR:ir = relay lower_and_typecheck(@prog, lim, diags);
+    if (ir.entries.count == 0i64) {
+        drop diag_push(diags, DiagSeverity.Error, DiagCode.EShdUnsupported, NO_SPAN, "the module has no entry point: a function with @vertex, @fragment, @compute or @gui_fragment");
+        fail EShdUnsupported;
+    }
+    discard(relay fold_constants(@ir, EvalMode.Integers, lim));
+    relay verify_ir_module(@ir, lim);
+    discard(relay verify_uniformity_and_loops(@ir, lim, diags));
+    relay verify_ir_module(@ir, lim);
+    discard(relay inject_bounds_and_div_sanitizers(@ir, lim));
+    relay verify_ir_module(@ir, lim);
+    discard(relay prune_dead_code(@ir, lim));
+    relay verify_ir_module(@ir, lim);
+    ModuleLayoutPlan:plan = relay solve_module_layouts(@ir, opts.layout, lim, diags);
+
+    // The rest is asked of the targets that have rules of their own.
+    string:host = "";
+    if (raw has_target(opts, TARGET_NPK_REFL | TARGET_NPK_CPU_SIMD)) {
+        host = relay emit_nitpick_reflection_npk(@ir, @plan, string_concat(opts.base_name, "_refl"), opts.rt_import, diags);
+    }
+    if ((raw has_target(opts, TARGET_NPK_CPU_SIMD)) && (raw has_gui_entry(@ir))) {
+        discard(relay check_cpu_range(@ir, opts.deny_cpu_range, diags));
+    }
+    int64:size = raw value_words(@ir);
+    AnalyzedShader:sh = AnalyzedShader{ ir: move(ir), plan: move(plan), host_module: move(host) };
+    if ((raw has_target(opts, TARGET_NPK_CPU_SIMD)) && ((size > VALUE_WORDS_SURE_KERNEL) || (raw reads_globals(@sh.ir)) || (!(raw has_gui_entry(@sh.ir))))) {
+        discard(relay kernel_text(@sh, opts, diags));
+    }
+    if ((raw has_target(opts, TARGET_SPIRV16 | TARGET_NPK_SPV | TARGET_NPKSHD)) && (size > VALUE_WORDS_SURE_SPIRV)) {
+        NpkShaderIR:gpu = relay ir_for_target(@sh.ir, EvalMode.Gpu, lim);
+        int64:e = 0i64;
+        while (e < gpu.entries.count) decreases (gpu.entries.count - e) {
+            discard(relay emit_spirv_1_6_entry_words(@gpu, @sh.plan, e, lim, diags));
+            e = e +% 1i64;
+        }
+    }
+    pass sh;
+};
+
+// Analyzes `root_module` of `sources`. Fails if `diags` holds an error afterwards, which then says why: a failure
+// without a message of its own gets one here. `diags` is sorted by position.
+pub func:analyze_shader = AnalyzedShader(ShaderSourceSet->:sources, string:root_module, CompileOptions->:opts, DiagList->:diags) {
+    Result<AnalyzedShader>:r = analyze(sources, root_module, opts, diags);
+    if (r.is_error) {
+        if (!(raw diag_has_errors(diags))) {
+            pick (r.err) {
+                (EShdLimit) { drop diag_push(diags, DiagSeverity.Error, DiagCode.EShdLimit, NO_SPAN, "the shader is too large: the compiler works on 65,536 instructions at most"); },
+                (*)         { drop diag_push(diags, DiagSeverity.Error, DiagCode.EShdIrInvalid, NO_SPAN, "the compiler broke one of its own rules (please report this)"); }
+            }
+        }
+        drop diag_sort(diags);
+        fail r.err;
+    }
+    AnalyzedShader:sh = move(r.value);
+    drop diag_sort(diags);
+    if (raw diag_has_errors(diags)) { fail EShdType; }
+    pass sh;
+};

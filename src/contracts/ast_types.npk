@@ -870,6 +870,7 @@ pub struct:ShaderDiag = {
     int32:module_idx;
     int32:line;
     int32:col;
+    int32:byte_off;      // where it starts in the module's text, and how many bytes it covers
     int32:span_len;
     string:message;
 };
@@ -902,6 +903,7 @@ pub func:diag_push = NIL(
         module_idx: span.module_idx,
         line: span.line,
         col: span.col,
+        byte_off: span.byte_off,
         span_len: span.byte_len,
         message: string_concat(msg, "")
     });
@@ -940,6 +942,7 @@ pub func:diag_sort = NIL(DiagList->:dl) never fails {
                 int32:t_mod = dl.items[prev].module_idx;
                 int32:t_line = dl.items[prev].line;
                 int32:t_col = dl.items[prev].col;
+                int32:t_off = dl.items[prev].byte_off;
                 int32:t_len = dl.items[prev].span_len;
                 string:t_msg = string_concat(dl.items[prev].message, "");
 
@@ -948,6 +951,7 @@ pub func:diag_sort = NIL(DiagList->:dl) never fails {
                 dl.items[prev].module_idx = dl.items[j].module_idx;
                 dl.items[prev].line = dl.items[j].line;
                 dl.items[prev].col = dl.items[j].col;
+                dl.items[prev].byte_off = dl.items[j].byte_off;
                 dl.items[prev].span_len = dl.items[j].span_len;
                 dl.items[prev].message = string_concat(dl.items[j].message, "");
 
@@ -956,6 +960,7 @@ pub func:diag_sort = NIL(DiagList->:dl) never fails {
                 dl.items[j].module_idx = t_mod;
                 dl.items[j].line = t_line;
                 dl.items[j].col = t_col;
+                dl.items[j].byte_off = t_off;
                 dl.items[j].span_len = t_len;
                 dl.items[j].message = move(t_msg);
                 j = prev;

@@ -1,0 +1,40 @@
+// PORT-SHD-11 (WP-SHD-29, AT-SHD-04): diagnostics of an `.npksl` source while it is being edited, for `npkforge`.
+//
+// `check_npksl_diagnostics` gives the list the compiler gives for the same sources and options (shader_analysis.npk).
+// It reads no file and keeps nothing between calls: an editor calls it with the text it has.
+//
+// Zero C/C++ dependencies, zero floating-point ops, zero recursion, zero wildx.
+mod:ide_lsp_diagnostics;
+
+pub use "./shader_analysis.npk".*;
+
+// Errors and warnings of `root_module` and what it imports, sorted by module, line and column, at most 64. The list
+// is empty exactly if the shader compiles without a warning.
+pub func:check_npksl_diagnostics = DiagList(ShaderSourceSet->:sources, string:root_module, CompileOptions->:opts) never fails {
+    DiagList:diags = raw diag_list_new(opts.limits.max_diags);
+    Result<AnalyzedShader>:r = analyze_shader(sources, root_module, opts, @diags);
+    if (r.is_error) { pass diags; }
+    pass diags;
+};
+
+// Where a diagnostic lies in the text of its module.
+#[derive(Copy)]
+pub struct:TextRange = {
+    int64:start;        // in bytes
+    int64:stop;
+};
+
+// The bytes to underline: those of the diagnostic or, where it has no length, the character it stands at. A diagnostic
+// without a place (the whole module is meant) gives 0..0.
+pub func:diagnostic_range = TextRange(fixed uint8[]:source, ShaderDiag->:d) never fails {
+    int64:n = source.len;
+    int64:at = d.byte_off => int64;
+    if ((d.line < 1i32) || (at < 0i64) || (at > n)) { pass TextRange{ start: 0i64, stop: 0i64 }; }
+    int64:stop = at +% (d.span_len => int64);
+    if (stop > n) { stop = n; }
+    if (stop <= at) {
+        stop = is (at < n) : (at +% 1i64) : n;
+        while ((stop < n) && ((source[stop] & 192u8) == 128u8)) decreases (n - stop) { stop = stop +% 1i64; }
+    }
+    pass TextRange{ start: at, stop: stop };
+};

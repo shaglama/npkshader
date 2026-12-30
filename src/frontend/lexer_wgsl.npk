@@ -850,7 +850,8 @@ pub func:tokenize_npksl_bytes = TokenStream(
     if (!(raw shader_limits_valid(lim))) { fail EShdLimit; }
 
     TokenStream:ts = TokenStream{
-        tokens: raw list_init::<Token>(64i64),
+        // Room for the tokens of a usual source: growing step by step would copy them several times.
+        tokens: raw list_init::<Token>(((is (src.len > lim.max_source_bytes) : 0i64 : src.len) / 3i64) +% 16i64),
         idents: raw list_init::<string>(32i64),
         error_count: 0i32
     };

@@ -24,7 +24,7 @@ run_step() {
     "$@"
 }
 
-TOTAL=21
+TOTAL=22
 if (( has_nikos )); then
     run_step 1 "$TOTAL" "Phase-0 seed (AT-SHD-03)" bash scripts/verify_seed.sh --require-nikos
 else
@@ -48,12 +48,13 @@ run_step 16 "$TOTAL" "WP-SHD-17 fuzzer: 50,000 programs, language rules & exact 
 run_step 17 "$TOTAL" "WP-SHD-23 SPIR-V disassembler & debug information (AT-SHD-12)" python3 -B tests/wp23_spirv_disasm/wp23_spirv_disasm.py
 run_step 18 "$TOTAL" "WP-SHD-24 constant folder for GPU and CPU (AT-SHD-20, AT-SHD-25)" python3 -B tests/wp24_const_fold/wp24_const_fold.py
 run_step 19 "$TOTAL" "WP-SHD-25 dead-code pruning that keeps every binding (AT-SHD-12)" python3 -B tests/wp25_dead_code/wp25_dead_code.py
-run_step 20 "$TOTAL" "WP-SHD-33 Q16.16 scalar+SIMD runtime (AT-SHD-25)" python3 -B tests/wp33_q16_rt/wp33_q16_rt.py
+run_step 20 "$TOTAL" "WP-SHD-29 editor diagnostics, the same as the compiler's (AT-SHD-04)" python3 -B tests/wp29_ide/wp29_ide.py
+run_step 21 "$TOTAL" "WP-SHD-33 Q16.16 scalar+SIMD runtime (AT-SHD-25)" python3 -B tests/wp33_q16_rt/wp33_q16_rt.py
 
 if (( has_nikos )); then
-    run_step 21 "$TOTAL" "NIKOS gate controls (54 faults + prepared programs)" python3 -B tests/nikos_gate.py
+    run_step 22 "$TOTAL" "NIKOS gate controls (54 faults + prepared programs)" python3 -B tests/nikos_gate.py
     echo "[ci] $TOTAL/$TOTAL GATES GREEN"
 else
-    echo "=== [21/$TOTAL] NIKOS gate controls: SKIPPED (NPKSHADER_ALLOW_NO_NIKOS=1) ==="
-    echo "[ci] 20/$TOTAL GATES GREEN (1 SKIPPED: NIKOS; per-WP NIKOS harnesses also skipped)"
+    echo "=== [22/$TOTAL] NIKOS gate controls: SKIPPED (NPKSHADER_ALLOW_NO_NIKOS=1) ==="
+    echo "[ci] 21/$TOTAL GATES GREEN (1 SKIPPED: NIKOS; per-WP NIKOS harnesses also skipped)"
 fi

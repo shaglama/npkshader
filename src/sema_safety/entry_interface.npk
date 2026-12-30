@@ -1,0 +1,252 @@
+// WP-SHD-29: what an entry point may take, give and do in its stage. The typechecker runs these rules after its own, so
+// that an editor hears of a mistake as early as of any other, and the SPIR-V emitter runs them on IR from elsewhere.
+//
+//   - Inputs and outputs, struct members one by one: each has a @location or a @builtin; a built-in value exists in
+//     that stage and direction and has its type; a @location is 0..31, on a number or a vector of numbers, in a vertex
+//     or fragment entry point, and taken once in each direction (`@blend_src` counts as part of it).
+//   - What only one stage has, in every function the entry point reaches: derivatives and `textureSample` in @fragment;
+//     atomics, storage textures and `var<workgroup>` in @compute. A @gui_fragment has push constants of its own.
+//
+// Zero C/C++ dependencies, zero floating-point ops, zero recursion, zero wildx.
+mod:entry_interface;
+
+pub use "../contracts/ast_types.npk".*;
+pub use "../contracts/shader_ir.npk".*;
+
+// Errors found, by the kind of rule.
+#[derive(Copy)]
+pub struct:InterfaceReport = {
+    int32:type_errors;
+    int32:layout_errors;
+    int32:purity_errors;
+};
+
+// Type of a built-in value of `st`, coming in or going out; NO_TYPE where it does not exist.
+pub func:builtin_value_type = ShaderTypeId(BuiltinKind:bk, ShaderStage:st, bool:is_input) pure never fails {
+    bool:vert = (st == ShaderStage.Vertex);
+    bool:frag = (st == ShaderStage.Fragment);
+    bool:comp = (st == ShaderStage.Compute) && is_input;
+    pick (bk) {
+        (BuiltinKind.Position)             { pass is ((is_input && frag) || ((!is_input) && vert)) : TY_VEC4_F32 : NO_TYPE; },
+        (BuiltinKind.VertexIndex)          { pass is (vert && is_input) : TY_U32 : NO_TYPE; },
+        (BuiltinKind.InstanceIndex)        { pass is (vert && is_input) : TY_U32 : NO_TYPE; },
+        (BuiltinKind.FrontFacing)          { pass is (frag && is_input) : TY_BOOL : NO_TYPE; },
+        (BuiltinKind.FragDepth)            { pass is (frag && (!is_input)) : TY_F32 : NO_TYPE; },
+        (BuiltinKind.GlobalInvocationId)   { pass is (comp) : TY_VEC3_U32 : NO_TYPE; },
+        (BuiltinKind.LocalInvocationId)    { pass is (comp) : TY_VEC3_U32 : NO_TYPE; },
+        (BuiltinKind.LocalInvocationIndex) { pass is (comp) : TY_U32 : NO_TYPE; },
+        (BuiltinKind.WorkgroupId)          { pass is (comp) : TY_VEC3_U32 : NO_TYPE; },
+        (BuiltinKind.NumWorkgroups)        { pass is (comp) : TY_VEC3_U32 : NO_TYPE; },
+        (BuiltinKind.None)                 { pass NO_TYPE; }
+    }
+};
+
+struct:InterfaceCheck = {
+    InterfaceReport:rep;
+    List<int32>:taken;            // of one entry point: location, @blend_src and direction in one number
+    List<bool>:builtins;          // of one entry point: per built-in and direction
+    List<bool>:reported;          // per instruction
+    List<bool>:global_reported;
+};
+
+func:type_error = NIL(InterfaceCheck->:ic, DiagList->:diags, SourceSpan:span, string:msg) never fails {
+    ic.rep.type_errors = ic.rep.type_errors +% 1i32;
+    drop diag_push(diags, DiagSeverity.Error, DiagCode.EShdType, span, msg);
+    pass NIL;
+};
+
+func:purity_error = NIL(InterfaceCheck->:ic, DiagList->:diags, SourceSpan:span, string:msg) never fails {
+    ic.rep.purity_errors = ic.rep.purity_errors +% 1i32;
+    drop diag_push(diags, DiagSeverity.Error, DiagCode.EShdPurity, span, msg);
+    pass NIL;
+};
+
+func:layout_error = NIL(InterfaceCheck->:ic, DiagList->:diags, SourceSpan:span, string:msg) never fails {
+    ic.rep.layout_errors = ic.rep.layout_errors +% 1i32;
+    drop diag_push(diags, DiagSeverity.Error, DiagCode.EShdLayout, span, msg);
+    pass NIL;
+};
+
+func:builtin_no = int64(BuiltinKind:bk) pure never fails {
+    pick (bk) {
+        (BuiltinKind.Position)             { pass 0i64; },
+        (BuiltinKind.VertexIndex)          { pass 1i64; },
+        (BuiltinKind.InstanceIndex)        { pass 2i64; },
+        (BuiltinKind.FrontFacing)          { pass 3i64; },
+        (BuiltinKind.FragDepth)            { pass 4i64; },
+        (BuiltinKind.GlobalInvocationId)   { pass 5i64; },
+        (BuiltinKind.LocalInvocationId)    { pass 6i64; },
+        (BuiltinKind.LocalInvocationIndex) { pass 7i64; },
+        (BuiltinKind.WorkgroupId)          { pass 8i64; },
+        (BuiltinKind.NumWorkgroups)        { pass 9i64; },
+        (BuiltinKind.None)                 { pass 10i64; }
+    }
+};
+
+// One input or output that is not a struct.
+func:check_io = NIL(InterfaceCheck->:ic, NpkShaderIR->:ir, ShaderStage:st, bool:is_input, StructFieldMeta:m, DiagList->:diags) never fails {
+    ShaderType:t = ir.types.types[m.ty.id => int64];
+    if (m.builtin != BuiltinKind.None) {
+        ShaderTypeId:want = raw builtin_value_type(m.builtin, st, is_input);
+        if ((want.id == NO_TYPE.id) || (want.id != m.ty.id)) {
+            drop type_error(ic, diags, m.span, "@builtin is not available in this stage and direction, or has another type");
+            pass NIL;
+        }
+        int64:slot = (raw builtin_no(m.builtin)) *% 2i64 +% (is (is_input) : 1i64 : 0i64);
+        if (ic.builtins[slot]) { drop type_error(ic, diags, m.span, "@builtin is used twice in the same interface"); }
+        ic.builtins[slot] = true;
+        pass NIL;
+    }
+    if (!m.has_location) { drop type_error(ic, diags, m.span, "entry-point input or output needs @location or @builtin"); pass NIL; }
+    if ((m.location < 0i32) || (m.location > 31i32)) { drop type_error(ic, diags, m.span, "@location is a constant integer from 0 to 31"); pass NIL; }
+    if (((t.kind != ShaderTypeKind.Scalar) && (t.kind != ShaderTypeKind.Vector)) || (t.scalar == ScalarKind.Bool)
+        || (m.blend_src < 0i32) || (m.blend_src > 1i32) || (st == ShaderStage.Compute)) {
+        drop type_error(ic, diags, m.span, "@location needs a numeric scalar or vector of a vertex or fragment entry point");
+        pass NIL;
+    }
+    int32:slot = ((m.location *% 2i32) +% m.blend_src) *% 2i32 +% (is (is_input) : 1i32 : 0i32);
+    int64:k = 0i64;
+    while (k < ic.taken.count) decreases (ic.taken.count - k) {
+        if (ic.taken[k] == slot) { drop layout_error(ic, diags, m.span, "@location is used twice in the same interface"); pass NIL; }
+        k = k +% 1i64;
+    }
+    drop list_push(@ic.taken, slot);
+    pass NIL;
+};
+
+// A parameter or the result: itself, or its members if it is a struct.
+func:check_io_value = NIL(InterfaceCheck->:ic, NpkShaderIR->:ir, ShaderStage:st, bool:is_input, StructFieldMeta:whole, DiagList->:diags) never fails {
+    ShaderType:t = ir.types.types[whole.ty.id => int64];
+    if (t.kind != ShaderTypeKind.Struct) { drop check_io(ic, ir, st, is_input, whole, diags); pass NIL; }
+    StructTypeMeta:sm = ir.types.structs[t.struct_idx => int64];
+    int64:n = sm.field_count => int64;
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) {
+        drop check_io(ic, ir, st, is_input, ir.types.fields[(sm.field_start => int64) +% k], diags);
+        k = k +% 1i64;
+    }
+    pass NIL;
+};
+
+pub func:param_as_member = StructFieldMeta(IrParam:p) never fails {
+    pass StructFieldMeta{
+        name_idx: p.name_idx, ty: p.ty, has_range: false, range_lo_bits: 0u32, range_hi_bits: 0u32,
+        has_location: p.has_location, location: p.location, builtin: p.builtin, interp: p.interp,
+        has_blend_src: p.has_blend_src, blend_src: p.blend_src, span: p.span
+    };
+};
+
+func:is_storage_texture = bool(NpkShaderIR->:ir, IrInstId:x) never fails {
+    pass (ir.types.types[ir.insts[x.id => int64].ty.id => int64].kind == ShaderTypeKind.StorageTexture2d);
+};
+
+// What one instruction asks of the stage.
+func:check_use = NIL(InterfaceCheck->:ic, NpkShaderIR->:ir, ShaderStage:st, IrInstId:x, DiagList->:diags) never fails {
+    IrInst:ins = ir.insts[x.id => int64];
+    bool:is_global = (ins.op == IrOp.GlobalLoad) || (ins.op == IrOp.GlobalStore) || (ins.op == IrOp.GlobalElemLoad)
+        || (ins.op == IrOp.GlobalElemStore) || (ins.op == IrOp.AtomicOp);
+    if (is_global) {
+        int64:gi = ins.imm_i32 => int64;
+        AddressSpace:sp = ir.globals[gi].space;
+        if ((sp == AddressSpace.Workgroup) && (st != ShaderStage.Compute) && (!ic.global_reported[gi])) {
+            ic.global_reported[gi] = true;
+            drop purity_error(ic, diags, ir.globals[gi].span, "var<workgroup> is only available in @compute");
+        }
+        if ((sp == AddressSpace.PushConstant) && (st == ShaderStage.GuiFragment) && (!ic.global_reported[gi])) {
+            ic.global_reported[gi] = true;
+            drop layout_error(ic, diags, ir.globals[gi].span, "@gui_fragment has its own push constants (rect_px, time_s): pass values through params");
+        }
+    }
+    // What a @gui_fragment may use is a list of its own, which the typechecker and `verify_ir_module` hold it to.
+    if (ic.reported[x.id => int64] || (st == ShaderStage.GuiFragment)) { pass NIL; }
+    bool:compute_only = (ins.op == IrOp.AtomicOp);
+    if (ins.op == IrOp.BuiltinCall) {
+        BuiltinFunc:bf = ins.builtin_fn;
+        if ((bf == BuiltinFunc.TextureSample) || ((raw builtin_requires_uniform_cf(bf)) && (bf != BuiltinFunc.WorkgroupBarrier) && (bf != BuiltinFunc.StorageBarrier))) {
+            if (st != ShaderStage.Fragment) {
+                ic.reported[x.id => int64] = true;
+                drop purity_error(ic, diags, ins.span, "derivatives and textureSample are only available in @fragment");
+            }
+            pass NIL;
+        }
+        if ((bf == BuiltinFunc.WorkgroupBarrier) || (bf == BuiltinFunc.StorageBarrier)) { compute_only = true; }
+        int64:k = 0i64;
+        while (k < (ins.extra_count => int64)) decreases ((ins.extra_count => int64) - k) {
+            if (raw is_storage_texture(ir, ir.arg_vals[(ins.extra_start => int64) +% k])) { compute_only = true; }
+            k = k +% 1i64;
+        }
+    }
+    if (compute_only && (st != ShaderStage.Compute)) {
+        ic.reported[x.id => int64] = true;
+        drop purity_error(ic, diags, ins.span, "atomics, barriers and storage textures are only available in @compute");
+    }
+    pass NIL;
+};
+
+func:falses = List<bool>(int64:n) never fails {
+    List<bool>:out = raw list_init::<bool>(is (n > 0i64) : n : 1i64);
+    while (out.count < n) decreases (n - out.count) { drop list_push(@out, false); }
+    pass out;
+};
+
+// Checks every entry point and reports every mistake once. The instructions of a function are looked at once for each
+// entry point that reaches it.
+pub func:check_entry_interfaces = InterfaceReport(NpkShaderIR->:ir, DiagList->:diags) never fails {
+    InterfaceCheck:ic = InterfaceCheck{
+        rep: InterfaceReport{ type_errors: 0i32, layout_errors: 0i32, purity_errors: 0i32 },
+        taken: raw list_init::<int32>(16i64),
+        builtins: raw falses(22i64),
+        reported: raw falses(ir.insts.count),
+        global_reported: raw falses(ir.globals.count)
+    };
+    int64:e = 0i64;
+    while (e < ir.entries.count) decreases (ir.entries.count - e) {
+        IrEntryPoint:ep = ir.entries[e];
+        IrFunc:f = ir.funcs[ep.func_id.id => int64];
+        e = e +% 1i64;
+        if (ep.stage != ShaderStage.GuiFragment) {              // whose signature the typechecker fixes
+            drop list_clear(@ic.taken);
+            ic.builtins = raw falses(22i64);
+            int64:k = 0i64;
+            while (k < (f.param_count => int64)) decreases ((f.param_count => int64) - k) {
+                drop check_io_value(@ic, ir, ep.stage, true, raw param_as_member(ir.params[(f.param_start => int64) +% k]), diags);
+                k = k +% 1i64;
+            }
+            if (f.ret_type.id != TY_VOID.id) {
+                drop check_io_value(@ic, ir, ep.stage, false, StructFieldMeta{
+                    name_idx: f.name_idx, ty: f.ret_type, has_range: false, range_lo_bits: 0u32, range_hi_bits: 0u32,
+                    has_location: f.ret_has_location, location: f.ret_location, builtin: f.ret_builtin,
+                    interp: InterpMode.Perspective, has_blend_src: false, blend_src: 0i32, span: f.span
+                }, diags);
+            }
+        }
+
+        List<bool>:seen = raw falses(ir.funcs.count);
+        List<int32>:work = raw list_init::<int32>(8i64);
+        seen[ep.func_id.id => int64] = true;
+        drop list_push(@work, ep.func_id.id);
+        int64:head = 0i64;
+        while ((head < work.count) && (head < ir.funcs.count)) decreases (ir.funcs.count - head) {
+            IrFunc:g = ir.funcs[work[head] => int64];
+            head = head +% 1i64;
+            int64:b = g.block_start => int64;
+            int64:b_end = b +% (g.block_count => int64);
+            while (b < b_end) decreases (b_end - b) {
+                IrInstId:cur = ir.blocks[b].inst_head;
+                b = b +% 1i64;
+                int64:left = ir.insts.count +% 1i64;
+                while ((cur.id >= 0i32) && (left > 0i64)) decreases left {
+                    left = left -% 1i64;
+                    drop check_use(@ic, ir, ep.stage, cur, diags);
+                    IrInst:ins = ir.insts[cur.id => int64];
+                    if ((ins.op == IrOp.Call) && (!seen[ins.imm_i32 => int64])) {
+                        seen[ins.imm_i32 => int64] = true;
+                        drop list_push(@work, ins.imm_i32);
+                    }
+                    cur = ins.next_inst;
+                }
+            }
+        }
+    }
+    pass ic.rep;
+};

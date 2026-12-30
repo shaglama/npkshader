@@ -1,0 +1,230 @@
+// WP-SHD-29 (AT-SHD-04): diagnostics for an editor, and the analysis they share with the compiler.
+//
+//   wp29_ide                                      unit tests
+//   wp29_ide check TARGETS OUT.txt FILE.npksl...  the diagnostics of each file: a line `file FILE`, then for each
+//        `SEVERITY CODE LINE COL START STOP MESSAGE`; TARGETS is the number of `CompileOptions.targets`
+//   wp29_ide full TARGETS OUT.txt FILE.npksl...   the same from a run that writes every target afterwards: it must add
+//        nothing (exit 4: a target failed after the analysis passed; exit 5: it had a diagnostic of its own)
+mod:wp29_ide;
+
+use "../../src/api_cli/ide_lsp_diagnostics.npk".*;
+use "../../src/sema_safety/const_fold_q16.npk".{EvalMode};
+use "../../src/backends/emit_spirv_1_6.npk".{emit_spirv_1_6_entry_words};
+use "../../src/backends/text_out.npk".{put, put_int, to_text};
+
+func:text_of = string(cstring:s) never fails {
+    pass string_concat(string_from_bytes(s.ptr, s.len), "");
+};
+
+func:number = int64(cstring:s) never fails {
+    int64:v = 0i64;
+    int64:i = 0i64;
+    while (i < s.len) decreases (s.len - i) {
+        v = v *% 10i64 +% ((s.ptr[i] => int64) -% 48i64);
+        i = i +% 1i64;
+    }
+    pass v;
+};
+
+// --- Unit Tests ------------------------------------------------------------
+
+func:only = DiagList(string:src, uint32:targets) never fails {
+    CompileOptions:o = raw default_compile_options("m");
+    o.targets = targets;
+    ShaderSourceSet:set = raw source_set_new();
+    Result<int64>:added = source_set_add(@set, "m", src, o.limits);
+    if (added.is_error) { pass raw diag_list_new(1i64); }
+    pass raw check_npksl_diagnostics(@set, "m", @o);
+};
+
+func:is_at = bool(DiagList->:dl, int64:k, DiagCode:code, int32:line, int32:col, string:message) never fails {
+    if (k >= dl.items.count) { pass false; }
+    pass ((dl.items[k].code == code) && (dl.items[k].line == line) && (dl.items[k].col == col) && string_equals(dl.items[k].message, message));
+};
+
+func:test_lists = int32() never fails {
+    // Three independent mistakes, all reported, in the order of the text.
+    DiagList:three = raw only("fn a() -> f32 { return 1; }\nfn b() -> i32 { return 2.0; }\nfn c() -> u32 { return true; }\n@compute @workgroup_size(1) fn m() { }\n", TARGET_SPIRV16);
+    if ((three.items.count != 3i64) || (three.items[0i64].line != 1i32) || (three.items[1i64].line != 2i32) || (three.items[2i64].line != 3i32)) { pass 10i32; }
+
+    DiagList:fine = raw only("@compute @workgroup_size(1) fn m() { }\n", TARGET_SPIRV16 | TARGET_NPK_REFL);
+    if (fine.items.count != 0i64) { pass 11i32; }
+
+    DiagList:none = raw only("fn lonely() { }\n", TARGET_SPIRV16);
+    if ((none.items.count != 1i64) || (none.items[0i64].line != 0i32) || (none.items[0i64].code != DiagCode.EShdUnsupported)) { pass 12i32; }
+
+    // A target's own rule holds only where that target is asked for.
+    string:vs = "@vertex fn v() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }\n";
+    if ((raw only(vs, TARGET_SPIRV16)).items.count != 0i64) { pass 13i32; }
+    DiagList:cpu = raw only(vs, TARGET_NPK_CPU_SIMD);
+    if ((cpu.items.count != 1i64) || (cpu.items[0i64].code != DiagCode.EShdUnsupported)) { pass 14i32; }
+
+    // Outside the CPU's range: a warning.
+    string:far = "@gui_fragment fn g(uv: vec2<f32>, r: vec2<f32>, t: f32) -> vec4<f32> {\n  let x = r.x * r.y;\n  return vec4<f32>(fract(x));\n}\n";
+    if ((raw only(far, TARGET_SPIRV16)).items.count != 0i64) { pass 15i32; }
+    DiagList:warn = raw only(far, TARGET_NPK_CPU_SIMD);
+    if ((warn.items.count != 1i64) || (warn.items[0i64].severity != DiagSeverity.Warning) || (warn.items[0i64].line != 2i32)) { pass 16i32; }
+    pass 0i32;
+};
+
+func:test_two_modules = int32() {
+    CompileOptions:o = raw default_compile_options("main");
+    ShaderSourceSet:set = raw source_set_new();
+    discard(relay source_set_add(@set, "main", "import lib::{twice};\n@compute @workgroup_size(1) fn m() { let x = twice(1.0) + 1; }\n", o.limits));
+    discard(relay source_set_add(@set, "lib", "fn twice(x: f32) -> f32 { return x * 2; }\n", o.limits));
+    DiagList:dl = raw check_npksl_diagnostics(@set, "main", @o);
+    if ((dl.items.count != 2i64) || (dl.items[0i64].module_idx != 0i32) || (dl.items[1i64].module_idx != 1i32)) { pass 20i32; }
+
+    DiagList:gone = raw check_npksl_diagnostics(@set, "nowhere", @o);
+    if ((gone.items.count != 1i64) || (gone.items[0i64].code != DiagCode.EShdImport)) { pass 21i32; }
+
+    // `@if` follows the options.
+    ShaderSourceSet:two = raw source_set_new();
+    discard(relay source_set_add(@two, "m", "@if(FANCY) fn broken() -> f32 { return 1; }\n@compute @workgroup_size(1) fn m() { }\n", o.limits));
+    drop list_push(@o.features, FeatureFlag{ name: "FANCY", enabled: false });
+    DiagList:off = raw check_npksl_diagnostics(@two, "m", @o);
+    o.features[0i64].enabled = true;
+    DiagList:turned_on = raw check_npksl_diagnostics(@two, "m", @o);
+    if ((off.items.count != 0i64) || (turned_on.items.count != 1i64)) { pass 22i32; }
+    pass 0i32;
+};
+
+// Characters of several bytes before and in what is underlined.
+func:test_ranges = int32() never fails {
+    string:src = "// \u{e9}\u{20ac}\n@compute @workgroup_size(1) fn m() { /* \u{1d11e} */ let x: f32 = nix; }\n";
+    DiagList:dl = raw only(src, TARGET_SPIRV16);
+    if (dl.items.count != 1i64) { pass 30i32; }
+    fixed uint8[]:b = string_bytes(src);
+    TextRange:t = raw diagnostic_range(b, @dl.items[0i64]);
+    if ((t.stop -% t.start) < 3i64) { pass 31i32; }
+    if ((b[t.start] != 110u8) || (b[t.start +% 1i64] != 105u8) || (b[t.start +% 2i64] != 120u8)) { pass 32i32; }
+
+    CompileOptions:o = raw default_compile_options("2d-shader.v1");
+    if (!(string_equals(o.base_name, "_2d_shader_v1"))) { pass 33i32; }
+    pass 0i32;
+};
+
+// --- Files for the Script --------------------------------------------------
+
+func:put_list = NIL(List<uint8>->:t, cstring:path, string:src, DiagList->:dl) never fails {
+    drop put(t, "file ");
+    drop put(t, raw text_of(path));
+    drop put(t, "\n");
+    fixed uint8[]:b = string_bytes(src);
+    int64:k = 0i64;
+    while (k < dl.items.count) decreases (dl.items.count - k) {
+        TextRange:at = raw diagnostic_range(b, @dl.items[k]);
+        drop put(t, is (dl.items[k].severity == DiagSeverity.Error) : "error " : "warning ");
+        drop put_int(t, (raw diag_code_ord(dl.items[k].code)) => int64);
+        drop put(t, " ");
+        drop put_int(t, dl.items[k].line => int64);
+        drop put(t, " ");
+        drop put_int(t, dl.items[k].col => int64);
+        drop put(t, " ");
+        drop put_int(t, at.start);
+        drop put(t, " ");
+        drop put_int(t, at.stop);
+        drop put(t, " ");
+        drop put(t, dl.items[k].message);
+        drop put(t, "\n");
+        k = k +% 1i64;
+    }
+    pass NIL;
+};
+
+// Writes every target of a shader that passed the analysis. 0, or what the header says.
+func:write_all = int32(AnalyzedShader->:sh, CompileOptions->:o) {
+    DiagList:own = raw diag_list_new(64i64);
+    if (raw has_target(o, TARGET_SPIRV16)) {
+        NpkShaderIR:gpu = relay ir_for_target(@sh.ir, EvalMode.Gpu, o.limits);
+        int64:e = 0i64;
+        while (e < gpu.entries.count) decreases (gpu.entries.count - e) {
+            Result<List<uint32>>:w = emit_spirv_1_6_entry_words(@gpu, @sh.plan, e, o.limits, @own);
+            if (w.is_error) { pass 4i32; }
+            e = e +% 1i64;
+        }
+    }
+    if (raw has_target(o, TARGET_NPK_CPU_SIMD)) {
+        Result<string>:k = kernel_text(sh, o, @own);
+        if (k.is_error) { pass 4i32; }
+    }
+    pass is (own.items.count == 0i64) : 0i32 : 5i32;
+};
+
+func:check_files = int32(cstring[]:argv, bool:full) {
+    List<uint8>:t = raw list_init::<uint8>(65536i64);
+    CompileOptions:o = raw default_compile_options("m");
+    o.targets = (raw number(argv[2i64])) =>! uint32;
+    int64:i = 4i64;
+    while (i < argv.len) decreases (argv.len - i) {
+        string:src = relay read_file(argv[i]);
+        ShaderSourceSet:set = raw source_set_new();
+        discard(relay source_set_add(@set, "m", src, o.limits));
+        if (!full) {
+            DiagList:dl = raw check_npksl_diagnostics(@set, "m", @o);
+            drop put_list(@t, argv[i], src, @dl);
+        } else {
+            DiagList:dl = raw diag_list_new(64i64);
+            Result<AnalyzedShader>:r = analyze_shader(@set, "m", @o, @dl);
+            if (!r.is_error) {
+                AnalyzedShader:sh = move(r.value);
+                int32:w = relay write_all(@sh, @o);
+                if (w != 0i32) { pass w; }
+            }
+            drop put_list(@t, argv[i], src, @dl);
+        }
+        i = i +% 1i64;
+    }
+    relay write_file(argv[3i64], raw to_text(@t));
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len >= 5i64) {
+        int32:r = check_files(argv, string_equals(raw text_of(argv[1i64]), "full")) ?! EShdIrInvalid;
+        exit r;
+    }
+    int32:r0 = raw test_lists();
+    if (r0 != 0i32) { exit r0; }
+    int32:r1 = test_two_modules() ?! EShdIrInvalid;
+    if (r1 != 0i32) { exit r1; }
+    int32:r2 = raw test_ranges();
+    exit r2;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (EShdType)           { exit 220i32; },
+        (EShdLimit)          { exit 221i32; },
+        (EShdLayout)         { exit 222i32; },
+        (EShdIrInvalid)      { exit 223i32; },
+        (EShdRecursion)      { exit 224i32; },
+        (EShdPurity)         { exit 225i32; },
+        (EShdLoopBound)      { exit 226i32; },
+        (EShdUniformity)     { exit 227i32; },
+        (EShdImport)         { exit 228i32; },
+        (EShdLex)            { exit 229i32; },
+        (EShdParse)          { exit 230i32; },
+        (EShdUnsupported)    { exit 231i32; },
+        (EShdTargetDeferred) { exit 232i32; },
+        (EShdModuleTooLarge) { exit 233i32; },
+        (EShdCpuRange)       { exit 234i32; },
+        (CastRange)          { exit 90i32; },
+        (*)                  { exit 99i32; }
+    }
+    exit 9i32;
+};

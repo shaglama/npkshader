@@ -1,0 +1,5 @@
+// Names the host module cannot tell apart: a rule of the reflection target.
+struct S { fgColor: f32, fg_color: f32, };                        //~ two names of the shader become the same host name, rename one: S_FG_COLOR_OFFSET
+@group(0) @binding(0) var<uniform> u: S;
+@compute @workgroup_size(1)
+fn cs() { let x = u.fgColor + u.fg_color; }

@@ -1,0 +1,44 @@
+// Every mistake below is one message, at its own place. What follows from it is none: uses of a name whose declaration
+// is wrong, calls of a function whose signature is, a function without an end because its `return` is wrong.
+fn wrong_value() -> f32 { return 1; }                             //~ return value type does not match function return type
+fn unknown_name() -> f32 {
+  let x = nix;                                                    //~ undeclared identifier: nix
+  let y = x + 1.0;
+  return y;
+}
+fn mixed_types() -> f32 {
+  var x = 1 + 1.0;                                                //~ binary operator operand type mismatch (no implicit conversions in NpkSL)
+  x = 2.0;
+  x += 1.0;
+  return x;
+}
+fn unknown_type(p: Missing) -> f32 { return p.a * 2.0; }          //~ unknown type name: Missing
+fn calls_it() -> f32 {
+  return unknown_type(1.0) + undefined_fn(2.0);                   //~ unknown function or disallowed built-in: undefined_fn
+}
+struct Part { a: f32, b: Nope, };                                 //~ unknown type name: Nope
+fn uses_part(s: Part) -> f32 { return s.a + s.b + s.q; }
+fn gives_part() -> Part { var s: Part; s.a = 1.0; return s; }
+fn takes_one() -> f32 { let s = gives_part(); return s.a; }
+struct Count { n: atomic<u32>, };
+@group(0) @binding(0) var<storage, read> count: Count;            //~ atomics belong in var<storage, read_write> or var<workgroup>
+fn bump() -> u32 { return atomicLoad(&count.n); }
+const SIZE: i32 = 2.0;                                            //~ const initializer type mismatch (no implicit cast)
+fn uses_size() -> i32 { return SIZE * 2; }
+fn conditions() -> f32 {
+  if 1 { return 1.0; }                                            //~ if condition must have type bool
+  let w: i32 = 2.0;                                               //~ let/const initializer type does not match annotation
+  var v: array<f32, 0>;                                           //~ fixed array length must be a constant in 1..65536
+  v[0] = f32(w);
+  return v[0];
+}
+@fragment
+fn fs(@location(0) uv: vec2<f32>, @location(1) n: Missing) -> @location(0) vec4<f32> {    //~ unknown type name: Missing
+  return vec4<f32>(uv, n.x, 1.0);
+}
+@compute @workgroup_size(1)
+fn cs() {
+  let q = wrong_value(1);                                         //~ user function call argument count mismatch
+  let r = q;
+  shared_flag = 1u;                                               //~ left-hand side of assignment is not a mutable variable or writable buffer
+}

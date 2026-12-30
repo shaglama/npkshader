@@ -183,7 +183,7 @@ fn vs(@builtin(vertex_index) v: f32) -> @builtin(position) vec4<f32> { return ve
 @fragment
 fn f2(@builtin(vertex_index) v: u32) -> @location(0) vec4<f32> { return vec4<f32>(1.0); }
 
-//! 2 entry point has two parameters for the same @builtin
+//! 2 @builtin is used twice in the same interface
 @compute @workgroup_size(1)
 fn cs(@builtin(workgroup_id) a: vec3<u32>, @builtin(workgroup_id) b: vec3<u32>) { }
 
@@ -689,3 +689,82 @@ fn g(u: vec2<f32>, r: vec2<f32>, t: f32) -> vec4<f32> {
 if t > 1.0 {
 discard; }
 return vec4<f32>(0.0); }
+
+//! 1 derivatives and textureSample are only available in @fragment
+fn slope(x: f32) -> f32 { return dpdx(x); }
+@vertex
+fn vs(@location(0) x: f32) -> @builtin(position) vec4<f32> { return vec4<f32>(slope(x)); }
+
+//! 5 derivatives and textureSample are only available in @fragment
+@group(0) @binding(0) var t: texture_2d<f32>;
+@group(0) @binding(1) var s: sampler;
+@compute @workgroup_size(1)
+fn cs() {
+  let c = textureSample(t, s, vec2<f32>(0.5, 0.5)); }
+
+//! 4 atomics, barriers and storage textures are only available in @compute
+struct A { n: atomic<u32>, };
+@group(0) @binding(0) var<storage, read_write> a: A;
+@fragment
+fn fs() -> @location(0) vec4<f32> { return vec4<f32>(f32(atomicLoad(&a.n))); }
+
+//! 1 atomics, barriers and storage textures are only available in @compute
+fn wait() { workgroupBarrier(); }
+@vertex
+fn vs() -> @builtin(position) vec4<f32> { wait(); return vec4<f32>(0.0); }
+
+//! 3 atomics, barriers and storage textures are only available in @compute
+@group(0) @binding(0) var o: texture_storage_2d<rgba8unorm, write>;
+@fragment
+fn fs() -> @location(0) vec4<f32> { textureStore(o, vec2<i32>(0, 0), vec4<f32>(1.0)); return vec4<f32>(1.0); }
+
+//! 1 var<workgroup> is only available in @compute
+var<workgroup> w: vec4<f32>;
+@fragment
+fn fs() -> @location(0) vec4<f32> { return w; }
+
+//! 1 GPU-only built-in is forbidden in @gui_fragment
+fn slope(x: f32) -> f32 { return dpdx(x); }
+@gui_fragment
+fn g(uv: vec2<f32>, r: vec2<f32>, t: f32) -> vec4<f32> { return vec4<f32>(slope(uv.x)); }
+
+//! 2 built-in function is forbidden in @gui_fragment (no Q16.16 runtime equivalent)
+@gui_fragment
+fn g(uv: vec2<f32>, r: vec2<f32>, t: f32) -> vec4<f32> { return vec4<f32>(asin(uv.x)); }
+
+//! 2 @gui_fragment has its own push constants (rect_px, time_s): pass values through params
+struct P { k: f32, };
+@push_constant var pc: P;
+@gui_fragment
+fn g(uv: vec2<f32>, r: vec2<f32>, t: f32) -> vec4<f32> { return vec4<f32>(uv, pc.k, 1.0); }
+
+//! 2 @builtin is not available in this stage and direction, or has another type
+@fragment
+fn fs(@builtin(vertex_index) i: u32) -> @location(0) vec4<f32> { return vec4<f32>(f32(i)); }
+
+//! 2 @builtin is not available in this stage and direction, or has another type
+@fragment
+fn fs(@builtin(position) p: vec2<f32>) -> @location(0) vec4<f32> { return vec4<f32>(p, p); }
+
+//! 2 @location needs a numeric scalar or vector of a vertex or fragment entry point
+@compute @workgroup_size(1)
+fn cs(@location(0) x: f32) { }
+
+//! 1 @builtin is used twice in the same interface
+struct In { @builtin(position) a: vec4<f32>, @builtin(position) b: vec4<f32>, };
+@fragment
+fn fs(i: In) -> @location(0) vec4<f32> { return i.a + i.b; }
+
+//! ok
+// The same rules, kept: each in its own stage, through a helper.
+@group(0) @binding(0) var t: texture_2d<f32>;
+@group(0) @binding(1) var s: sampler;
+struct A { n: atomic<u32>, };
+@group(0) @binding(2) var<storage, read_write> a: A;
+var<workgroup> w: vec4<f32>;
+fn tex(uv: vec2<f32>) -> vec4<f32> { return textureSample(t, s, uv) + vec4<f32>(fwidth(uv.x)); }
+fn count() -> u32 { workgroupBarrier(); return atomicAdd(&a.n, 1u); }
+@fragment
+fn fs(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> { return tex(uv); }
+@compute @workgroup_size(1)
+fn cs() { w = vec4<f32>(f32(count())); }

@@ -1,0 +1,26 @@
+// What an entry point may not have in its stage, found while editing: all of it, not only the first.
+struct Out {
+  @builtin(position) pos: vec4<f32>,
+  @location(0) a: vec2<f32>,
+  @location(0) b: vec2<f32>,                                      //~ @location is used twice in the same interface
+  c: f32,                                                         //~ entry-point input or output needs @location or @builtin
+  @location(32) d: f32,                                           //~ @location is a constant integer from 0 to 31
+  @location(2) e: bool,                                           //~ @location needs a numeric scalar or vector of a vertex or fragment entry point
+};
+struct Shared { n: atomic<u32>, };
+@group(0) @binding(0) var<storage, read_write> shared_n: Shared;
+@group(0) @binding(1) var t: texture_2d<f32>;
+@group(0) @binding(2) var s: sampler;
+var<workgroup> tile: vec4<f32>;                                   //~ var<workgroup> is only available in @compute
+fn helper(p: vec2<f32>) -> vec4<f32> {
+  return textureSample(t, s, p);                                  //~ derivatives and textureSample are only available in @fragment
+}
+@vertex
+fn vs(@builtin(vertex_index) i: u32, @builtin(front_facing) f: bool) -> Out {    //~ @builtin is not available in this stage and direction, or has another type
+  var o: Out;
+  o.pos = helper(vec2<f32>(f32(i), 0.0)) + tile;
+  o.a = vec2<f32>(f32(atomicAdd(&shared_n.n, 1u)), 0.0);          //~ atomics, barriers and storage textures are only available in @compute
+  return o;
+}
+@fragment
+fn fs(@location(0) a: vec2<f32>) -> @location(0) vec4<f32> { return helper(a); }

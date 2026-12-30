@@ -248,12 +248,26 @@ func:test_self_check = int32() never fails {
 
 // --- 4. What the Emitter Refuses -------------------------------------------
 
+func:error_tag = int32(Error:e) never fails {
+    pick (e) {
+        (EShdType)           { pass 1i32; },
+        (EShdPurity)         { pass 2i32; },
+        (EShdLayout)         { pass 3i32; },
+        (EShdUnsupported)    { pass 4i32; },
+        (EShdIrInvalid)      { pass 5i32; },
+        (EShdLoopBound)      { pass 6i32; },
+        (EShdModuleTooLarge) { pass 7i32; },
+        (*)                  { pass 95i32; }
+    }
+};
+
 // Emits `src` after the passes selected by `passes` (1 = S2/S3, 2 = S1/S4): 0 = emitted, else a tag for the
-// error; the diagnostic must have code `want` and start with `head`, so a test cannot pass for another reason.
+// error; the diagnostic must have code `want` and start with `head`, so a test cannot pass for another reason. The rules
+// on entry points are entry_interface.npk's, which the front end runs first.
 func:refusal = int32(string:src, uint32:passes, DiagCode:want, string:head, ShaderLimits:lim) never fails {
     DiagList:dl = raw diag_list_new(64i64);
     Result<NpkShaderIR>:rir = front_end(src, SHADER_DEFAULT_LIMITS, @dl);
-    if (rir.is_error) { pass 90i32; }        // the front end must let it through
+    if (rir.is_error) { pass is (raw has_diag(@dl, want, head)) : (raw error_tag(rir.err)) : 90i32; }
     NpkShaderIR:ir = move(rir.value);
     if ((passes & 1u32) != 0u32) {
         Result<PassS2S3Report>:r = verify_uniformity_and_loops(@ir, SHADER_DEFAULT_LIMITS, @dl);
@@ -269,16 +283,7 @@ func:refusal = int32(string:src, uint32:passes, DiagCode:want, string:head, Shad
     Result<List<uint32>>:r = emit_spirv_1_6_words(@ir, @plan, lim, @dl);
     if (!r.is_error) { pass 0i32; }
     if (!(raw has_diag(@dl, want, head))) { pass 94i32; }
-    pick (r.err) {
-        (EShdType)           { pass 1i32; },
-        (EShdPurity)         { pass 2i32; },
-        (EShdLayout)         { pass 3i32; },
-        (EShdUnsupported)    { pass 4i32; },
-        (EShdIrInvalid)      { pass 5i32; },
-        (EShdLoopBound)      { pass 6i32; },
-        (EShdModuleTooLarge) { pass 7i32; },
-        (*)                  { pass 95i32; }
-    }
+    pass raw error_tag(r.err);
 };
 
 func:test_refusals = int32() never fails {
@@ -293,7 +298,7 @@ func:test_refusals = int32() never fails {
     if ((raw refusal("@fragment fn f(@builtin(vertex_index) i: u32) -> @location(0) vec4<f32> { return vec4<f32>(f32(i)); }\n", 3u32, DiagCode.EShdType, "@builtin is not available", lim)) != 1i32) { pass 73i32; }
     if ((raw refusal("@fragment fn f(@builtin(position) p: vec2<f32>) -> @location(0) vec4<f32> { return vec4<f32>(p, p); }\n", 3u32, DiagCode.EShdType, "@builtin is not available", lim)) != 1i32) { pass 74i32; }
 
-    // Stage rules the front end does not check, directly and through a helper.
+    // Stage rules, directly and through a helper.
     string:sampled = string_concat(tex, "fn h(p: vec2<f32>) -> vec4<f32> { return textureSample(t, s, p); }\n@vertex fn v() -> @builtin(position) vec4<f32> { return h(vec2<f32>(0.0, 0.0)); }\n");
     if ((raw refusal(sampled, 3u32, DiagCode.EShdPurity, "derivatives and textureSample", lim)) != 2i32) { pass 75i32; }
     if ((raw refusal("@vertex fn v(@location(0) x: f32) -> @builtin(position) vec4<f32> { return vec4<f32>(dpdx(x)); }\n", 3u32, DiagCode.EShdPurity, "derivatives and textureSample", lim)) != 2i32) { pass 76i32; }
@@ -308,6 +313,20 @@ func:test_refusals = int32() never fails {
     if ((raw refusal(two, 3u32, DiagCode.EShdUnsupported, "two entry points of one stage", lim)) != 4i32) { pass 79i32; }
     if ((raw refusal("struct P { k: f32, };\n@push_constant var p: P;\n@gui_fragment fn g(uv: vec2<f32>, r: vec2<f32>, t: f32) -> vec4<f32> { return vec4<f32>(uv, t, p.k); }\n", 3u32, DiagCode.EShdLayout, "@gui_fragment has its own push", lim)) != 3i32) { pass 80i32; }
     if ((raw refusal("fn lonely(x: f32) -> f32 { return x; }\n", 3u32, DiagCode.EShdUnsupported, "a SPIR-V module needs an entry", lim)) != 4i32) { pass 81i32; }
+
+    // IR from elsewhere is held to the same rules: here a fragment shader that claims to be a vertex shader.
+    DiagList:dl = raw diag_list_new(64i64);
+    Result<NpkShaderIR>:rir = safe_ir(string_concat(frag, "{ return vec4<f32>(fwidth(uv), uv); }\n"), lim, @dl);
+    if (rir.is_error) { pass 82i32; }
+    NpkShaderIR:other = move(rir.value);
+    Result<ModuleLayoutPlan>:rp = solve_module_layouts(@other, BundleLayout.Scalar, lim, @dl);
+    if (rp.is_error) { pass 82i32; }
+    ModuleLayoutPlan:plan = move(rp.value);
+    other.entries[0i64].stage = ShaderStage.Vertex;
+    other.funcs[0i64].entry_stage = ShaderStage.Vertex;
+    Result<List<uint32>>:spv = emit_spirv_1_6_words(@other, @plan, lim, @dl);
+    if (!spv.is_error) { pass 82i32; }
+    if (((raw error_tag(spv.err)) != 2i32) || (!(raw has_diag(@dl, DiagCode.EShdPurity, "derivatives and textureSample")))) { pass 82i32; }
 
     // IR that skipped a safety pass never becomes SPIR-V.
     string:buf = "struct B { p: i32, q: i32, n: array<i32, 4>, };\n@group(0) @binding(0) var<storage, read_write> b: B;\n@compute @workgroup_size(1) fn c() ";

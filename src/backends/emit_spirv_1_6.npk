@@ -44,6 +44,7 @@ pub use "./spirv_ops.npk".{
     SPIRV_MAGIC, SPIRV_VERSION_1_6, SPIRV_HEADER_WORDS, SPIRV_MAX_INST_WORDS, SpirvTail, SpirvOpShape,
     spirv_op_shape, spirv_word_count_ok, spirv_op_word
 };
+use "../sema_safety/entry_interface.npk".*;
 use "./spirv_ops.npk".*;
 use "../contracts/block_order.npk".*;
 
@@ -334,30 +335,26 @@ pub struct:SpirvBuiltinVar = {
     ShaderTypeId:ty;
 };
 
-func:builtin_var = SpirvBuiltinVar(bool:ok, uint32:number, ShaderTypeId:ty) pure never fails {
-    pass SpirvBuiltinVar{ ok: ok, number: number, ty: ty };
+func:builtin_number = uint32(BuiltinKind:bk, bool:is_input) pure never fails {
+    pick (bk) {
+        (BuiltinKind.Position)             { pass is (is_input) : 15u32 : 0u32; },       // FragCoord, Position
+        (BuiltinKind.VertexIndex)          { pass 42u32; },
+        (BuiltinKind.InstanceIndex)        { pass 43u32; },
+        (BuiltinKind.FrontFacing)          { pass 17u32; },
+        (BuiltinKind.FragDepth)            { pass 22u32; },
+        (BuiltinKind.GlobalInvocationId)   { pass 28u32; },
+        (BuiltinKind.LocalInvocationId)    { pass 27u32; },
+        (BuiltinKind.LocalInvocationIndex) { pass 29u32; },
+        (BuiltinKind.WorkgroupId)          { pass 26u32; },
+        (BuiltinKind.NumWorkgroups)        { pass 24u32; },
+        (BuiltinKind.None)                 { pass 0u32; }
+    }
 };
 
 pub func:spirv_builtin_var = SpirvBuiltinVar(BuiltinKind:bk, ShaderStage:st, bool:is_input) pure never fails {
-    bool:vert = (st == ShaderStage.Vertex);
-    bool:frag = (st == ShaderStage.Fragment);
-    bool:comp = (st == ShaderStage.Compute);
-    pick (bk) {
-        (BuiltinKind.Position) {
-            if (is_input) { pass raw builtin_var(frag, 15u32, TY_VEC4_F32); }                // FragCoord
-            pass raw builtin_var(vert, 0u32, TY_VEC4_F32);
-        },
-        (BuiltinKind.VertexIndex)          { pass raw builtin_var(vert && is_input, 42u32, TY_U32); },
-        (BuiltinKind.InstanceIndex)        { pass raw builtin_var(vert && is_input, 43u32, TY_U32); },
-        (BuiltinKind.FrontFacing)          { pass raw builtin_var(frag && is_input, 17u32, TY_BOOL); },
-        (BuiltinKind.FragDepth)            { pass raw builtin_var(frag && (!is_input), 22u32, TY_F32); },
-        (BuiltinKind.GlobalInvocationId)   { pass raw builtin_var(comp && is_input, 28u32, TY_VEC3_U32); },
-        (BuiltinKind.LocalInvocationId)    { pass raw builtin_var(comp && is_input, 27u32, TY_VEC3_U32); },
-        (BuiltinKind.LocalInvocationIndex) { pass raw builtin_var(comp && is_input, 29u32, TY_U32); },
-        (BuiltinKind.WorkgroupId)          { pass raw builtin_var(comp && is_input, 26u32, TY_VEC3_U32); },
-        (BuiltinKind.NumWorkgroups)        { pass raw builtin_var(comp && is_input, 24u32, TY_VEC3_U32); },
-        (BuiltinKind.None)                 { pass raw builtin_var(false, 0u32, NO_TYPE); }
-    }
+    ShaderTypeId:ty = raw builtin_value_type(bk, st, is_input);
+    bool:ok = (ty.id != NO_TYPE.id);
+    pass SpirvBuiltinVar{ ok: ok, number: is (ok) : (raw builtin_number(bk, is_input)) : 0u32, ty: ty };
 };
 
 func:storage_class_of = uint32(AddressSpace:sp) pure never fails {
@@ -445,8 +442,6 @@ struct:FnInstance = {
     int64:globals_count;
     int64:calls_start;    // range in `calls` (instance indices)
     int64:calls_count;
-    IrInstId:fragment_only;
-    IrInstId:compute_only;
     int64:io_start;       // entry points: range in `io_vars`
     int64:io_count;
     bool:gui_push;        // the entry point reads the `@gui_fragment` push-constant block
@@ -505,7 +500,6 @@ struct:SpvEmitter = {
     List<int64>:param_io;             // entry points: first input variable of each parameter
     List<uint32>:in_vars;
     List<uint32>:out_vars;
-    List<int32>:io_slots;             // location/index pairs taken, to refuse duplicates
 
     // Of a module with debug information
     int64:file_count;                 // source modules; 0 = no debug information
@@ -1429,9 +1423,6 @@ func:load_handle = uint32(
     int32:gi = relay resolve_handle(em, ir, x, diags);
     uint32:var_id = relay use_global(em, ir, plan, gi => int64, diags);
     uint32:ty = relay spv_type(em, ir, plan, ir.globals[gi => int64].ty, TV_LOGICAL);
-    if (ir.types.types[ir.globals[gi => int64].ty.id => int64].kind == ShaderTypeKind.StorageTexture2d) {
-        em.fns[em.cur_fn].compute_only = x;
-    }
     pass raw val_op(em, OP_LOAD, ty, 1i64, var_id, 0u32, 0u32, 0u32);
 };
 
@@ -1450,13 +1441,11 @@ func:emit_builtin = uint32(
     uint32:v2 = raw value_id(em, a2);
 
     if (bf == BuiltinFunc.WorkgroupBarrier) {
-        em.fns[em.cur_fn].compute_only = x;
         uint32:sc = raw const_u32(em, SCOPE_WORKGROUP);
         drop eff_op(em, OP_CONTROL_BARRIER, 3i64, sc, sc, raw const_u32(em, SEM_ACQ_REL_WORKGROUP), 0u32);
         pass 0u32;
     }
     if (bf == BuiltinFunc.StorageBarrier) {
-        em.fns[em.cur_fn].compute_only = x;
         uint32:sc = raw const_u32(em, SCOPE_WORKGROUP);
         drop eff_op(em, OP_CONTROL_BARRIER, 3i64, sc, sc, raw const_u32(em, SEM_ACQ_REL_UNIFORM), 0u32);
         pass 0u32;
@@ -1470,7 +1459,6 @@ func:emit_builtin = uint32(
         uint32:si_ty = raw intern(em, OP_TYPE_SAMPLED_IMAGE, false, k[0i64...1i64]);
         uint32:si = raw val_op(em, OP_SAMPLED_IMAGE, si_ty, 2i64, img, smp, 0u32, 0u32);
         if (bf == BuiltinFunc.TextureSample) {
-            em.fns[em.cur_fn].fragment_only = x;       // derivatives exist in fragment shaders only
             pass raw val_op(em, OP_IMAGE_SAMPLE_IMPLICIT_LOD, ty, 2i64, si, v2, 0u32, 0u32);
         }
         uint32:lod = raw value_id(em, ir.arg_vals[es +% 3i64]);
@@ -1505,7 +1493,6 @@ func:emit_builtin = uint32(
 
     uint32:dop = raw derivative_op(bf);
     if (dop != 0u32) {
-        em.fns[em.cur_fn].fragment_only = x;
         if (dop >= OP_DPDX_FINE) { em.uses_derivative_control = true; }
         pass raw val_op(em, dop, ty, 1i64, v0, 0u32, 0u32, 0u32);
     }
@@ -1539,7 +1526,6 @@ func:emit_atomic = uint32(
     SpvEmitter->:em, NpkShaderIR->:ir, ModuleLayoutPlan->:plan, IrInstId:x, DiagList->:diags
 ) {
     IrInst:ins = ir.insts[x.id => int64];
-    em.fns[em.cur_fn].compute_only = x;
     MemBase:base = relay global_base(em, ir, plan, ins.imm_i32, diags);
     ShaderTypeId:leaf = relay step_leaf_type(ir, ins, ir.globals[ins.imm_i32 => int64].ty);
     ScalarKind:sk = ir.types.types[leaf.id => int64].scalar;
@@ -1743,7 +1729,6 @@ func:blank_instance = FnInstance(int32:func_idx, int32:entry_idx, uint32:id) pur
     pass FnInstance{
         func_idx: func_idx, entry_idx: entry_idx, id: id, next_same: -1i32,
         binds_start: 0i64, globals_start: 0i64, globals_count: 0i64, calls_start: 0i64, calls_count: 0i64,
-        fragment_only: NO_IR_INST, compute_only: NO_IR_INST,
         io_start: 0i64, io_count: 0i64, gui_push: false, writes_depth: false
     };
 };
@@ -1777,36 +1762,7 @@ func:new_io_var = uint32(
     ShaderType:t = ir.types.types[m.ty.id => int64];
     SpirvBuiltinVar:bv = raw spirv_builtin_var(m.builtin, st, is_input);
     bool:is_builtin = (m.builtin != BuiltinKind.None);
-    if (is_builtin) {
-        if ((!bv.ok) || (bv.ty.id != m.ty.id)) {
-            drop emit_err(diags, DiagCode.EShdType, m.span, "@builtin is not available in this stage and direction, or has another type");
-            fail EShdType;
-        }
-    } else {
-        if (!m.has_location) {
-            drop emit_err(diags, DiagCode.EShdType, m.span, "entry-point input or output needs @location or @builtin");
-            fail EShdType;
-        }
-        if ((m.location < 0i32) || (m.location > 31i32)) {
-            drop emit_err(diags, DiagCode.EShdType, m.span, "@location is a constant integer from 0 to 31");
-            fail EShdType;
-        }
-        if (((t.kind != ShaderTypeKind.Scalar) && (t.kind != ShaderTypeKind.Vector)) || (t.scalar == ScalarKind.Bool)
-            || (m.blend_src < 0i32) || (m.blend_src > 1i32) || (st == ShaderStage.Compute)) {
-            drop emit_err(diags, DiagCode.EShdType, m.span, "@location needs a numeric scalar or vector of a vertex or fragment entry point");
-            fail EShdType;
-        }
-        int32:slot = ((m.location *% 2i32) +% m.blend_src) *% 2i32 +% (is (is_input) : 1i32 : 0i32);
-        int64:k = 0i64;
-        while (k < em.io_slots.count) decreases (em.io_slots.count - k) {
-            if (em.io_slots[k] == slot) {
-                drop emit_err(diags, DiagCode.EShdLayout, m.span, "@location is used twice in the same interface");
-                fail EShdLayout;
-            }
-            k = k +% 1i64;
-        }
-        drop list_push(@em.io_slots, slot);
-    }
+    if (is_builtin && (!bv.ok)) { fail EShdIrInvalid; }          // `check_entry_interfaces` has seen to the rest
 
     uint32:ty = relay spv_type(em, ir, plan, m.ty, TV_LOGICAL);
     uint32:id = raw new_variable(em, SEC_TYPES, is (is_input) : SC_INPUT : SC_OUTPUT, ty);
@@ -1848,14 +1804,6 @@ func:declare_io = NIL(
         k = k +% 1i64;
     }
     pass NIL;
-};
-
-func:param_as_member = StructFieldMeta(IrParam:p) never fails {
-    pass StructFieldMeta{
-        name_idx: p.name_idx, ty: p.ty, has_range: false, range_lo_bits: 0u32, range_hi_bits: 0u32,
-        has_location: p.has_location, location: p.location, builtin: p.builtin, interp: p.interp,
-        has_blend_src: p.has_blend_src, blend_src: p.blend_src, span: p.span
-    };
 };
 
 func:declare_entry_io = NIL(
@@ -2240,7 +2188,6 @@ func:emit_function = NIL(
     drop list_clear(@em.param_io);
     drop list_clear(@em.in_vars);
     drop list_clear(@em.out_vars);
-    drop list_clear(@em.io_slots);
     em.fns[fi].globals_start = em.used_globals.count;
     em.fns[fi].calls_start = em.calls.count;
     em.fns[fi].io_start = em.io_vars.count;
@@ -2323,7 +2270,6 @@ func:execution_model = uint32(ShaderStage:st) pure never fails {
 func:finish_entry = NIL(SpvEmitter->:em, NpkShaderIR->:ir, int64:fi, DiagList->:diags) {
     FnInstance:fx = em.fns[fi];
     IrEntryPoint:ep = ir.entries[fx.entry_idx => int64];
-    bool:is_frag = (ep.stage == ShaderStage.Fragment);
 
     List<int32>:seen = raw filled_words(em.fns.count, 0i32);
     List<int32>:used = raw filled_words(ir.globals.count, 0i32);
@@ -2335,14 +2281,6 @@ func:finish_entry = NIL(SpvEmitter->:em, NpkShaderIR->:ir, int64:fi, DiagList->:
     while ((head < work.count) && (head < cap)) decreases (cap - head) {
         FnInstance:w = em.fns[work[head] => int64];
         head = head +% 1i64;
-        if ((w.fragment_only.id >= 0i32) && (!is_frag)) {
-            drop emit_err(diags, DiagCode.EShdPurity, ir.insts[w.fragment_only.id => int64].span, "derivatives and textureSample are only available in @fragment");
-            fail EShdPurity;
-        }
-        if ((w.compute_only.id >= 0i32) && (ep.stage != ShaderStage.Compute)) {
-            drop emit_err(diags, DiagCode.EShdPurity, ir.insts[w.compute_only.id => int64].span, "atomics, barriers and storage textures are only available in @compute");
-            fail EShdPurity;
-        }
         int64:k = 0i64;
         while (k < w.globals_count) decreases (w.globals_count - k) {
             used[em.used_globals[w.globals_start +% k] => int64] = 1i32;
@@ -2371,14 +2309,6 @@ func:finish_entry = NIL(SpvEmitter->:em, NpkShaderIR->:ir, int64:fi, DiagList->:
     int64:gi = 0i64;
     while (gi < ir.globals.count) decreases (ir.globals.count - gi) {
         if (used[gi] != 0i32) {
-            if ((ir.globals[gi].space == AddressSpace.Workgroup) && (ep.stage != ShaderStage.Compute)) {
-                drop emit_err(diags, DiagCode.EShdPurity, ir.globals[gi].span, "var<workgroup> is only available in @compute");
-                fail EShdPurity;
-            }
-            if ((ir.globals[gi].space == AddressSpace.PushConstant) && fx.gui_push) {
-                drop emit_err(diags, DiagCode.EShdLayout, ir.globals[gi].span, "@gui_fragment has its own push constants (rect_px, time_s): pass values through params");
-                fail EShdLayout;
-            }
             uint32:g_id = em.global_ids[gi];
             drop list_push(@ops, g_id);
         }
@@ -2500,7 +2430,6 @@ func:init_emitter = SpvEmitter(NpkShaderIR->:ir, BundleLayout:bundle, int64:file
         param_io: raw list_init::<int64>(8i64),
         in_vars: raw list_init::<uint32>(8i64),
         out_vars: raw list_init::<uint32>(8i64),
-        io_slots: raw list_init::<int32>(8i64),
         file_count: file_count,
         here: NO_SPAN,
         last_line: NO_SPAN,
@@ -2576,6 +2505,10 @@ func:emit_module = List<uint32>(
 ) {
     relay verify_ir_module(ir, lim);
     if (plan.globals.count != ir.globals.count) { fail EShdLayout; }     // solved for another module
+    InterfaceReport:io = raw check_entry_interfaces(ir, diags);
+    if (io.purity_errors > 0i32) { fail EShdPurity; }
+    if (io.layout_errors > 0i32) { fail EShdLayout; }
+    if (io.type_errors > 0i32)   { fail EShdType; }
     SpvEmitter:em = relay init_emitter(ir, plan.bundle_layout, sources.modules.count, lim);
 
     int64:en = ir.entries.count;

@@ -815,7 +815,7 @@ func:is_addr_of_builtin = bool(string:nm) never fails {
 func:parse_expr_or_type = EtResult(
     Parser->:ps, TokenStream->:ts, DiagList->:diags, int32:base_depth, bool:start_in_type
 ) never fails {
-    List<EtFrame>:frames = raw list_init::<EtFrame>(32i64);
+    List<EtFrame>:frames = raw list_init::<EtFrame>(4i64);        // grows; a large one costs a system call
     int64:fsp = 0i64;
     List<AstExprId>:arg_stack = raw list_init::<AstExprId>(16i64);
     int64:asp = 0i64;
@@ -2075,7 +2075,7 @@ func:parse_block = AstStmtId(
     }
     drop bump(ps, ts); // consume '{'
 
-    List<StmtFrame>:frames = raw list_init::<StmtFrame>(32i64);
+    List<StmtFrame>:frames = raw list_init::<StmtFrame>(4i64);
     int64:fsp = 0i64;
     List<AstStmtId>:stmt_stack = raw list_init::<AstStmtId>(64i64);
     int64:ssp = 0i64;
@@ -3103,9 +3103,9 @@ pub func:parse_npksl_tokens = AstModule(
             import_paths: raw list_init::<string>(4i64),
             import_items: raw list_init::<int32>(8i64),
             types: raw list_init::<AstType>(32i64),
-            exprs: raw list_init::<AstExpr>(64i64),
+            exprs: raw list_init::<AstExpr>((ts.tokens.count / 2i64) +% 16i64),
             expr_args: raw list_init::<AstExprId>(32i64),
-            stmts: raw list_init::<AstStmt>(32i64),
+            stmts: raw list_init::<AstStmt>((ts.tokens.count / 10i64) +% 16i64),
             stmt_list: raw list_init::<AstStmtId>(32i64),
             switch_cases: raw list_init::<AstSwitchCase>(8i64),
             struct_fields: raw list_init::<AstStructField>(16i64),
