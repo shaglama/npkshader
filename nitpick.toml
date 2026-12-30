@@ -64,6 +64,11 @@ stage = "program"
 path  = "tests/wp08_uniformity_loops"
 
 [[test]]
+name  = "wp09"
+stage = "program"
+path  = "tests/wp09_bounds_arith_sanitize"
+
+[[test]]
 name  = "wp33"
 stage = "program"
 path  = "tests/wp33_q16_rt"

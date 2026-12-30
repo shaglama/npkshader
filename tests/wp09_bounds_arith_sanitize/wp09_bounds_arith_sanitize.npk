@@ -1,0 +1,1084 @@
+// WP-SHD-09 (PORT-SHD-04, AT-SHD-09 & AT-SHD-10): Tests Pass S1 (fixed/runtime array,
+// vector, matrix, and textureLoad/textureStore bounds-clamping with empty-array skip and
+// sentinel preservation) and Pass S4 (i32/u32 div/mod sanitization, shift & 31u masking,
+// clamped f32 -> i32/u32 conversion with NaN -> 0, and @gui_fragment-only domain pins).
+// Includes a strict Tier 0 IR evaluator that FAILS immediately if any raw OOB access,
+// div-by-zero, INT32_MIN/-1, shift>=32, OOB/NaN float cast, or out-of-domain builtin executes!
+mod:wp09_bounds_arith_sanitize;
+
+use "../../src/sema_safety/bounds_arith_sanitize.npk".*;
+
+// --- Helpers for Building Valid Structured NpkShaderIR Fixtures ------------
+
+func:emit_cu32 = IrInstId(NpkShaderIR->:ir, IrBlockId:b, uint32:v, ShaderLimits:lim) {
+    IrInst:i = raw ir_blank_inst(IrOp.ConstU32, TY_U32, NO_SPAN);
+    i.imm_u32 = v;
+    pass relay ir_block_append_inst(ir, b, i, lim);
+};
+
+func:emit_ci32 = IrInstId(NpkShaderIR->:ir, IrBlockId:b, int32:v, ShaderLimits:lim) {
+    IrInst:i = raw ir_blank_inst(IrOp.ConstI32, TY_I32, NO_SPAN);
+    i.imm_i32 = v;
+    pass relay ir_block_append_inst(ir, b, i, lim);
+};
+
+func:emit_cf32 = IrInstId(NpkShaderIR->:ir, IrBlockId:b, uint32:bits, ShaderLimits:lim) {
+    IrInst:i = raw ir_blank_inst(IrOp.ConstF32, TY_F32, NO_SPAN);
+    i.imm_u32 = bits;
+    pass relay ir_block_append_inst(ir, b, i, lim);
+};
+
+func:emit_bin = IrInstId(
+    NpkShaderIR->:ir, IrBlockId:b, BinaryOp:op, ShaderTypeId:ty,
+    IrInstId:a, IrInstId:c, ShaderLimits:lim
+) {
+    IrInst:i = raw ir_blank_inst(IrOp.Binary, ty, NO_SPAN);
+    i.binary_op = op; i.op0 = a; i.op1 = c;
+    pass relay ir_block_append_inst(ir, b, i, lim);
+};
+
+func:emit_cast = IrInstId(
+    NpkShaderIR->:ir, IrBlockId:b, ShaderTypeId:dst_ty, IrInstId:v, ShaderLimits:lim
+) {
+    IrInst:i = raw ir_blank_inst(IrOp.Cast, dst_ty, NO_SPAN);
+    i.op0 = v;
+    pass relay ir_block_append_inst(ir, b, i, lim);
+};
+
+// --- Strict Unforgiving Tier-0 IR Evaluator (AT-SHD-09 / AT-SHD-10) --------
+// Represents any scalar or vec2/3/4 value as 4 raw 32-bit lanes (`lanes[0..3]`).
+// Traps (sets `trapped = true`) if ANY un-sanitized OOB index, div-by-zero, INT32_MIN/-1,
+// shift >= 32, or NaN/OOB float cast executes directly!
+
+#[derive(Copy)]
+struct:EvalVal = {
+    uint32:l0;
+    uint32:l1;
+    uint32:l2;
+    uint32:l3;
+};
+
+func:ev_scalar = EvalVal(uint32:x) pure never fails {
+    pass EvalVal{ l0: x, l1: 0u32, l2: 0u32, l3: 0u32 };
+};
+
+func:ev_lane = uint32(EvalVal:v, int64:k) pure never fails {
+    if (k == 0i64) { pass v.l0; }
+    if (k == 1i64) { pass v.l1; }
+    if (k == 2i64) { pass v.l2; }
+    pass v.l3;
+};
+
+func:ev_set_lane = EvalVal(EvalVal:v, int64:k, uint32:x) pure never fails {
+    EvalVal:r = v;
+    if (k == 0i64) { r.l0 = x; }
+    else if (k == 1i64) { r.l1 = x; }
+    else if (k == 2i64) { r.l2 = x; }
+    else { r.l3 = x; }
+    pass r;
+};
+
+// Pure integer IEEE-754 f32 total-order compare helpers (no host floats!):
+// Returns -2 if either is NaN, else -1 (<), 0 (==), +1 (>).
+func:f32_bits_is_nan = bool(uint32:b) pure never fails {
+    pass (((b & 2139095040u32) == 2139095040u32) && ((b & 8388607u32) != 0u32));
+};
+
+func:f32_bits_cmp = int32(uint32:a, uint32:b) pure never fails {
+    if ((raw f32_bits_is_nan(a)) || (raw f32_bits_is_nan(b))) { pass -2i32; }
+    // -0.0 == +0.0
+    uint32:az = is ((a & 2147483647u32) == 0u32) : 0u32 : a;
+    uint32:bz = is ((b & 2147483647u32) == 0u32) : 0u32 : b;
+    if (az == bz) { pass 0i32; }
+    // Order-preserving key: positive -> sign-flipped high bit, negative -> bitwise complement
+    uint32:ka = is ((az & 2147483648u32) != 0u32) : (~az) : (az ^ 2147483648u32);
+    uint32:kb = is ((bz & 2147483648u32) != 0u32) : (~bz) : (bz ^ 2147483648u32);
+    pass is (ka < kb) : -1i32 : 1i32;
+};
+
+struct:EvalState = {
+    bool:trapped;
+    int32:trap_code;
+    // Uniform buffer words (indices 0..7)
+    uint32[8]:uniform_words;
+    // Fixed array buffer with sentinel words on BOTH sides:
+    //   slot 0 = left sentinel (0xDEADBEEF)
+    //   slots 1..4 = 4-element fixed array
+    //   slot 5 = right sentinel (0xCAFEBABE)
+    uint32[6]:fixed_buf;
+    // Runtime storage buffer with sentinel words on BOTH sides:
+    //   slot 0 = left sentinel (0x11223344)
+    //   slots 1..rt_len = runtime array elements (rt_len in 0..4)
+    //   slot 5 = right sentinel (0x55667788)
+    uint32:rt_len;
+    uint32[6]:rt_buf;
+    // 2D Texture dimensions & mip levels for textureLoad verification
+    uint32:tex_levels;
+    uint32:tex_w;
+    uint32:tex_h;
+    uint32:last_tex_x;
+    uint32:last_tex_y;
+    uint32:last_tex_lvl;
+    EvalVal:ret_val;
+};
+
+func:eval_state_init = EvalState(uint32:rt_len) pure never fails {
+    pass EvalState{
+        trapped: false,
+        trap_code: 0i32,
+        uniform_words: [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32],
+        fixed_buf: [3735928559u32, 100u32, 200u32, 300u32, 400u32, 3405691582u32],
+        rt_len: rt_len,
+        rt_buf: [287454020u32, 10u32, 20u32, 30u32, 40u32, 1432778632u32],
+        tex_levels: 3u32,
+        tex_w: 8u32,
+        tex_h: 4u32,
+        last_tex_x: 999u32,
+        last_tex_y: 999u32,
+        last_tex_lvl: 999u32,
+        ret_val: EvalVal{ l0: 0u32, l1: 0u32, l2: 0u32, l3: 0u32 }
+    };
+};
+
+// Executes function `fi` of `ir` under strict trapping semantics (no silent clamping!).
+func:eval_func_strict = NIL(
+    NpkShaderIR->:ir, int64:fi, EvalState->:st
+) never fails {
+    int64:icnt = ir.insts.count;
+    int64:lcnt = ir.locals.count;
+    List<EvalVal>:vals = raw list_init::<EvalVal>(is (icnt > 0i64) : icnt : 1i64);
+    while (vals.count < icnt) decreases (icnt - vals.count) {
+        drop list_push(@vals, EvalVal{ l0: 0u32, l1: 0u32, l2: 0u32, l3: 0u32 });
+    }
+    List<EvalVal>:locs = raw list_init::<EvalVal>(is (lcnt > 0i64) : lcnt : 1i64);
+    while (locs.count < lcnt) decreases (lcnt - locs.count) {
+        drop list_push(@locs, EvalVal{ l0: 0u32, l1: 0u32, l2: 0u32, l3: 0u32 });
+    }
+
+    int64:b0 = ir.funcs[fi].block_start => int64;
+    int64:cur_bi = b0;
+    int64:steps = 1024i64;
+    while (steps > 0i64) decreases steps {
+        steps = steps -% 1i64;
+        IrBlock:blk = ir.blocks[cur_bi];
+        IrInstId:cur = blk.inst_head;
+        int64:ig = (blk.inst_count => int64) +% 1i64;
+        while ((cur.id >= 0i32) && (ig > 0i64)) decreases ig {
+            ig = ig -% 1i64;
+            int64:ii = cur.id => int64;
+            IrInst:ins = ir.insts[ii];
+            ShaderType:dt = ir.types.types[ins.ty.id => int64];
+            int64:dlanes = is (dt.kind == ShaderTypeKind.Vector) : (dt.lanes => int64) : 1i64;
+
+            pick (ins.op) {
+                (IrOp.ConstBool) { vals[ii] = raw ev_scalar(ins.imm_i32 =>! uint32); },
+                (IrOp.ConstI32)  { vals[ii] = raw ev_scalar(ins.imm_i32 =>! uint32); },
+                (IrOp.ConstU32)  { vals[ii] = raw ev_scalar(ins.imm_u32); },
+                (IrOp.ConstF32)  { vals[ii] = raw ev_scalar(ins.imm_u32); },
+                (IrOp.ConstZero) { vals[ii] = EvalVal{ l0: 0u32, l1: 0u32, l2: 0u32, l3: 0u32 }; },
+                (IrOp.LocalLoad) { vals[ii] = locs[ins.imm_i32 => int64]; },
+                (IrOp.LocalStore){ locs[ins.imm_i32 => int64] = vals[ins.op0.id => int64]; },
+                (IrOp.GlobalLoad){ vals[ii] = raw ev_scalar(ins.imm_i32 =>! uint32); }, // resource handle / uniform id
+                (IrOp.ArrayLength) { vals[ii] = raw ev_scalar(st.rt_len); },
+                (IrOp.Construct) {
+                    int64:es = ins.extra_start => int64;
+                    int64:ec = ins.extra_count => int64;
+                    EvalVal:out = EvalVal{ l0: 0u32, l1: 0u32, l2: 0u32, l3: 0u32 };
+                    if (ec == 1i64) {
+                        uint32:sv = vals[ir.arg_vals[es].id => int64].l0;
+                        out = EvalVal{ l0: sv, l1: sv, l2: sv, l3: sv };
+                    } else {
+                        int64:k = 0i64;
+                        while ((k < ec) && (k < 4i64)) decreases (ec - k) {
+                            out = raw ev_set_lane(out, k, vals[ir.arg_vals[es +% k].id => int64].l0);
+                            k = k +% 1i64;
+                        }
+                    }
+                    vals[ii] = out;
+                },
+                (IrOp.ElemExtract) {
+                    EvalVal:bv = vals[ins.op0.id => int64];
+                    ShaderType:bt = ir.types.types[ir.insts[ins.op0.id => int64].ty.id => int64];
+                    ShaderType:it = ir.types.types[ir.insts[ins.op1.id => int64].ty.id => int64];
+                    int64:ix = is (it.scalar == ScalarKind.I32)
+                        : ((vals[ins.op1.id => int64].l0 =>! int32) => int64)
+                        : (vals[ins.op1.id => int64].l0 => int64);
+                    int64:lim_n = is (bt.kind == ShaderTypeKind.Vector) : (bt.lanes => int64) : (bt.arr_len => int64);
+                    if ((ix < 0i64) || (ix >= lim_n)) { st.trapped = true; st.trap_code = 101i32; pass NIL; }
+                    vals[ii] = raw ev_scalar(raw ev_lane(bv, ix));
+                },
+                (IrOp.GlobalElemLoad) {
+                    int64:gi = ins.imm_i32 => int64;
+                    AddressSpace:gsp = ir.globals[gi].space;
+                    int64:ss = ins.extra_start => int64;
+                    int64:sc = ins.extra_count => int64;
+                    if (gsp == AddressSpace.Uniform) {
+                        int64:fld = ir.index_steps[ss].const_idx => int64;
+                        vals[ii] = raw ev_scalar(st.uniform_words[fld]);
+                    } else {
+                        // Storage struct: step 0 = field 0 (array), step 1 = array index!
+                        IrIndexStep:ast = ir.index_steps[ss +% (sc -% 1i64)];
+                        int64:ix = 0i64;
+                        if (ast.is_const) {
+                            ix = ast.const_idx => int64;
+                        } else {
+                            ShaderType:it = ir.types.types[ir.insts[ast.dyn_idx.id => int64].ty.id => int64];
+                            ix = is (it.scalar == ScalarKind.I32)
+                                : ((vals[ast.dyn_idx.id => int64].l0 =>! int32) => int64)
+                                : (vals[ast.dyn_idx.id => int64].l0 => int64);
+                        }
+                        ShaderType:gt = ir.types.types[ir.globals[gi].ty.id => int64];
+                        bool:is_rt = ir.types.structs[gt.struct_idx => int64].has_runtime_array;
+                        if (is_rt) {
+                            if ((st.rt_len == 0u32) || (ix < 0i64) || (ix >= (st.rt_len => int64))) {
+                                st.trapped = true; st.trap_code = 102i32; pass NIL;
+                            }
+                            vals[ii] = raw ev_scalar(st.rt_buf[1i64 +% ix]);
+                        } else {
+                            if ((ix < 0i64) || (ix >= 4i64)) {
+                                st.trapped = true; st.trap_code = 103i32; pass NIL;
+                            }
+                            vals[ii] = raw ev_scalar(st.fixed_buf[1i64 +% ix]);
+                        }
+                    }
+                },
+                (IrOp.GlobalElemStore) {
+                    int64:gi = ins.imm_i32 => int64;
+                    int64:ss = ins.extra_start => int64;
+                    int64:sc = ins.extra_count => int64;
+                    IrIndexStep:ast = ir.index_steps[ss +% (sc -% 1i64)];
+                    int64:ix = 0i64;
+                    if (ast.is_const) {
+                        ix = ast.const_idx => int64;
+                    } else {
+                        ShaderType:it = ir.types.types[ir.insts[ast.dyn_idx.id => int64].ty.id => int64];
+                        ix = is (it.scalar == ScalarKind.I32)
+                            : ((vals[ast.dyn_idx.id => int64].l0 =>! int32) => int64)
+                            : (vals[ast.dyn_idx.id => int64].l0 => int64);
+                    }
+                    uint32:wval = vals[ins.op0.id => int64].l0;
+                    ShaderType:gt = ir.types.types[ir.globals[gi].ty.id => int64];
+                    bool:is_rt = ir.types.structs[gt.struct_idx => int64].has_runtime_array;
+                    if (is_rt) {
+                        if ((st.rt_len == 0u32) || (ix < 0i64) || (ix >= (st.rt_len => int64))) {
+                            st.trapped = true; st.trap_code = 104i32; pass NIL;
+                        }
+                        st.rt_buf[1i64 +% ix] = wval;
+                    } else {
+                        if ((ix < 0i64) || (ix >= 4i64)) {
+                            st.trapped = true; st.trap_code = 105i32; pass NIL;
+                        }
+                        st.fixed_buf[1i64 +% ix] = wval;
+                    }
+                },
+                (IrOp.Binary) {
+                    ShaderType:lt = ir.types.types[ir.insts[ins.op0.id => int64].ty.id => int64];
+                    EvalVal:av = vals[ins.op0.id => int64];
+                    EvalVal:bv = vals[ins.op1.id => int64];
+                    EvalVal:out = EvalVal{ l0: 0u32, l1: 0u32, l2: 0u32, l3: 0u32 };
+                    int64:k = 0i64;
+                    while (k < dlanes) decreases (dlanes - k) {
+                        uint32:ua = raw ev_lane(av, k);
+                        uint32:ub = raw ev_lane(bv, k);
+                        int32:ia = ua =>! int32;
+                        int32:ib = ub =>! int32;
+                        uint32:res = 0u32;
+                        if (ins.binary_op == BinaryOp.Add)      { res = ua +% ub; }
+                        else if (ins.binary_op == BinaryOp.Sub) { res = ua -% ub; }
+                        else if (ins.binary_op == BinaryOp.BitAnd) { res = ua & ub; }
+                        else if (ins.binary_op == BinaryOp.Div) {
+                            if (lt.scalar == ScalarKind.U32) {
+                                if (ub == 0u32) { st.trapped = true; st.trap_code = 201i32; pass NIL; }
+                                res = ua / ub;
+                            } else if (lt.scalar == ScalarKind.I32) {
+                                int32:imin = (0i32 -% 2147483647i32) -% 1i32;
+                                if ((ib == 0i32) || ((ia == imin) && (ib == -1i32))) {
+                                    st.trapped = true; st.trap_code = 202i32; pass NIL;
+                                }
+                                res = (raw sanitize_wgsl_sdiv_i32(ia, ib)) =>! uint32;
+                            }
+                        } else if (ins.binary_op == BinaryOp.Mod) {
+                            if (lt.scalar == ScalarKind.U32) {
+                                if (ub == 0u32) { st.trapped = true; st.trap_code = 203i32; pass NIL; }
+                                res = ua % ub;
+                            } else if (lt.scalar == ScalarKind.I32) {
+                                int32:imin = (0i32 -% 2147483647i32) -% 1i32;
+                                if ((ib == 0i32) || ((ia == imin) && (ib == -1i32))) {
+                                    st.trapped = true; st.trap_code = 204i32; pass NIL;
+                                }
+                                res = (raw sanitize_wgsl_smod_i32(ia, ib)) =>! uint32;
+                            }
+                        } else if (ins.binary_op == BinaryOp.Shl) {
+                            if (ub >= 32u32) { st.trapped = true; st.trap_code = 205i32; pass NIL; }
+                            res = ua << ub;
+                        } else if (ins.binary_op == BinaryOp.Shr) {
+                            if (ub >= 32u32) { st.trapped = true; st.trap_code = 206i32; pass NIL; }
+                            if (lt.scalar == ScalarKind.I32) { res = (ia >> (ub =>! int32)) =>! uint32; }
+                            else { res = ua >> ub; }
+                        } else if (ins.binary_op == BinaryOp.Eq) {
+                            if (lt.scalar == ScalarKind.F32) {
+                                res = is ((raw f32_bits_cmp(ua, ub)) == 0i32) : 1u32 : 0u32;
+                            } else { res = is (ua == ub) : 1u32 : 0u32; }
+                        } else if (ins.binary_op == BinaryOp.Lt) {
+                            if (lt.scalar == ScalarKind.F32) {
+                                res = is ((raw f32_bits_cmp(ua, ub)) == -1i32) : 1u32 : 0u32;
+                            } else if (lt.scalar == ScalarKind.I32) { res = is (ia < ib) : 1u32 : 0u32; }
+                            else { res = is (ua < ub) : 1u32 : 0u32; }
+                        } else if (ins.binary_op == BinaryOp.Le) {
+                            if (lt.scalar == ScalarKind.F32) {
+                                int32:cm = raw f32_bits_cmp(ua, ub);
+                                res = is ((cm == -1i32) || (cm == 0i32)) : 1u32 : 0u32;
+                            } else if (lt.scalar == ScalarKind.I32) { res = is (ia <= ib) : 1u32 : 0u32; }
+                            else { res = is (ua <= ub) : 1u32 : 0u32; }
+                        } else if (ins.binary_op == BinaryOp.Gt) {
+                            if (lt.scalar == ScalarKind.F32) {
+                                res = is ((raw f32_bits_cmp(ua, ub)) == 1i32) : 1u32 : 0u32;
+                            } else if (lt.scalar == ScalarKind.I32) { res = is (ia > ib) : 1u32 : 0u32; }
+                            else { res = is (ua > ub) : 1u32 : 0u32; }
+                        } else if (ins.binary_op == BinaryOp.Ge) {
+                            if (lt.scalar == ScalarKind.F32) {
+                                int32:cm = raw f32_bits_cmp(ua, ub);
+                                res = is ((cm == 1i32) || (cm == 0i32)) : 1u32 : 0u32;
+                            } else if (lt.scalar == ScalarKind.I32) { res = is (ia >= ib) : 1u32 : 0u32; }
+                            else { res = is (ua >= ub) : 1u32 : 0u32; }
+                        }
+                        out = raw ev_set_lane(out, k, res);
+                        k = k +% 1i64;
+                    }
+                    vals[ii] = out;
+                },
+                (IrOp.Select) {
+                    ShaderType:ct = ir.types.types[ir.insts[ins.op0.id => int64].ty.id => int64];
+                    EvalVal:cv = vals[ins.op0.id => int64];
+                    EvalVal:fv = vals[ins.op1.id => int64];
+                    EvalVal:tv = vals[ins.op2.id => int64];
+                    EvalVal:out = EvalVal{ l0: 0u32, l1: 0u32, l2: 0u32, l3: 0u32 };
+                    int64:k = 0i64;
+                    while (k < dlanes) decreases (dlanes - k) {
+                        uint32:cb = is (ct.kind == ShaderTypeKind.Vector) : (raw ev_lane(cv, k)) : cv.l0;
+                        uint32:r = is (cb != 0u32) : (raw ev_lane(tv, k)) : (raw ev_lane(fv, k));
+                        out = raw ev_set_lane(out, k, r);
+                        k = k +% 1i64;
+                    }
+                    vals[ii] = out;
+                },
+                (IrOp.Cast) {
+                    ShaderType:st0 = ir.types.types[ir.insts[ins.op0.id => int64].ty.id => int64];
+                    EvalVal:sv = vals[ins.op0.id => int64];
+                    EvalVal:out = EvalVal{ l0: 0u32, l1: 0u32, l2: 0u32, l3: 0u32 };
+                    int64:k = 0i64;
+                    while (k < dlanes) decreases (dlanes - k) {
+                        uint32:x = raw ev_lane(sv, k);
+                        if ((st0.scalar == ScalarKind.F32) && (dt.scalar == ScalarKind.I32)) {
+                            // STRICT OpConvertFToS: TRAP on NaN or outside (-2^31, +2^31)!
+                            if ((raw f32_bits_is_nan(x))
+                                || ((raw f32_bits_cmp(x, F32_I32_MIN_BITS)) <= 0i32)
+                                || ((raw f32_bits_cmp(x, F32_I32_BOUND_BITS)) >= 0i32)) {
+                                st.trapped = true; st.trap_code = 207i32; pass NIL;
+                            }
+                            out = raw ev_set_lane(out, k, (raw sanitize_f32_bits_to_i32(x)) =>! uint32);
+                        } else if ((st0.scalar == ScalarKind.F32) && (dt.scalar == ScalarKind.U32)) {
+                            // STRICT OpConvertFToU: TRAP on NaN, < 0, or >= +2^32!
+                            if ((raw f32_bits_is_nan(x))
+                                || ((raw f32_bits_cmp(x, F32_ZERO_BITS)) < 0i32)
+                                || ((raw f32_bits_cmp(x, F32_U32_BOUND_BITS)) >= 0i32)) {
+                                st.trapped = true; st.trap_code = 208i32; pass NIL;
+                            }
+                            out = raw ev_set_lane(out, k, raw sanitize_f32_bits_to_u32(x));
+                        } else {
+                            out = raw ev_set_lane(out, k, x);
+                        }
+                        k = k +% 1i64;
+                    }
+                    vals[ii] = out;
+                },
+                (IrOp.BuiltinCall) {
+                    int64:es = ins.extra_start => int64;
+                    if (ins.builtin_fn == BuiltinFunc.TextureNumLevels) {
+                        vals[ii] = raw ev_scalar(st.tex_levels);
+                    } else if (ins.builtin_fn == BuiltinFunc.TextureDimensions) {
+                        uint32:w = st.tex_w;
+                        uint32:h = st.tex_h;
+                        if (ins.extra_count == 2i32) {
+                            uint32:lv = vals[ir.arg_vals[es +% 1i64].id => int64].l0;
+                            if (lv >= st.tex_levels) { st.trapped = true; st.trap_code = 301i32; pass NIL; }
+                            w = is ((st.tex_w >> lv) > 0u32) : (st.tex_w >> lv) : 1u32;
+                            h = is ((st.tex_h >> lv) > 0u32) : (st.tex_h >> lv) : 1u32;
+                        }
+                        vals[ii] = EvalVal{ l0: w, l1: h, l2: 0u32, l3: 0u32 };
+                    } else if (ins.builtin_fn == BuiltinFunc.TextureLoad) {
+                        EvalVal:cv = vals[ir.arg_vals[es +% 1i64].id => int64];
+                        uint32:lv = vals[ir.arg_vals[es +% 2i64].id => int64].l0;
+                        if (lv >= st.tex_levels) { st.trapped = true; st.trap_code = 302i32; pass NIL; }
+                        uint32:mw = is ((st.tex_w >> lv) > 0u32) : (st.tex_w >> lv) : 1u32;
+                        uint32:mh = is ((st.tex_h >> lv) > 0u32) : (st.tex_h >> lv) : 1u32;
+                        if ((cv.l0 >= mw) || (cv.l1 >= mh)) { st.trapped = true; st.trap_code = 303i32; pass NIL; }
+                        st.last_tex_x = cv.l0;
+                        st.last_tex_y = cv.l1;
+                        st.last_tex_lvl = lv;
+                        // Encode clamped `(lvl, x, y)` in returned pixel lanes for exact checking!
+                        vals[ii] = EvalVal{ l0: cv.l0, l1: cv.l1, l2: lv, l3: 1u32 };
+                    } else if ((ins.builtin_fn == BuiltinFunc.Sqrt) || (ins.builtin_fn == BuiltinFunc.InverseSqrt)
+                        || (ins.builtin_fn == BuiltinFunc.Log) || (ins.builtin_fn == BuiltinFunc.Log2)) {
+                        uint32:x = vals[ir.arg_vals[es].id => int64].l0;
+                        int32:cm = raw f32_bits_cmp(x, F32_ZERO_BITS);
+                        if (ins.builtin_fn == BuiltinFunc.Sqrt) {
+                            if (cm < 0i32) { st.trapped = true; st.trap_code = 401i32; pass NIL; }
+                        } else {
+                            if (cm <= 0i32) { st.trapped = true; st.trap_code = 402i32; pass NIL; }
+                        }
+                        vals[ii] = raw ev_scalar(F32_ONE_BITS); // valid-domain non-zero sentinel
+                    } else if (ins.builtin_fn == BuiltinFunc.Pow) {
+                        uint32:x = vals[ir.arg_vals[es].id => int64].l0;
+                        if ((raw f32_bits_cmp(x, F32_ZERO_BITS)) <= 0i32) {
+                            st.trapped = true; st.trap_code = 403i32; pass NIL;
+                        }
+                        vals[ii] = raw ev_scalar(F32_TWO_BITS);
+                    } else if (ins.builtin_fn == BuiltinFunc.Dot) {
+                        EvalVal:av = vals[ir.arg_vals[es].id => int64];
+                        // Zero vector iff both x==0 and y==0 (for our vec2 test)
+                        bool:is_z = ((av.l0 & 2147483647u32) == 0u32) && ((av.l1 & 2147483647u32) == 0u32);
+                        vals[ii] = raw ev_scalar(is (is_z) : F32_ZERO_BITS : F32_ONE_BITS);
+                    } else if (ins.builtin_fn == BuiltinFunc.Normalize) {
+                        EvalVal:av = vals[ir.arg_vals[es].id => int64];
+                        bool:is_z = ((av.l0 & 2147483647u32) == 0u32) && ((av.l1 & 2147483647u32) == 0u32);
+                        if (is_z) { st.trapped = true; st.trap_code = 404i32; pass NIL; }
+                        vals[ii] = av;
+                    } else if (ins.builtin_fn == BuiltinFunc.Min) {
+                        uint32:a = vals[ir.arg_vals[es].id => int64].l0;
+                        uint32:b = vals[ir.arg_vals[es +% 1i64].id => int64].l0;
+                        vals[ii] = raw ev_scalar(is ((raw f32_bits_cmp(a, b)) <= 0i32) : a : b);
+                    } else if (ins.builtin_fn == BuiltinFunc.Max) {
+                        uint32:a = vals[ir.arg_vals[es].id => int64].l0;
+                        uint32:b = vals[ir.arg_vals[es +% 1i64].id => int64].l0;
+                        vals[ii] = raw ev_scalar(is ((raw f32_bits_cmp(a, b)) >= 0i32) : a : b);
+                    } else if (ins.builtin_fn == BuiltinFunc.Step) {
+                        uint32:e = vals[ir.arg_vals[es].id => int64].l0;
+                        uint32:x = vals[ir.arg_vals[es +% 1i64].id => int64].l0;
+                        vals[ii] = raw ev_scalar(is ((raw f32_bits_cmp(x, e)) >= 0i32) : F32_ONE_BITS : F32_ZERO_BITS);
+                    } else if (ins.builtin_fn == BuiltinFunc.Saturate) {
+                        vals[ii] = raw ev_scalar(F32_ONE_BITS);
+                    }
+                },
+                (*) { }
+            }
+            cur = ins.next_inst;
+        }
+
+        if (blk.term_kind == IrTermKind.TermReturn) {
+            if (blk.term_val.id >= 0i32) { st.ret_val = vals[blk.term_val.id => int64]; }
+            pass NIL;
+        } else if (blk.term_kind == IrTermKind.TermBranch) {
+            cur_bi = blk.target0.id => int64;
+        } else if (blk.term_kind == IrTermKind.TermCondBranch) {
+            uint32:cv = vals[blk.term_val.id => int64].l0;
+            cur_bi = is (cv != 0u32) : (blk.target0.id => int64) : (blk.target1.id => int64);
+        } else {
+            pass NIL;
+        }
+    }
+    pass NIL;
+};
+
+// --- Test 1: Pure Scalar Pass S1 & S4 Reference Helpers --------------------
+
+func:test_pure_helpers = int32() never fails {
+    // Array clamps
+    if ((raw clamp_shader_array_index(-5i64, 4u32)) != 0u32)    { pass 1i32; }
+    if ((raw clamp_shader_array_index(99999i64, 4u32)) != 3u32) { pass 2i32; }
+    if ((raw clamp_shader_array_index(2i64, 0u32)) != 0u32)     { pass 3i32; }
+    if ((raw clamp_shader_u32_index(99999u32, 4u32)) != 3u32)   { pass 4i32; }
+    if ((raw clamp_shader_u32_index(2u32, 0u32)) != 0u32)       { pass 5i32; }
+
+    // WGSL div/mod/shift
+    int32:imin = (0i32 -% 2147483647i32) -% 1i32;
+    if ((raw sanitize_wgsl_sdiv_i32(42i32, 0i32)) != 42i32)     { pass 6i32; }
+    if ((raw sanitize_wgsl_sdiv_i32(imin, -1i32)) != imin)      { pass 7i32; }
+    if ((raw sanitize_wgsl_smod_i32(42i32, 0i32)) != 0i32)      { pass 8i32; }
+    if ((raw sanitize_wgsl_smod_i32(imin, -1i32)) != 0i32)      { pass 9i32; }
+    if ((raw sanitize_wgsl_udiv_u32(77u32, 0u32)) != 77u32)     { pass 10i32; }
+    if ((raw sanitize_wgsl_umod_u32(77u32, 0u32)) != 0u32)      { pass 11i32; }
+    if ((raw sanitize_shl_u32(5u32, 64u32)) != 5u32)            { pass 12i32; }
+    if ((raw sanitize_shl_i32(5i32, 33u32)) != 10i32)           { pass 13i32; }
+
+    // f32 bit conversions: i32(3.0e9), u32(-1.0), i32(NaN), u32(NaN), i32(-3.0e9), u32(5.0e9)
+    uint32:f_3e9   = 1328730206u32; // 3.0e9f
+    uint32:f_m3e9  = 3476213854u32; // -3.0e9f
+    uint32:f_5e9   = 1335165689u32; // 5.0e9f
+    uint32:f_m1    = 3212836864u32; // -1.0f
+    uint32:f_nan   = 2143289344u32; // qNaN
+    uint32:f_42_75 = 1110114304u32; // 42.75f
+    if ((raw sanitize_f32_bits_to_i32(f_3e9)) != 2147483647i32)  { pass 14i32; }
+    if ((raw sanitize_f32_bits_to_i32(f_m3e9)) != imin)          { pass 15i32; }
+    if ((raw sanitize_f32_bits_to_i32(f_nan)) != 0i32)           { pass 16i32; }
+    if ((raw sanitize_f32_bits_to_i32(f_42_75)) != 42i32)        { pass 17i32; }
+    if ((raw sanitize_f32_bits_to_u32(f_m1)) != 0u32)            { pass 18i32; }
+    if ((raw sanitize_f32_bits_to_u32(f_nan)) != 0u32)           { pass 19i32; }
+    if ((raw sanitize_f32_bits_to_u32(f_5e9)) != 4294967295u32)  { pass 20i32; }
+    if ((raw sanitize_f32_bits_to_u32(f_42_75)) != 42u32)        { pass 21i32; }
+    pass 0i32;
+};
+
+// --- Test 2: Pass S1 Fixed Array, Runtime Array (incl. Empty), Vector & TextureLoad (AT-SHD-09) ---
+
+func:test_pass_s1_bounds_clamping = int32() {
+    ShaderLimits:lim = SHADER_DEFAULT_LIMITS;
+    NpkShaderIR:ir = raw ir_module_init();
+
+    // Globals:
+    //   g0 (Uniform): struct { idx: i32; wval: u32; lvl: i32; }
+    //   g1 (StorageReadWrite): struct { data: array<u32, 4>; }  (fixed array)
+    //   g2 (StorageReadWrite): struct { items: array<u32>; }    (runtime array!)
+    //   g3 (ResourceHandle): texture_2d<f32>
+    StructFieldMeta[3]:u_flds = [
+        StructFieldMeta{ name_idx: 0i32, ty: TY_I32, has_range: false, range_lo_bits: 0u32, range_hi_bits: 0u32, has_location: false, location: 0i32, builtin: BuiltinKind.None, interp: InterpMode.Flat, has_blend_src: false, blend_src: 0i32, span: NO_SPAN },
+        StructFieldMeta{ name_idx: 1i32, ty: TY_U32, has_range: false, range_lo_bits: 0u32, range_hi_bits: 0u32, has_location: false, location: 0i32, builtin: BuiltinKind.None, interp: InterpMode.Flat, has_blend_src: false, blend_src: 0i32, span: NO_SPAN },
+        StructFieldMeta{ name_idx: 2i32, ty: TY_I32, has_range: false, range_lo_bits: 0u32, range_hi_bits: 0u32, has_location: false, location: 0i32, builtin: BuiltinKind.None, interp: InterpMode.Flat, has_blend_src: false, blend_src: 0i32, span: NO_SPAN }
+    ];
+    ShaderTypeId:u_ty = relay type_register_struct(@ir.types, 0i32, u_flds[0i64...3i64], NO_SPAN, lim);
+    IrGlobalId:g_uni = relay ir_add_global(@ir, IrGlobal{
+        name_idx: raw ir_intern_name(@ir, "u"), space: AddressSpace.Uniform,
+        ty: u_ty, has_binding: true, group: 0u32, binding: 0u32, is_push_constant: false, span: NO_SPAN
+    }, lim);
+
+    ShaderTypeId:arr4_ty = relay type_intern_fixed_array(@ir.types, TY_U32, 4i32, lim);
+    StructFieldMeta[1]:fx_flds = [
+        StructFieldMeta{ name_idx: 0i32, ty: arr4_ty, has_range: false, range_lo_bits: 0u32, range_hi_bits: 0u32, has_location: false, location: 0i32, builtin: BuiltinKind.None, interp: InterpMode.Flat, has_blend_src: false, blend_src: 0i32, span: NO_SPAN }
+    ];
+    ShaderTypeId:fx_ty = relay type_register_struct(@ir.types, 1i32, fx_flds[0i64...1i64], NO_SPAN, lim);
+    IrGlobalId:g_fix = relay ir_add_global(@ir, IrGlobal{
+        name_idx: raw ir_intern_name(@ir, "fx"), space: AddressSpace.StorageReadWrite,
+        ty: fx_ty, has_binding: true, group: 0u32, binding: 1u32, is_push_constant: false, span: NO_SPAN
+    }, lim);
+
+    ShaderTypeId:rt_arr_ty = relay type_intern_runtime_array(@ir.types, TY_U32, lim);
+    StructFieldMeta[1]:rt_flds = [
+        StructFieldMeta{ name_idx: 0i32, ty: rt_arr_ty, has_range: false, range_lo_bits: 0u32, range_hi_bits: 0u32, has_location: false, location: 0i32, builtin: BuiltinKind.None, interp: InterpMode.Flat, has_blend_src: false, blend_src: 0i32, span: NO_SPAN }
+    ];
+    ShaderTypeId:rt_ty = relay type_register_struct(@ir.types, 2i32, rt_flds[0i64...1i64], NO_SPAN, lim);
+    IrGlobalId:g_rt = relay ir_add_global(@ir, IrGlobal{
+        name_idx: raw ir_intern_name(@ir, "rt"), space: AddressSpace.StorageReadWrite,
+        ty: rt_ty, has_binding: true, group: 0u32, binding: 2u32, is_push_constant: false, span: NO_SPAN
+    }, lim);
+
+    ShaderTypeId:tex_ty = relay type_intern_texture_2d(@ir.types, TextureSampleKind.SampleF32, lim);
+    IrGlobalId:g_tex = relay ir_add_global(@ir, IrGlobal{
+        name_idx: raw ir_intern_name(@ir, "tex"), space: AddressSpace.ResourceHandle,
+        ty: tex_ty, has_binding: true, group: 0u32, binding: 3u32, is_push_constant: false, span: NO_SPAN
+    }, lim);
+
+    // Function 0 (NOT last function — tests multi-function local & block shifting during Pass S1!):
+    //   Reads idx = u.idx, wval = u.wval, lvl = u.lvl
+    //   1. Reads fx.data[idx] -> r_fix, writes fx.data[idx] = wval
+    //   2. Reads rt.items[idx] -> r_rt, writes rt.items[idx] = wval (TWO runtime array splits in ONE block!)
+    //   3. Dynamic vector extract vec4<u32>(1, 2, 3, 4)[idx] -> r_vec
+    //   4. textureLoad(tex, vec2<i32>(idx, idx), lvl) -> px
+    //   Returns r_fix + r_rt + r_vec!
+    int32:fn0_nm = raw ir_intern_name(@ir, "cs_oob");
+    IrFuncId:f0 = relay ir_add_func(@ir, fn0_nm, TY_U32, NO_SPAN, lim);
+    IrBlockId:b0 = relay ir_func_add_block(@ir, f0, lim);
+
+    IrIndexStep[1]:u0_s = [IrIndexStep{ is_const: true, const_idx: 0i32, dyn_idx: NO_IR_INST }];
+    IrIndexStep[1]:u1_s = [IrIndexStep{ is_const: true, const_idx: 1i32, dyn_idx: NO_IR_INST }];
+    IrIndexStep[1]:u2_s = [IrIndexStep{ is_const: true, const_idx: 2i32, dyn_idx: NO_IR_INST }];
+
+    IrInst:li_i = raw ir_blank_inst(IrOp.GlobalElemLoad, TY_I32, NO_SPAN);
+    li_i.imm_i32 = g_uni.id; li_i.extra_start = relay ir_append_index_steps(@ir, u0_s[0i64...1i64], lim); li_i.extra_count = 1i32;
+    IrInstId:idx = relay ir_block_append_inst(@ir, b0, li_i, lim);
+
+    IrInst:lw_i = raw ir_blank_inst(IrOp.GlobalElemLoad, TY_U32, NO_SPAN);
+    lw_i.imm_i32 = g_uni.id; lw_i.extra_start = relay ir_append_index_steps(@ir, u1_s[0i64...1i64], lim); lw_i.extra_count = 1i32;
+    IrInstId:wval = relay ir_block_append_inst(@ir, b0, lw_i, lim);
+
+    IrInst:ll_i = raw ir_blank_inst(IrOp.GlobalElemLoad, TY_I32, NO_SPAN);
+    ll_i.imm_i32 = g_uni.id; ll_i.extra_start = relay ir_append_index_steps(@ir, u2_s[0i64...1i64], lim); ll_i.extra_count = 1i32;
+    IrInstId:lvl = relay ir_block_append_inst(@ir, b0, ll_i, lim);
+
+    // Fixed array read & write
+    IrIndexStep[2]:fx_s1 = [
+        IrIndexStep{ is_const: true, const_idx: 0i32, dyn_idx: NO_IR_INST },
+        IrIndexStep{ is_const: false, const_idx: 0i32, dyn_idx: idx }
+    ];
+    IrInst:fr_i = raw ir_blank_inst(IrOp.GlobalElemLoad, TY_U32, NO_SPAN);
+    fr_i.imm_i32 = g_fix.id; fr_i.extra_start = relay ir_append_index_steps(@ir, fx_s1[0i64...2i64], lim); fr_i.extra_count = 2i32;
+    IrInstId:r_fix = relay ir_block_append_inst(@ir, b0, fr_i, lim);
+
+    IrInst:fw_i = raw ir_blank_inst(IrOp.GlobalElemStore, TY_VOID, NO_SPAN);
+    fw_i.imm_i32 = g_fix.id; fw_i.op0 = wval;
+    fw_i.extra_start = relay ir_append_index_steps(@ir, fx_s1[0i64...2i64], lim); fw_i.extra_count = 2i32;
+    discard(relay ir_block_append_inst(@ir, b0, fw_i, lim));
+
+    // Runtime array read & write
+    IrInst:rr_i = raw ir_blank_inst(IrOp.GlobalElemLoad, TY_U32, NO_SPAN);
+    rr_i.imm_i32 = g_rt.id; rr_i.extra_start = relay ir_append_index_steps(@ir, fx_s1[0i64...2i64], lim); rr_i.extra_count = 2i32;
+    IrInstId:r_rt = relay ir_block_append_inst(@ir, b0, rr_i, lim);
+
+    IrInst:rw_i = raw ir_blank_inst(IrOp.GlobalElemStore, TY_VOID, NO_SPAN);
+    rw_i.imm_i32 = g_rt.id; rw_i.op0 = wval;
+    rw_i.extra_start = relay ir_append_index_steps(@ir, fx_s1[0i64...2i64], lim); rw_i.extra_count = 2i32;
+    discard(relay ir_block_append_inst(@ir, b0, rw_i, lim));
+
+    // Dynamic vector extract vec4<u32>(1, 2, 3, 4)[idx]
+    IrInstId:c1 = relay emit_cu32(@ir, b0, 1u32, lim);
+    IrInstId:c2 = relay emit_cu32(@ir, b0, 2u32, lim);
+    IrInstId:c3 = relay emit_cu32(@ir, b0, 3u32, lim);
+    IrInstId:c4 = relay emit_cu32(@ir, b0, 4u32, lim);
+    IrInstId[4]:v4a = [c1, c2, c3, c4];
+    IrInst:vc_i = raw ir_blank_inst(IrOp.Construct, TY_VEC4_U32, NO_SPAN);
+    vc_i.extra_start = relay ir_append_args(@ir, v4a[0i64...4i64], lim); vc_i.extra_count = 4i32;
+    IrInstId:v4 = relay ir_block_append_inst(@ir, b0, vc_i, lim);
+    IrInst:ve_i = raw ir_blank_inst(IrOp.ElemExtract, TY_U32, NO_SPAN);
+    ve_i.op0 = v4; ve_i.op1 = idx;
+    IrInstId:r_vec = relay ir_block_append_inst(@ir, b0, ve_i, lim);
+
+    // textureLoad(tex, vec2<i32>(idx, idx), lvl)
+    IrInst:tg_i = raw ir_blank_inst(IrOp.GlobalLoad, tex_ty, NO_SPAN); tg_i.imm_i32 = g_tex.id;
+    IrInstId:tex_v = relay ir_block_append_inst(@ir, b0, tg_i, lim);
+    IrInstId[2]:ca = [idx, idx];
+    IrInst:cc_i = raw ir_blank_inst(IrOp.Construct, TY_VEC2_I32, NO_SPAN);
+    cc_i.extra_start = relay ir_append_args(@ir, ca[0i64...2i64], lim); cc_i.extra_count = 2i32;
+    IrInstId:coord = relay ir_block_append_inst(@ir, b0, cc_i, lim);
+    IrInstId[3]:tla = [tex_v, coord, lvl];
+    IrInst:tl_i = raw ir_blank_inst(IrOp.BuiltinCall, TY_VEC4_F32, NO_SPAN);
+    tl_i.builtin_fn = BuiltinFunc.TextureLoad;
+    tl_i.extra_start = relay ir_append_args(@ir, tla[0i64...3i64], lim); tl_i.extra_count = 3i32;
+    discard(relay ir_block_append_inst(@ir, b0, tl_i, lim));
+
+    IrInstId:sum1 = relay emit_bin(@ir, b0, BinaryOp.Add, TY_U32, r_fix, r_rt, lim);
+    IrInstId:sum2 = relay emit_bin(@ir, b0, BinaryOp.Add, TY_U32, sum1, r_vec, lim);
+    relay ir_set_term_return(@ir, b0, sum2, NO_SPAN);
+
+    // Second function f1 AFTER f0 (with its own local & block) to prove multi-func shifting works!
+    int32:fn1_nm = raw ir_intern_name(@ir, "helper_tail");
+    IrFuncId:f1 = relay ir_add_func(@ir, fn1_nm, TY_U32, NO_SPAN, lim);
+    IrLocalId:f1_l = relay ir_func_add_local(@ir, f1, IrLocal{
+        name_idx: raw ir_intern_name(@ir, "z"), ty: TY_U32, is_immutable: false, span: NO_SPAN
+    }, lim);
+    IrBlockId:f1_b = relay ir_func_add_block(@ir, f1, lim);
+    IrInstId:f1_c = relay emit_cu32(@ir, f1_b, 99u32, lim);
+    IrInst:f1_st = raw ir_blank_inst(IrOp.LocalStore, TY_VOID, NO_SPAN); f1_st.imm_i32 = f1_l.id; f1_st.op0 = f1_c;
+    discard(relay ir_block_append_inst(@ir, f1_b, f1_st, lim));
+    IrInst:f1_ld = raw ir_blank_inst(IrOp.LocalLoad, TY_U32, NO_SPAN); f1_ld.imm_i32 = f1_l.id;
+    IrInstId:f1_r = relay ir_block_append_inst(@ir, f1_b, f1_ld, lim);
+    relay ir_set_term_return(@ir, f1_b, f1_r, NO_SPAN);
+
+    relay ir_add_entry_point(@ir, IrEntryPoint{
+        func_id: f0, stage: ShaderStage.Compute, name_idx: fn0_nm,
+        wg_x: 1u32, wg_y: 1u32, wg_z: 1u32, gui_params_global: NO_IR_GLOBAL, span: NO_SPAN
+    }, lim);
+
+    relay verify_ir_module(@ir, lim);
+
+    // Run Pass S1 + Pass S4 and re-verify IR!
+    PassS1S4Report:rep = relay inject_bounds_and_div_sanitizers(@ir, lim);
+    relay verify_ir_module(@ir, lim);
+    if ((rep.bounds.fixed_array_clamps != 2i32) || (rep.bounds.runtime_array_guards != 2i32)
+        || (rep.bounds.vec_mat_clamps != 1i32) || (rep.bounds.texture_clamps != 1i32)) { pass 30i32; }
+
+    // Idempotence check: second pass must inject 0 additional transforms!
+    PassS1S4Report:rep2 = relay inject_bounds_and_div_sanitizers(@ir, lim);
+    if ((rep2.bounds.fixed_array_clamps != 0i32) || (rep2.bounds.runtime_array_guards != 0i32)
+        || (rep2.bounds.vec_mat_clamps != 0i32) || (rep2.bounds.texture_clamps != 0i32)) { pass 31i32; }
+
+    // Evaluate Case A: idx = -5, wval = 777, lvl = -5, rt_len = 4
+    //   -> clamped to index 0 across fixed (100), rt (10), vec4 (1) => sum = 111
+    //   -> writes land in slot 0 (buf[1]), sentinels untouched!
+    //   -> textureLoad clamps lvl -> 0, coord -> (0, 0)
+    EvalState:sa = raw eval_state_init(4u32);
+    sa.uniform_words[0i64] = (-5i32) =>! uint32;
+    sa.uniform_words[1i64] = 777u32;
+    sa.uniform_words[2i64] = (-5i32) =>! uint32;
+    drop eval_func_strict(@ir, 0i64, @sa);
+    if (sa.trapped) { pass 32i32; }
+    if (sa.ret_val.l0 != 111u32) { pass 33i32; }
+    if ((sa.fixed_buf[0i64] != 3735928559u32) || (sa.fixed_buf[5i64] != 3405691582u32) || (sa.fixed_buf[1i64] != 777u32)) { pass 34i32; }
+    if ((sa.rt_buf[0i64] != 287454020u32) || (sa.rt_buf[5i64] != 1432778632u32) || (sa.rt_buf[1i64] != 777u32)) { pass 35i32; }
+    if ((sa.last_tex_lvl != 0u32) || (sa.last_tex_x != 0u32) || (sa.last_tex_y != 0u32)) { pass 36i32; }
+
+    // Evaluate Case B: idx = 99999, wval = 888, lvl = 99999, rt_len = 4
+    //   -> clamped to last element: fixed[3]=400, rt[3]=40, vec4[3]=4 => sum = 444
+    //   -> writes land in slot 3 (buf[4]), sentinels untouched!
+    //   -> textureLoad: tex_levels=3 -> lvl=2 -> mip2 dims=(8>>2, 4>>2)=(2,1) -> max coord=(1,0)!
+    EvalState:sb = raw eval_state_init(4u32);
+    sb.uniform_words[0i64] = 99999u32;
+    sb.uniform_words[1i64] = 888u32;
+    sb.uniform_words[2i64] = 99999u32;
+    drop eval_func_strict(@ir, 0i64, @sb);
+    if (sb.trapped) { pass 37i32; }
+    if (sb.ret_val.l0 != 444u32) { pass 38i32; }
+    if ((sb.fixed_buf[0i64] != 3735928559u32) || (sb.fixed_buf[5i64] != 3405691582u32) || (sb.fixed_buf[4i64] != 888u32)) { pass 39i32; }
+    if ((sb.rt_buf[0i64] != 287454020u32) || (sb.rt_buf[5i64] != 1432778632u32) || (sb.rt_buf[4i64] != 888u32)) { pass 40i32; }
+    if ((sb.last_tex_lvl != 2u32) || (sb.last_tex_x != 1u32) || (sb.last_tex_y != 0u32)) { pass 41i32; }
+
+    // Evaluate Case C: EMPTY runtime array (`rt_len = 0`), idx = 99999, wval = 999!
+    //   -> rt read MUST return 0 (no trap!), rt write MUST be dropped (rt_buf unchanged!),
+    //      fixed[3]=400 + rt=0 + vec4[3]=4 => sum = 404!
+    EvalState:sc = raw eval_state_init(0u32);
+    sc.uniform_words[0i64] = 99999u32;
+    sc.uniform_words[1i64] = 999u32;
+    sc.uniform_words[2i64] = 0u32;
+    drop eval_func_strict(@ir, 0i64, @sc);
+    if (sc.trapped) { pass 42i32; }
+    if (sc.ret_val.l0 != 404u32) { pass 43i32; }
+    if ((sc.rt_buf[1i64] != 10u32) || (sc.rt_buf[0i64] != 287454020u32) || (sc.rt_buf[5i64] != 1432778632u32)) { pass 44i32; }
+
+    pass 0i32;
+};
+
+// --- Test 3: Pass S4 Div/Mod, Shift-Mask, Float->Int Casts (AT-SHD-10) -----
+
+func:test_pass_s4_arith_and_casts = int32() {
+    ShaderLimits:lim = SHADER_DEFAULT_LIMITS;
+    NpkShaderIR:ir = raw ir_module_init();
+
+    // Uniform struct with 8 hostile inputs read from uniform so NOTHING folds:
+    //   0: a_i (i32), 1: b_i (i32), 2: a_u (u32), 3: b_u (u32),
+    //   4: sh  (u32), 5: f_a (f32), 6: f_b (f32), 7: f_c (f32)
+    StructFieldMeta[8]:uf = [
+        StructFieldMeta{ name_idx: 0i32, ty: TY_I32, has_range: false, range_lo_bits: 0u32, range_hi_bits: 0u32, has_location: false, location: 0i32, builtin: BuiltinKind.None, interp: InterpMode.Flat, has_blend_src: false, blend_src: 0i32, span: NO_SPAN },
+        StructFieldMeta{ name_idx: 1i32, ty: TY_I32, has_range: false, range_lo_bits: 0u32, range_hi_bits: 0u32, has_location: false, location: 0i32, builtin: BuiltinKind.None, interp: InterpMode.Flat, has_blend_src: false, blend_src: 0i32, span: NO_SPAN },
+        StructFieldMeta{ name_idx: 2i32, ty: TY_U32, has_range: false, range_lo_bits: 0u32, range_hi_bits: 0u32, has_location: false, location: 0i32, builtin: BuiltinKind.None, interp: InterpMode.Flat, has_blend_src: false, blend_src: 0i32, span: NO_SPAN },
+        StructFieldMeta{ name_idx: 3i32, ty: TY_U32, has_range: false, range_lo_bits: 0u32, range_hi_bits: 0u32, has_location: false, location: 0i32, builtin: BuiltinKind.None, interp: InterpMode.Flat, has_blend_src: false, blend_src: 0i32, span: NO_SPAN },
+        StructFieldMeta{ name_idx: 4i32, ty: TY_U32, has_range: false, range_lo_bits: 0u32, range_hi_bits: 0u32, has_location: false, location: 0i32, builtin: BuiltinKind.None, interp: InterpMode.Flat, has_blend_src: false, blend_src: 0i32, span: NO_SPAN },
+        StructFieldMeta{ name_idx: 5i32, ty: TY_F32, has_range: false, range_lo_bits: 0u32, range_hi_bits: 0u32, has_location: false, location: 0i32, builtin: BuiltinKind.None, interp: InterpMode.Flat, has_blend_src: false, blend_src: 0i32, span: NO_SPAN },
+        StructFieldMeta{ name_idx: 6i32, ty: TY_F32, has_range: false, range_lo_bits: 0u32, range_hi_bits: 0u32, has_location: false, location: 0i32, builtin: BuiltinKind.None, interp: InterpMode.Flat, has_blend_src: false, blend_src: 0i32, span: NO_SPAN },
+        StructFieldMeta{ name_idx: 7i32, ty: TY_F32, has_range: false, range_lo_bits: 0u32, range_hi_bits: 0u32, has_location: false, location: 0i32, builtin: BuiltinKind.None, interp: InterpMode.Flat, has_blend_src: false, blend_src: 0i32, span: NO_SPAN }
+    ];
+    ShaderTypeId:uty = relay type_register_struct(@ir.types, 0i32, uf[0i64...8i64], NO_SPAN, lim);
+    IrGlobalId:gu = relay ir_add_global(@ir, IrGlobal{
+        name_idx: raw ir_intern_name(@ir, "u"), space: AddressSpace.Uniform,
+        ty: uty, has_binding: true, group: 0u32, binding: 0u32, is_push_constant: false, span: NO_SPAN
+    }, lim);
+
+    // Output storage struct with 4 slots for returning 4 u32/i32 results in one call
+    ShaderTypeId:a4 = relay type_intern_fixed_array(@ir.types, TY_U32, 4i32, lim);
+    StructFieldMeta[1]:of = [
+        StructFieldMeta{ name_idx: 0i32, ty: a4, has_range: false, range_lo_bits: 0u32, range_hi_bits: 0u32, has_location: false, location: 0i32, builtin: BuiltinKind.None, interp: InterpMode.Flat, has_blend_src: false, blend_src: 0i32, span: NO_SPAN }
+    ];
+    ShaderTypeId:oty = relay type_register_struct(@ir.types, 1i32, of[0i64...1i64], NO_SPAN, lim);
+    IrGlobalId:gout = relay ir_add_global(@ir, IrGlobal{
+        name_idx: raw ir_intern_name(@ir, "out"), space: AddressSpace.StorageReadWrite,
+        ty: oty, has_binding: true, group: 0u32, binding: 1u32, is_push_constant: false, span: NO_SPAN
+    }, lim);
+
+    int32:fnm = raw ir_intern_name(@ir, "cs_arith");
+    IrFuncId:fid = relay ir_add_func(@ir, fnm, TY_VEC4_I32, NO_SPAN, lim);
+    IrBlockId:b = relay ir_func_add_block(@ir, fid, lim);
+
+    // Load uniforms 0..7
+    IrInstId[8]:ul = [NO_IR_INST, NO_IR_INST, NO_IR_INST, NO_IR_INST, NO_IR_INST, NO_IR_INST, NO_IR_INST, NO_IR_INST];
+    ShaderTypeId[8]:utys = [TY_I32, TY_I32, TY_U32, TY_U32, TY_U32, TY_F32, TY_F32, TY_F32];
+    int64:k = 0i64;
+    while (k < 8i64) decreases (8i64 - k) {
+        IrIndexStep[1]:st = [IrIndexStep{ is_const: true, const_idx: k =>! int32, dyn_idx: NO_IR_INST }];
+        IrInst:gi = raw ir_blank_inst(IrOp.GlobalElemLoad, utys[k], NO_SPAN);
+        gi.imm_i32 = gu.id; gi.extra_start = relay ir_append_index_steps(@ir, st[0i64...1i64], lim); gi.extra_count = 1i32;
+        ul[k] = relay ir_block_append_inst(@ir, b, gi, lim);
+        k = k +% 1i64;
+    }
+
+    // 1. i32 div & mod, u32 div & mod, u32 shl
+    IrInstId:sdiv = relay emit_bin(@ir, b, BinaryOp.Div, TY_I32, ul[0i64], ul[1i64], lim);
+    IrInstId:smod = relay emit_bin(@ir, b, BinaryOp.Mod, TY_I32, ul[0i64], ul[1i64], lim);
+    IrInstId:udiv = relay emit_bin(@ir, b, BinaryOp.Div, TY_U32, ul[2i64], ul[3i64], lim);
+    IrInstId:umod = relay emit_bin(@ir, b, BinaryOp.Mod, TY_U32, ul[2i64], ul[3i64], lim);
+    IrInstId:ushl = relay emit_bin(@ir, b, BinaryOp.Shl, TY_U32, ul[2i64], ul[4i64], lim);
+
+    // 2. Float-to-int casts: i32(f_a), u32(f_b), i32(f_c)
+    IrInstId:ci_a = relay emit_cast(@ir, b, TY_I32, ul[5i64], lim);
+    IrInstId:cu_b = relay emit_cast(@ir, b, TY_U32, ul[6i64], lim);
+    IrInstId:ci_c = relay emit_cast(@ir, b, TY_I32, ul[7i64], lim);
+
+    // Store [udiv, umod, ushl, cu_b] into gout.data[0..3]
+    IrInstId[4]:ost = [udiv, umod, ushl, cu_b];
+    k = 0i64;
+    while (k < 4i64) decreases (4i64 - k) {
+        IrIndexStep[2]:ws = [
+            IrIndexStep{ is_const: true, const_idx: 0i32, dyn_idx: NO_IR_INST },
+            IrIndexStep{ is_const: true, const_idx: k =>! int32, dyn_idx: NO_IR_INST }
+        ];
+        IrInst:wi = raw ir_blank_inst(IrOp.GlobalElemStore, TY_VOID, NO_SPAN);
+        wi.imm_i32 = gout.id; wi.op0 = ost[k];
+        wi.extra_start = relay ir_append_index_steps(@ir, ws[0i64...2i64], lim); wi.extra_count = 2i32;
+        discard(relay ir_block_append_inst(@ir, b, wi, lim));
+        k = k +% 1i64;
+    }
+
+    // Return vec4<i32>(sdiv, smod, ci_a, ci_c)
+    IrInstId[4]:rv = [sdiv, smod, ci_a, ci_c];
+    IrInst:rc = raw ir_blank_inst(IrOp.Construct, TY_VEC4_I32, NO_SPAN);
+    rc.extra_start = relay ir_append_args(@ir, rv[0i64...4i64], lim); rc.extra_count = 4i32;
+    IrInstId:ret_v = relay ir_block_append_inst(@ir, b, rc, lim);
+    relay ir_set_term_return(@ir, b, ret_v, NO_SPAN);
+
+    relay ir_add_entry_point(@ir, IrEntryPoint{
+        func_id: fid, stage: ShaderStage.Compute, name_idx: fnm,
+        wg_x: 1u32, wg_y: 1u32, wg_z: 1u32, gui_params_global: NO_IR_GLOBAL, span: NO_SPAN
+    }, lim);
+    relay verify_ir_module(@ir, lim);
+
+    PassS1S4Report:rep = relay inject_bounds_and_div_sanitizers(@ir, lim);
+    relay verify_ir_module(@ir, lim);
+    if ((rep.arith.div_mod_sanitized != 4i32) || (rep.arith.shift_masked != 1i32)
+        || (rep.arith.float_casts_sanitized != 3i32) || (rep.arith.gui_domain_pins != 0i32)) { pass 50i32; }
+
+    // Case 1: 42 / 0, 42 % 0, 77u / 0u, 77u % 0u, 77u << 64u, i32(3.0e9), u32(-1.0), i32(NaN)
+    EvalState:s1 = raw eval_state_init(4u32);
+    s1.uniform_words[0i64] = 42u32;
+    s1.uniform_words[1i64] = 0u32;
+    s1.uniform_words[2i64] = 77u32;
+    s1.uniform_words[3i64] = 0u32;
+    s1.uniform_words[4i64] = 64u32;
+    s1.uniform_words[5i64] = 1328730206u32; // 3.0e9f
+    s1.uniform_words[6i64] = 3212836864u32; // -1.0f
+    s1.uniform_words[7i64] = 2143289344u32; // NaN
+    drop eval_func_strict(@ir, 0i64, @s1);
+    if (s1.trapped) { pass 51i32; }
+    if ((s1.ret_val.l0 != 42u32) || (s1.ret_val.l1 != 0u32)) { pass 52i32; } // 42/0 -> 42, 42%0 -> 0
+    if ((s1.ret_val.l2 != 2147483647u32) || (s1.ret_val.l3 != 0u32)) { pass 53i32; } // i32(3.0e9)=INT_MAX, i32(NaN)=0
+    if ((s1.fixed_buf[1i64] != 77u32) || (s1.fixed_buf[2i64] != 0u32)
+        || (s1.fixed_buf[3i64] != 77u32) || (s1.fixed_buf[4i64] != 0u32)) { pass 54i32; } // 77u/0=77, 77u%0=0, 77<<64=77, u32(-1.0)=0
+
+    // Case 2: INT32_MIN / -1, INT32_MIN % -1, 5u << 33u, i32(-3.0e9), u32(5.0e9), i32(42.75)
+    int32:imin = (0i32 -% 2147483647i32) -% 1i32;
+    EvalState:s2 = raw eval_state_init(4u32);
+    s2.uniform_words[0i64] = imin =>! uint32;
+    s2.uniform_words[1i64] = (-1i32) =>! uint32;
+    s2.uniform_words[2i64] = 5u32;
+    s2.uniform_words[3i64] = 2u32;
+    s2.uniform_words[4i64] = 33u32;
+    s2.uniform_words[5i64] = 3476213854u32; // -3.0e9f
+    s2.uniform_words[6i64] = 1335165689u32; // 5.0e9f
+    s2.uniform_words[7i64] = 1110114304u32; // 42.75f
+    drop eval_func_strict(@ir, 0i64, @s2);
+    if (s2.trapped) { pass 55i32; }
+    if ((s2.ret_val.l0 != (imin =>! uint32)) || (s2.ret_val.l1 != 0u32)) { pass 56i32; }
+    if ((s2.ret_val.l2 != (imin =>! uint32)) || (s2.ret_val.l3 != 42u32)) { pass 57i32; }
+    if ((s2.fixed_buf[1i64] != 2u32) || (s2.fixed_buf[2i64] != 1u32)
+        || (s2.fixed_buf[3i64] != 10u32) || (s2.fixed_buf[4i64] != 4294967295u32)) { pass 58i32; }
+
+    pass 0i32;
+};
+
+// --- Test 4: `@gui_fragment`-Only Domain Pins vs Non-GUI Stage Zero-Selects ---
+
+func:build_domain_pin_module = NpkShaderIR(ShaderStage:stage, ShaderLimits:lim) {
+    NpkShaderIR:ir = raw ir_module_init();
+    StructFieldMeta[4]:uf = [
+        StructFieldMeta{ name_idx: 0i32, ty: TY_F32, has_range: false, range_lo_bits: 0u32, range_hi_bits: 0u32, has_location: false, location: 0i32, builtin: BuiltinKind.None, interp: InterpMode.Flat, has_blend_src: false, blend_src: 0i32, span: NO_SPAN },
+        StructFieldMeta{ name_idx: 1i32, ty: TY_F32, has_range: false, range_lo_bits: 0u32, range_hi_bits: 0u32, has_location: false, location: 0i32, builtin: BuiltinKind.None, interp: InterpMode.Flat, has_blend_src: false, blend_src: 0i32, span: NO_SPAN },
+        StructFieldMeta{ name_idx: 2i32, ty: TY_F32, has_range: false, range_lo_bits: 0u32, range_hi_bits: 0u32, has_location: false, location: 0i32, builtin: BuiltinKind.None, interp: InterpMode.Flat, has_blend_src: false, blend_src: 0i32, span: NO_SPAN },
+        StructFieldMeta{ name_idx: 3i32, ty: TY_F32, has_range: false, range_lo_bits: 0u32, range_hi_bits: 0u32, has_location: false, location: 0i32, builtin: BuiltinKind.None, interp: InterpMode.Flat, has_blend_src: false, blend_src: 0i32, span: NO_SPAN }
+    ];
+    ShaderTypeId:uty = relay type_register_struct(@ir.types, 0i32, uf[0i64...4i64], NO_SPAN, lim);
+    IrGlobalId:gu = relay ir_add_global(@ir, IrGlobal{
+        name_idx: raw ir_intern_name(@ir, "p"), space: AddressSpace.Uniform,
+        ty: uty, has_binding: true, group: 0u32, binding: 0u32, is_push_constant: false, span: NO_SPAN
+    }, lim);
+
+    int32:fnm = raw ir_intern_name(@ir, "fs_pins");
+    IrFuncId:fid = relay ir_add_func(@ir, fnm, TY_VEC4_F32, NO_SPAN, lim);
+    IrBlockId:b = relay ir_func_add_block(@ir, fid, lim);
+
+    IrInstId[4]:u = [NO_IR_INST, NO_IR_INST, NO_IR_INST, NO_IR_INST];
+    int64:k = 0i64;
+    while (k < 4i64) decreases (4i64 - k) {
+        IrIndexStep[1]:st = [IrIndexStep{ is_const: true, const_idx: k =>! int32, dyn_idx: NO_IR_INST }];
+        IrInst:gi = raw ir_blank_inst(IrOp.GlobalElemLoad, TY_F32, NO_SPAN);
+        gi.imm_i32 = gu.id; gi.extra_start = relay ir_append_index_steps(@ir, st[0i64...1i64], lim); gi.extra_count = 1i32;
+        u[k] = relay ir_block_append_inst(@ir, b, gi, lim);
+        k = k +% 1i64;
+    }
+
+    // Call all 8 domain-pinned builtins: clamp, smoothstep, sqrt, inverseSqrt, log, log2, pow, normalize!
+    IrInstId[3]:a_cl = [u[0i64], u[1i64], u[2i64]];
+    IrInst:b_cl = raw ir_blank_inst(IrOp.BuiltinCall, TY_F32, NO_SPAN);
+    b_cl.builtin_fn = BuiltinFunc.Clamp; b_cl.extra_start = relay ir_append_args(@ir, a_cl[0i64...3i64], lim); b_cl.extra_count = 3i32;
+    IrInstId:r_cl = relay ir_block_append_inst(@ir, b, b_cl, lim);
+
+    IrInstId[3]:a_sm = [u[1i64], u[1i64], u[0i64]]; // e0 == e1!
+    IrInst:b_sm = raw ir_blank_inst(IrOp.BuiltinCall, TY_F32, NO_SPAN);
+    b_sm.builtin_fn = BuiltinFunc.Smoothstep; b_sm.extra_start = relay ir_append_args(@ir, a_sm[0i64...3i64], lim); b_sm.extra_count = 3i32;
+    IrInstId:r_sm = relay ir_block_append_inst(@ir, b, b_sm, lim);
+
+    IrInstId[1]:a_x = [u[3i64]];
+    IrInst:b_sq = raw ir_blank_inst(IrOp.BuiltinCall, TY_F32, NO_SPAN);
+    b_sq.builtin_fn = BuiltinFunc.Sqrt; b_sq.extra_start = relay ir_append_args(@ir, a_x[0i64...1i64], lim); b_sq.extra_count = 1i32;
+    IrInstId:r_sq = relay ir_block_append_inst(@ir, b, b_sq, lim);
+
+    IrInst:b_isq = raw ir_blank_inst(IrOp.BuiltinCall, TY_F32, NO_SPAN);
+    b_isq.builtin_fn = BuiltinFunc.InverseSqrt; b_isq.extra_start = relay ir_append_args(@ir, a_x[0i64...1i64], lim); b_isq.extra_count = 1i32;
+    discard(relay ir_block_append_inst(@ir, b, b_isq, lim));
+
+    IrInst:b_lg = raw ir_blank_inst(IrOp.BuiltinCall, TY_F32, NO_SPAN);
+    b_lg.builtin_fn = BuiltinFunc.Log; b_lg.extra_start = relay ir_append_args(@ir, a_x[0i64...1i64], lim); b_lg.extra_count = 1i32;
+    discard(relay ir_block_append_inst(@ir, b, b_lg, lim));
+
+    IrInst:b_lg2 = raw ir_blank_inst(IrOp.BuiltinCall, TY_F32, NO_SPAN);
+    b_lg2.builtin_fn = BuiltinFunc.Log2; b_lg2.extra_start = relay ir_append_args(@ir, a_x[0i64...1i64], lim); b_lg2.extra_count = 1i32;
+    discard(relay ir_block_append_inst(@ir, b, b_lg2, lim));
+
+    IrInstId[2]:a_pw = [u[3i64], u[0i64]];
+    IrInst:b_pw = raw ir_blank_inst(IrOp.BuiltinCall, TY_F32, NO_SPAN);
+    b_pw.builtin_fn = BuiltinFunc.Pow; b_pw.extra_start = relay ir_append_args(@ir, a_pw[0i64...2i64], lim); b_pw.extra_count = 2i32;
+    IrInstId:r_pw = relay ir_block_append_inst(@ir, b, b_pw, lim);
+
+    IrInstId:z0 = relay emit_cf32(@ir, b, F32_ZERO_BITS, lim);
+    IrInstId[2]:zv2 = [z0, z0];
+    IrInst:vc = raw ir_blank_inst(IrOp.Construct, TY_VEC2_F32, NO_SPAN);
+    vc.extra_start = relay ir_append_args(@ir, zv2[0i64...2i64], lim); vc.extra_count = 2i32;
+    IrInstId:v_zero = relay ir_block_append_inst(@ir, b, vc, lim);
+    IrInstId[1]:a_nm = [v_zero];
+    IrInst:b_nm = raw ir_blank_inst(IrOp.BuiltinCall, TY_VEC2_F32, NO_SPAN);
+    b_nm.builtin_fn = BuiltinFunc.Normalize; b_nm.extra_start = relay ir_append_args(@ir, a_nm[0i64...1i64], lim); b_nm.extra_count = 1i32;
+    discard(relay ir_block_append_inst(@ir, b, b_nm, lim));
+
+    IrInstId[4]:rv = [r_cl, r_sm, r_sq, r_pw];
+    IrInst:rc = raw ir_blank_inst(IrOp.Construct, TY_VEC4_F32, NO_SPAN);
+    rc.extra_start = relay ir_append_args(@ir, rv[0i64...4i64], lim); rc.extra_count = 4i32;
+    IrInstId:ret_v = relay ir_block_append_inst(@ir, b, rc, lim);
+    relay ir_set_term_return(@ir, b, ret_v, NO_SPAN);
+
+    relay ir_add_entry_point(@ir, IrEntryPoint{
+        func_id: fid, stage: stage, name_idx: fnm,
+        wg_x: 1u32, wg_y: 1u32, wg_z: 1u32, gui_params_global: NO_IR_GLOBAL, span: NO_SPAN
+    }, lim);
+    pass ir;
+};
+
+func:test_pass_s4_gui_domain_pins = int32() {
+    ShaderLimits:lim = SHADER_DEFAULT_LIMITS;
+
+    // 4a. Non-@gui_fragment (`ShaderStage.Fragment`) MUST get 0 domain pins (no extra selects)!
+    NpkShaderIR:ir_frag = relay build_domain_pin_module(ShaderStage.Fragment, lim);
+    int64:frag_insts_before = ir_frag.insts.count;
+    relay verify_ir_module(@ir_frag, lim);
+    PassS1S4Report:rf = relay inject_bounds_and_div_sanitizers(@ir_frag, lim);
+    relay verify_ir_module(@ir_frag, lim);
+    if ((rf.arith.gui_domain_pins != 0i32) || (ir_frag.insts.count != frag_insts_before)) { pass 60i32; }
+
+    // 4b. `@gui_fragment` MUST pin all 8 built-ins and pass strict domain evaluator with 0 traps!
+    NpkShaderIR:ir_gui = relay build_domain_pin_module(ShaderStage.GuiFragment, lim);
+    relay verify_ir_module(@ir_gui, lim);
+    PassS1S4Report:rg = relay inject_bounds_and_div_sanitizers(@ir_gui, lim);
+    relay verify_ir_module(@ir_gui, lim);
+    if (rg.arith.gui_domain_pins != 8i32) { pass 61i32; }
+
+    // Idempotence: second run adds 0 pins!
+    PassS1S4Report:rg2 = relay inject_bounds_and_div_sanitizers(@ir_gui, lim);
+    if (rg2.arith.gui_domain_pins != 0i32) { pass 62i32; }
+
+    // Evaluate with hostile out-of-domain inputs:
+    //   u0 = 5.0 (0x40a00000), u1 = 10.0 (0x41200000), u2 = 2.0 (0x40000000), u3 = -1.0 (0xbf800000)
+    //   clamp(5, 10, 2) -> min(max(5, 10), 2) = 2.0 (0x40000000)!
+    //   smoothstep(10, 10, 5) -> step(10, 5) = 0.0!
+    //   sqrt(-1.0) -> 0.0! inverseSqrt(-1.0) -> 0.0! log/log2(-1.0) -> 0.0! pow(-1.0, 5.0) -> 0.0!
+    //   normalize(vec2(0, 0)) -> vec2(0, 0) without trapping!
+    EvalState:sg = raw eval_state_init(4u32);
+    sg.uniform_words[0i64] = 1084227584u32; // 5.0
+    sg.uniform_words[1i64] = 1092616192u32; // 10.0
+    sg.uniform_words[2i64] = 1073741824u32; // 2.0
+    sg.uniform_words[3i64] = 3212836864u32; // -1.0
+    drop eval_func_strict(@ir_gui, 0i64, @sg);
+    if (sg.trapped) { pass 63i32; }
+    if ((sg.ret_val.l0 != F32_TWO_BITS) || (sg.ret_val.l1 != F32_ZERO_BITS)
+        || (sg.ret_val.l2 != F32_ZERO_BITS) || (sg.ret_val.l3 != F32_ZERO_BITS)) { pass 64i32; }
+
+    // Evaluate with smoothstep(10, 10, 10) -> step(10, 10) = 1.0!
+    sg.uniform_words[0i64] = 1092616192u32; // 10.0
+    drop eval_func_strict(@ir_gui, 0i64, @sg);
+    if (sg.trapped || (sg.ret_val.l1 != F32_ONE_BITS)) { pass 65i32; }
+
+    pass 0i32;
+};
+
+// --- NIKOS Formal Soundness Harnesses (Concrete & Full Symbolic) -----------
+
+fixed uint32[16]:PROBE_LUT = [
+    10u32, 11u32, 12u32, 13u32, 14u32, 15u32, 16u32, 17u32,
+    18u32, 19u32, 20u32, 21u32, 22u32, 23u32, 24u32, 25u32
+];
+
+pub func:nikos_proof_harness = int32() never fails {
+    if ((raw test_pure_helpers()) != 0i32) { pass 1i32; }
+    uint32:idx = raw clamp_shader_array_index(-99i64, 16u32);
+    if (PROBE_LUT[idx => int64] != 10u32) { pass 2i32; }
+    pass 0i32;
+};
+
+// Full symbolic NIKOS proof entry point: proves ALL Pass S1 & S4 pure sanitizers
+// (array clamp with real indexed lookup, sdiv/smod/udiv/umod, shift mask, f32 bit-to-i32/u32)
+// SAFE over completely arbitrary unknown inputs (0 warnings, 0 unproven, 0 errors).
+pub func:nikos_symbolic_s1_s4_harness = int32(
+    int64:raw_idx, uint32:u_idx, uint32:arr_len,
+    int32:si_a, int32:si_b, uint32:ui_a, uint32:ui_b, uint32:sh, uint32:fbits
+) never fails {
+    uint32:c16 = raw clamp_shader_array_index(raw_idx, 16u32);
+    uint32:v16 = PROBE_LUT[c16 => int64];
+    uint32:cu16 = raw clamp_shader_u32_index(u_idx, 16u32);
+    uint32:vu16 = PROBE_LUT[cu16 => int64];
+    uint32:c_any = raw clamp_shader_array_index(raw_idx, arr_len);
+    uint32:cu_any = raw clamp_shader_u32_index(u_idx, arr_len);
+
+    int32:sd = raw sanitize_wgsl_sdiv_i32(si_a, si_b);
+    int32:sm = raw sanitize_wgsl_smod_i32(si_a, si_b);
+    uint32:ud = raw sanitize_wgsl_udiv_u32(ui_a, ui_b);
+    uint32:um = raw sanitize_wgsl_umod_u32(ui_a, ui_b);
+    uint32:s1 = raw sanitize_shl_u32(ui_a, sh);
+    uint32:s2 = raw sanitize_shr_u32(ui_a, sh);
+    int32:s3 = raw sanitize_shl_i32(si_a, sh);
+    int32:s4 = raw sanitize_shr_i32(si_a, sh);
+    int32:fi = raw sanitize_f32_bits_to_i32(fbits);
+    uint32:fu = raw sanitize_f32_bits_to_u32(fbits);
+
+    int64:acc = (v16 => int64) +% (vu16 => int64) +% (c_any => int64) +% (cu_any => int64)
+        +% (sd => int64) +% (sm => int64) +% (ud => int64) +% (um => int64)
+        +% (s1 => int64) +% (s2 => int64) +% (s3 => int64) +% (s4 => int64)
+        +% (fi => int64) +% (fu => int64);
+    if (acc == 12345678901234567i64) { pass 1i32; }
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 0i64) { exit 2i32; }
+    int32:r0 = raw nikos_proof_harness();
+    if (r0 != 0i32) { exit r0; }
+    int32:r1 = test_pass_s1_bounds_clamping() ?! EShdIrInvalid;
+    if (r1 != 0i32) { exit r1; }
+    int32:r2 = test_pass_s4_arith_and_casts() ?! EShdIrInvalid;
+    if (r2 != 0i32) { exit r2; }
+    int32:r3 = test_pass_s4_gui_domain_pins() ?! EShdIrInvalid;
+    if (r3 != 0i32) { exit r3; }
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (EShdType)          { exit 120i32; },
+        (EShdLimit)         { exit 121i32; },
+        (EShdLayout)        { exit 122i32; },
+        (EShdIrInvalid)     { exit 123i32; },
+        (EShdRecursion)     { exit 124i32; },
+        (EShdPurity)        { exit 125i32; },
+        (EShdLoopBound)     { exit 126i32; },
+        (EShdUniformity)    { exit 127i32; },
+        (EShdImport)        { exit 128i32; },
+        (EShdLex)           { exit 129i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};
