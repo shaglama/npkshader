@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# scripts/verify_nikos.sh [--record [--domains a,b]] [program.npk | program.ll] [entry-point]
+# scripts/verify_nikos.sh [--record] [--domains a,b] [--traps CODES] [program.npk | program.ll] [entry-point]
 # Defaults to the manifest entry and its nikos_proof_harness. Only paths
 # reachable from the selected entry are checked. An entry returns int32 and has
 # one `pass 0i32`, its last statement. Nitpick trap obligations are separate
@@ -13,14 +13,21 @@
 #
 # Domains: `interval` always, and the manifest's domain on the same bitcode. A
 # check is proven when either proves it. The manifest's domain takes too long
-# on some large programs, so --record can leave it out for one of them:
-#   scripts/verify_nikos.sh --record --domains interval program.npk
+# on some large programs, so --domains can leave it out; what is proven without it
+# is proven. With --record that is kept for the program.
 #
 # The passes leave out instcombine. It rewrites `i + 7` as `i | 7`, and NIKOS then
 # loses the relation between i and the length that the bounds check compares it
 # with. jump-threading is there for `if (a || b) { return }`: npkc keeps such a
 # condition as a flag in memory, and NIKOS would not learn that neither holds
 # behind it.
+#
+# --traps 4119,4115 asks for more: that every one of Nitpick's own traps but those with
+# these codes is proven to be out of reach (4119 is a loop's `decreases` measure).
+#
+# A program that uses vectors is analyzed lane by lane, with every function put into
+# the harness, and in the `interval` domain only: the other is too slow for functions
+# of that size.
 #
 # NIKOS_KEEP=DIR keeps the analyzed IR, which is what the entry reaches, and the results
 # as DIR/PROGRAM.ENTRY.ll and .DOMAIN.db.
@@ -44,8 +51,8 @@ if ! command -v "$pp" >/dev/null || ! command -v "$analyzer" >/dev/null; then
 fi
 record_file="${NIKOS_RECORD:-$scripts/../tests/nikos_unproven.json}"
 
-usage="usage: scripts/verify_nikos.sh [--record [--domains a,b]] [program.npk | program.ll] [entry-point]"
-baseline=0 record=() domains="" rewritten=""
+usage="usage: scripts/verify_nikos.sh [--record] [--domains a,b] [--traps CODES] [program.npk | program.ll] [entry-point]"
+baseline=0 record=() domains="" rewritten="" traps="" vectors=0
 while [[ "${1:-}" == --* ]]; do
   case "$1" in
     # verify_seed.sh additionally needs the original Phase-0 counts for the
@@ -54,13 +61,13 @@ while [[ "${1:-}" == --* ]]; do
     # For tests/npkc_prepared.py: writes the program that NIKOS would analyze, to be run.
     --rewrite) [[ -n "${2:-}" ]] || die "$usage"; rewritten="$2"; shift ;;
     --record) record=(--record) ;;
+    --traps) [[ -n "${2:-}" ]] || die "$usage"; traps="$2"; shift ;;
     --domains) [[ -n "${2:-}" ]] || die "$usage"; domains="${2//,/ }"; shift ;;
     *) die "$usage" ;;
   esac
   shift
 done
 (( $# <= 2 )) || die "$usage"
-[[ -z "$domains" || ${#record[@]} -gt 0 ]] || die "--domains goes with --record"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 case "${1:-}" in
@@ -97,14 +104,31 @@ run_nikos() { # domain, bitcode, database, log
 }
 
 python3 -I "$scripts/nikos_gate.py" prepare ${rewritten:+--run} "$ir" "$work/ready.ll" "$entry"
-# What the entry point does not reach is not analyzed, so it is left out: it may be code NIKOS cannot read, such as vector compares.
-reached=",internalize<preserve-gv=$entry>,globaldce"
-[[ -z "$rewritten" ]] || reached=""
-opt --passes="function(sroa,early-cse,jump-threading,early-cse,simplifycfg,lower-switch),dce$reached" "$work/ready.ll" -o "$work/ready.bc"
+shape="sroa,early-cse,jump-threading,early-cse"
+if [[ -n "$rewritten" ]]; then
+  opt --passes="function($shape,simplifycfg,lower-switch),dce" "$work/ready.ll" -o "$work/ready.bc"
+else
+  # What the entry point does not reach is not analyzed, so it is left out.
+  opt -S --passes="internalize<preserve-gv=$entry>,globaldce" "$work/ready.ll" -o "$work/reached.ll"
+  if grep -qE '^  .*<[0-9]+ x i[0-9]+>' "$work/reached.ll"; then
+    vectors=1 domains=interval
+    lanes="sroa,early-cse,scalarizer<load-store>,sroa,early-cse"
+    python3 -I "$scripts/nikos_gate.py" lanes "$work/reached.ll" "$work/lanes.ll"
+    opt -S --passes="cgscc(inline),function($lanes,instsimplify,$lanes,dce),globaldce" -inline-threshold=1000000000 "$work/lanes.ll" -o "$work/split.ll"
+    python3 -I "$scripts/nikos_gate.py" members "$work/split.ll" "$work/members.ll"
+    opt --passes="function(instsimplify,$lanes,instsimplify,dce,$shape,lower-switch),dce" "$work/members.ll" -o "$work/ready.bc"
+  else
+    opt --passes="function($shape,simplifycfg,lower-switch),dce" "$work/reached.ll" -o "$work/ready.bc"
+  fi
+fi
 "$pp" -opt=basic "$work/ready.bc" -o "$work/plain.bc"
 opt -S --passes=verify "$work/plain.bc" -o "$work/plain.ll"
 python3 -I "$scripts/nikos_gate.py" refresh "$work/plain.ll" "$work/fresh.ll"
 [[ -z "$rewritten" ]] || { cp "$work/fresh.ll" "$rewritten"; exit 0; }
+if (( vectors )); then
+  python3 -I "$scripts/nikos_gate.py" branches "$work/fresh.ll" "$work/near.ll"
+  mv "$work/near.ll" "$work/fresh.ll"
+fi
 # One line number per instruction, so that a check has the same name in every run,
 # and a name per value, which nikos_gate.py needs.
 opt --passes=debugify -debugify-level=location+variables -S "$work/fresh.ll" -o "$work/numbered.ll" \
@@ -125,6 +149,7 @@ if [[ -n "${NIKOS_KEEP:-}" ]]; then
   for domain in $domains; do cp "$work/$domain.db" "$NIKOS_KEEP/$name.$entry.$domain.db"; done
 fi
 python3 -I "$scripts/nikos_gate.py" judge "${record[@]}" "$record_file" "$name" "$entry" "${results[@]}"
+[[ -z "$traps" ]] || python3 -I "$scripts/nikos_gate.py" traps "$work/pp.ll" "$traps" "${results[@]#*=}"
 
 # The Phase-0 counts describe npkc's IR as it is, with the loops cut short, so
 # they are a fixed reference to compare with, not a proof.

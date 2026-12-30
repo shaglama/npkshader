@@ -936,13 +936,14 @@ func:exp2_from_q30_x4 = simd<int32, 4>(simd<int64, 4>:x_q30) pure never fails {
 
     simd<int64, 4>:sh = ip -% simd(13i64);
     simd<int64, 4>:m_pos = raw mask64_x4(sh >= simd(0i64));
-    simd<int64, 4>:lsh = raw select64_x4(m_pos, raw select64_x4(raw mask64_x4(sh > simd(30i64)), simd(30i64), sh), simd(0i64));
+    // The amounts are in 0..30 as they are; the masks are for whoever checks that (the compiler, NIKOS).
+    simd<int64, 4>:lsh = raw select64_x4(m_pos, raw select64_x4(raw mask64_x4(sh > simd(30i64)), simd(30i64), sh), simd(0i64)) & simd(63i64);
     simd<int64, 4>:v_left = val << lsh;
 
     simd<int64, 4>:neg_sh = simd(0i64) -% sh;
     simd<int64, 4>:m_under = raw mask64_x4(neg_sh >= simd(31i64));
-    simd<int64, 4>:rsh = raw select64_x4(m_pos, simd(1i64), raw select64_x4(m_under, simd(1i64), neg_sh));
-    simd<int64, 4>:half = simd(1i64) << (rsh -% simd(1i64));
+    simd<int64, 4>:rsh = raw select64_x4(m_pos, simd(1i64), raw select64_x4(m_under, simd(1i64), neg_sh)) & simd(63i64);
+    simd<int64, 4>:half = simd(1i64) << ((rsh -% simd(1i64)) & simd(63i64));
     simd<int64, 4>:v_right = raw select64_x4(m_under, simd(0i64), (val +% half) >> rsh);
 
     simd<int64, 4>:res = raw select64_x4(m_pos, v_left, v_right);
@@ -1286,8 +1287,9 @@ pub func:q16_from_f32_bits_clamped_x4 = simd<int32, 4>(simd<int32, 4>:bits) pure
 
     simd<int32, 4>:neg_sh = simd(0i32) -% sh;
     simd<int32, 4>:m_rvalid = raw q16_mask_x4(neg_sh >= simd(1i32)) & raw q16_mask_x4(neg_sh <= simd(24i32));
-    simd<int64, 4>:rsh = (raw q16_select_x4(m_rvalid, neg_sh, simd(1i32))) => simd<int64, 4>;
-    simd<int64, 4>:half = simd(1i64) << (rsh -% simd(1i64));
+    // In 1..24; the masks say so to whoever checks the shifts.
+    simd<int64, 4>:rsh = (raw q16_select_x4(m_rvalid, neg_sh, simd(1i32)) & simd(31i32)) => simd<int64, 4>;
+    simd<int64, 4>:half = simd(1i64) << ((rsh -% simd(1i64)) & simd(63i64));
     simd<int64, 4>:rem_mask = (simd(1i64) << rsh) -% simd(1i64);
     simd<int64, 4>:rem = mant & rem_mask;
     simd<int64, 4>:q = mant >> rsh;
@@ -1351,10 +1353,11 @@ pub error:EShdKernelSpan;
 // --- WGSL Integer Operations (section 2.2, Pass S4) ------------------------
 
 // `a / 0` is `a`, and `INT32_MIN / -1` is `INT32_MIN`.
+// (The two ranges of `b` say what `b != 0` would, in a form that NIKOS can use.)
 pub func:i32_div = int32(int32:a, int32:b) pure never fails {
-    if (b == 0i32) { pass a; }
-    if (b == -1i32) { pass (0i32 -% a); }
-    pass (a / b);
+    if (b > 0i32)  { pass (a / b); }
+    if (b < -1i32) { pass (a / b); }
+    pass is (b == 0i32) : a : (0i32 -% a);
 };
 
 pub func:i32_div_x4 = simd<int32, 4>(simd<int32, 4>:a, simd<int32, 4>:b) pure never fails {
@@ -1363,8 +1366,9 @@ pub func:i32_div_x4 = simd<int32, 4>(simd<int32, 4>:a, simd<int32, 4>:b) pure ne
 
 // `a % 0` and `INT32_MIN % -1` are `0`. On two `Q16.16` values it is their exact `f32` remainder.
 pub func:i32_rem = int32(int32:a, int32:b) pure never fails {
-    if ((b == 0i32) || (b == -1i32)) { pass 0i32; }
-    pass (a % b);
+    if (b > 0i32)  { pass (a % b); }
+    if (b < -1i32) { pass (a % b); }
+    pass 0i32;
 };
 
 pub func:i32_rem_x4 = simd<int32, 4>(simd<int32, 4>:a, simd<int32, 4>:b) pure never fails {

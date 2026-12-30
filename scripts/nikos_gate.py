@@ -3,8 +3,12 @@
 
 prepare IN.ll OUT.ll ENTRY   make npkc's IR analyzable by NIKOS. With --run, a program to run instead
 refresh IN.ll OUT.ll         what must not be there while LLVM still optimizes
+lanes IN.ll OUT.ll           for a program with vectors: what LLVM's scalarizer leaves whole,
+members IN.ll OUT.ll         in two steps
+branches IN.ll OUT.ll        ask a branch's question where the branch is
 name IN.ll OUT.ll            refuse undefined values, and keep the names of the others short
 judge ...                    combine the domains' results and compare with the record
+traps IN.ll CODES DB...      whether every other trap is proven to be out of reach
 
 Three things in npkc's output stop NIKOS early, and what it cannot reach it
 reports as "unreachable", which looks like a pass:
@@ -56,6 +60,15 @@ would trap there, so tests/nikos_gate.py runs every test program in this form.
   null slice could point anywhere. The same goes for a struct constant with the
   address of a string in it. `state_constants` makes both field by field. LLVM
   would turn that back into the constant, so `refresh` does it too.
+
+NIKOS cannot read vectors. For a program that has some (the generated CPU kernels),
+verify_nikos.sh puts all functions into the harness and lets LLVM's scalarizer
+split every operation into its lanes. Three things keep it from that: `any()` and
+`all()`, which see the lanes of a comparison as the bits of one number (`split_masks`);
+a vector in memory that is indexed by a variable, which is an array then; and a
+vector in a struct made on the spot (`split_members`). A comparison may end up far
+from the branch it is for, and NIKOS learns nothing from such a branch. So
+`near_branches` repeats it there.
 
 NIKOS writes the operands of every check into its database as text: a value with
 a debug name by that name, any other as the whole expression it was computed
@@ -641,6 +654,67 @@ def name_values(source: Path, target: Path) -> None:
     target.write_text(re.sub(r'^(!\d+ = !DIBasicType\(name: "ty\d+", size: )\d+', r"\g<1>3", text, flags=re.M))
 
 
+def split_masks(source: Path, target: Path) -> None:
+    """`%r = bitcast <n x i1> %v to in` lane by lane."""
+    def bits(m: re.Match) -> str:
+        r, n, v = m[1], int(m[2]), m[3]
+        out = [f"  {r}.lane{k} = extractelement <{n} x i1> {v}, i64 {k}\n  {r}.bit{k} = zext i1 {r}.lane{k} to i32" for k in range(n)]
+        out += [f"  {r}.at{k} = shl i32 {r}.bit{k}, {k}\n  {r}.or{k} = or i32 {r}.{f'or{k - 1}' if k > 1 else 'bit0'}, {r}.at{k}" for k in range(1, n)]
+        return "\n".join([*out, f"  {r} = trunc i32 {r}.or{n - 1} to i{n}"])
+    target.write_text(re.sub(rf"^  ({NAME}) = bitcast <(\d+) x i1> ({NAME}) to i\2$", bits, source.read_text(), flags=re.M))
+
+
+def split_members(source: Path, target: Path) -> None:
+    text = source.read_text()
+    in_memory = re.compile(r"<(\d+) x (i\d+)>")
+    text = re.sub(r"^  \S+ = (?:alloca|getelementptr) .*$", lambda m: in_memory.sub(r"[\1 x \2]", m[0]), text, flags=re.M)
+    made = {m[1]: (m[2], m[3]) for m in re.finditer(
+        rf"^  ({NAME}) = insertvalue \S+ (?:zeroinitializer|poison|undef), (\[\d+ x <\d+ x i\d+>\]) ({NAME}), 0$", text, re.M)}
+
+    def member(m: re.Match) -> str:
+        return f"  {m[1]} = extractvalue {made[m[2]][0]} {made[m[2]][1]}, {m[3]}" if m[2] in made else m[0]
+    target.write_text(re.sub(rf"^  ({NAME}) = extractvalue \S+ ({NAME}), 0, (\d+)$", member, text, flags=re.M))
+
+
+def near_branches(source: Path, target: Path) -> None:
+    def function(text: str) -> str:
+        questions = dict(re.findall(rf"^  ({NAME}) = (icmp .*)$", text, re.M))
+        count = 0
+
+        def ask(m: re.Match) -> str:
+            nonlocal count
+            if m[1] not in questions:
+                return m[0]
+            count += 1
+            return f"  %nikos.again.{count} = {questions[m[1]]}\n  br i1 %nikos.again.{count},"
+        return re.sub(rf"^  br i1 ({NAME}),", ask, text, flags=re.M)
+
+    text = "".join(function(part) if part.startswith("define") else part for part in re.split(r"(?m)^(?=define )", source.read_text()))
+    left = re.findall(r"^  .*<\d+ x (?:i\d+|float|double)>.*$", text, re.M)
+    if left:
+        die(f"{len(left)} vectors left, which NIKOS cannot read. First: {left[0].strip()[:160]}")
+    target.write_text(text)
+
+
+def check_traps(source: Path, codes: str, databases: list[Path]) -> None:
+    """Every `npk_trap` but those with one of `codes` is proven to be out of reach."""
+    text = source.read_text()
+    lines = {m[1]: int(m[2]) for m in re.finditer(r"^(!\d+) = !DILocation\(line: (\d+)", text, re.M)}
+    sites = {lines[m[2]]: int(m[1]) for m in re.finditer(r"call [^\n]*@npk_trap\(i32 (-?\d+)[^\n]*!dbg (!\d+)", text)}
+    dead = set()
+    for path in databases:
+        found = collections.defaultdict(set)
+        for (_, _, line, _), statuses in load(path).items():
+            found[line] |= set(statuses)
+        dead |= {line for line in sites if found.get(line) == {UNREACHABLE}}
+    allowed = {-int(code) for code in codes.split(",") if code}
+    counts = collections.Counter(code for line, code in sites.items() if line not in dead)
+    bad = {code: n for code, n in counts.items() if code not in allowed}
+    if bad:
+        die(f"not proven to be out of reach: {', '.join(f'{n} traps {code}' for code, n in sorted(bad.items()))}")
+    print(f"[verify_nikos] {len(dead)} of {len(sites)} traps are out of reach, for every input; left: {', '.join(f'{n} of code {code}' for code, n in sorted(counts.items())) or 'none'}")
+
+
 def load(path: Path) -> dict:
     """{(function, kind, line, calling context): [status, ...]}
 
@@ -750,7 +824,7 @@ def main() -> None:
     p.add_argument("target", type=Path)
     p.add_argument("entry")
     p.add_argument("--run", action="store_true")
-    for command in ("refresh", "name"):
+    for command in ("refresh", "name", "lanes", "members", "branches"):
         n = commands.add_parser(command)
         n.add_argument("source", type=Path)
         n.add_argument("target", type=Path)
@@ -760,13 +834,17 @@ def main() -> None:
     j.add_argument("name")
     j.add_argument("entry")
     j.add_argument("results", nargs="+", metavar="DOMAIN=DB")
+    t = commands.add_parser("traps")
+    t.add_argument("source", type=Path)
+    t.add_argument("codes")
+    t.add_argument("databases", nargs="+", type=Path, metavar="DB")
     args = parser.parse_args()
     if args.command == "prepare":
         prepare(args.source, args.target, args.entry, args.run)
-    elif args.command == "refresh":
-        refresh(args.source, args.target)
-    elif args.command == "name":
-        name_values(args.source, args.target)
+    elif args.command == "traps":
+        check_traps(args.source, args.codes, args.databases)
+    elif args.command != "judge":
+        {"refresh": refresh, "name": name_values, "lanes": split_masks, "members": split_members, "branches": near_branches}[args.command](args.source, args.target)
     else:
         judge(args)
 

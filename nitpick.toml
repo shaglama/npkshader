@@ -129,6 +129,11 @@ stage = "program"
 path  = "tests/test_reproducible_aot_builds.npk"
 
 [[test]]
+name  = "wp34"
+stage = "program"
+path  = "tests/test_interp_kernel_bitexact.npk"
+
+[[test]]
 name  = "wp23"
 stage = "program"
 path  = "tests/wp23_spirv_disasm"

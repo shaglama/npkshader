@@ -284,6 +284,12 @@ CHAIN = "%v0 = call i64 @any(i32 0)\n  " + "".join(
   %entry64 = zext i8 %entry8 to i64
   """
 
+# An index from the third of four lanes.
+def lanes(most: int) -> str:
+    return (f"%x = call i64 @any(i32 0)\n  %v0 = insertelement <4 x i64> zeroinitializer, i64 %x, i64 2\n  %v1 = and <4 x i64> %v0, splat (i64 {most})\n  "
+            "%k = extractelement <4 x i64> %v1, i64 2\n  " + store("buffer", "%k", "q"))
+
+
 SAFE, ERROR, UNPROVEN, NO_END = "The program is SAFE", "definite errors, in npk.control", "more unproven places", "never reached"
 IN_LOOP = store("bytes", "%n", "p")
 CONTROLS = {
@@ -295,6 +301,8 @@ CONTROLS = {
     "one_too_many": ("%m = add i64 %n, 1\n  " + store("bytes", "%m", "p"), "", STEP, UNPROVEN),
     "heap": (IN_LOOP, store("block", "8", "q"), STEP, ERROR),
     "buffer": (IN_LOOP, store("buffer", "8", "q"), STEP, ERROR),
+    "lanes": ("", lanes(7), STEP, SAFE),
+    "lanes_fault": ("", lanes(15), STEP, UNPROVEN),
     "endless": (IN_LOOP, "", "%next = add i64 %n, 0", NO_END),
     "checked_sum": (IN_LOOP, "", CHECKED, SAFE),
     "checked_sum_fault": (IN_LOOP, "%e = load i64, ptr %i\n  " + store("buffer", "%e", "q"), CHECKED, ERROR),
@@ -385,7 +393,7 @@ def main() -> None:
                 wrong.append(f"{name}: expected {want!r}, got:\n{result.stdout}")
     assert not wrong, "\n".join(wrong)
     print(f"NIKOS gate: {len(expected)} controls, planted faults in and after loops, on the stack, on the heap,"
-          " behind guards and in slices, are reported")
+          " behind guards, in slices and in lanes, are reported")
     with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(6) as pool:
         sources = [*(ROOT / "src/seed").glob("*.npk"), *(ROOT / "tests").glob("wp*/*.npk"), *(ROOT / "tests").glob("test_*.npk")]
         programs = sorted(path for path in sources if "func:main" in path.read_text())
