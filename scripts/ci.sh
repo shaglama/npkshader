@@ -24,7 +24,7 @@ run_step() {
     "$@"
 }
 
-TOTAL=10
+TOTAL=11
 if (( has_nikos )); then
     run_step 1 "$TOTAL" "Phase-0 seed (AT-SHD-03)" bash scripts/verify_seed.sh --require-nikos
 else
@@ -37,12 +37,13 @@ run_step 5 "$TOTAL" "WP-SHD-04 NpkSL/WGSL lexer (AT-SHD-04)" python3 -B tests/wp
 run_step 6 "$TOTAL" "WP-SHD-05 non-recursive parser, @if & import DAG (AT-SHD-04, AT-SHD-05)" python3 -B tests/wp05_parser_ast/wp05_parser_ast.py
 run_step 7 "$TOTAL" "WP-SHD-08 Passes S2/S3 uniformity & loop TDR guards (AT-SHD-07, AT-SHD-08)" python3 -B tests/wp08_uniformity_loops/wp08_uniformity_loops.py
 run_step 8 "$TOTAL" "WP-SHD-09 Passes S1/S4 bounds, div/shift/cast & @gui_fragment pins (AT-SHD-09, AT-SHD-10)" python3 -B tests/wp09_bounds_arith_sanitize/wp09_bounds_arith_sanitize.py
-run_step 9 "$TOTAL" "WP-SHD-33 Q16.16 scalar+SIMD runtime (AT-SHD-25)" python3 -B tests/wp33_q16_rt/wp33_q16_rt.py
+run_step 9 "$TOTAL" "WP-SHD-10 scalar/std430/std140 layout solver & push-constant caps (AT-SHD-11, AT-SHD-22)" python3 -B tests/wp10_layout_solver/wp10_layout_solver.py
+run_step 10 "$TOTAL" "WP-SHD-33 Q16.16 scalar+SIMD runtime (AT-SHD-25)" python3 -B tests/wp33_q16_rt/wp33_q16_rt.py
 
 if (( has_nikos )); then
-    run_step 10 "$TOTAL" "NIKOS gate controls (54 faults + prepared programs)" python3 -B tests/nikos_gate.py
+    run_step 11 "$TOTAL" "NIKOS gate controls (54 faults + prepared programs)" python3 -B tests/nikos_gate.py
     echo "[ci] $TOTAL/$TOTAL GATES GREEN"
 else
-    echo "=== [10/$TOTAL] NIKOS gate controls: SKIPPED (NPKSHADER_ALLOW_NO_NIKOS=1) ==="
-    echo "[ci] 9/$TOTAL GATES GREEN (1 SKIPPED: NIKOS; per-WP NIKOS harnesses also skipped)"
+    echo "=== [11/$TOTAL] NIKOS gate controls: SKIPPED (NPKSHADER_ALLOW_NO_NIKOS=1) ==="
+    echo "[ci] 10/$TOTAL GATES GREEN (1 SKIPPED: NIKOS; per-WP NIKOS harnesses also skipped)"
 fi

@@ -1,0 +1,773 @@
+// PORT-SHD-05 (WP-SHD-10, AT-SHD-11 & AT-SHD-22): Exact GPU/Host Memory Layout Engine:
+//   - Computes exact member offsets, explicit 4-byte padding counts, array strides,
+//     column-major matrix strides, struct alignments, and struct byte sizes across:
+//       * `LayoutMode.ScalarVk14`  (Vulkan 1.4 `scalarBlockLayout`)
+//       * `LayoutMode.Std430Wgsl`  (WGSL / Vulkan `std430`: `vec3` align=16, size=12)
+//       * `LayoutMode.Std140`      (Vulkan 1.3 uniform `std140`: array/matrix/struct align & stride >= 16)
+//     plus preserves `place_vector_member` mode `3` (`LayoutMode.HlslCbuffer`) as a checked contract.
+//   - Lays out `bool` / `vecN<bool>` block members as 4-byte-per-lane `u32` (SPIR-V & host rule).
+//   - Enforces Vulkan 1.4 (`256` B) / Vulkan 1.3 (`128` B) push-constant budgets (`AT-SHD-22`)
+//     and `@gui_fragment` `params` (`1,024` B) budget with exact byte-overflow diagnostics.
+//   - 100% iterative bottom-up over `TypeArena` DAG order: zero recursion, zero floats,
+//     zero C/C++ dependencies, zero wildx.
+mod:layout_solver;
+
+pub use "../contracts/ast_types.npk".*;
+pub use "../contracts/shader_ir.npk".*;
+
+// Maximum supported layout byte size (1 GiB, strictly << i64 max so arithmetic never overflows).
+pub fixed int64:LAYOUT_MAX_BYTES = 1073741824i64;
+
+// --- Exported Layout Contracts (PORT-SHD-05) -------------------------------
+
+#[derive(Copy)]
+pub struct:MemberPlacement = {
+    int64:member_off;
+    int64:next_off;
+    int64:member_align;
+};
+
+#[derive(Copy)]
+pub struct:MatrixLayout = {
+    int64:align_bytes;
+    int64:matrix_stride;
+    int64:size_bytes;
+};
+
+#[derive(Copy)]
+pub struct:ArrayLayout = {
+    bool:valid;
+    int64:align_bytes;
+    int64:array_stride;
+    int64:size_bytes;
+};
+
+#[derive(Copy)]
+pub struct:TypeLayout = {
+    bool:valid;
+    int64:align_bytes;
+    int64:size_bytes;
+    int64:array_stride;
+    int64:matrix_stride;
+    bool:is_bool_u32;
+    bool:has_runtime_array;
+    bool:has_atomic;
+};
+
+#[derive(Copy)]
+pub struct:FieldLayout = {
+    int32:field_index;
+    int32:name_idx;
+    ShaderTypeId:ty;
+    int64:offset_bytes;
+    int64:size_bytes;
+    int64:align_bytes;
+    int64:pad_before_bytes;
+    int64:pad_before_u32s;
+    int64:array_stride;
+    int64:matrix_stride;
+    bool:is_bool_u32;
+    bool:is_runtime_array;
+};
+
+#[derive(Copy)]
+pub struct:StructLayoutPlan = {
+    ShaderTypeId:struct_ty;
+    int32:struct_idx;
+    int32:name_idx;
+    LayoutMode:mode;
+    int32:field_start;
+    int32:field_count;
+    int64:align_bytes;
+    int64:size_bytes;
+    int64:fixed_prefix_bytes;
+    int64:tail_pad_bytes;
+    int64:tail_pad_u32s;
+    bool:has_runtime_array;
+    int64:runtime_array_offset;
+    int64:runtime_array_stride;
+};
+
+#[derive(Copy)]
+pub struct:GlobalLayoutBinding = {
+    IrGlobalId:global_id;
+    AddressSpace:space;
+    LayoutMode:mode;
+    int32:struct_plan_idx;
+    int64:size_bytes;
+    int64:align_bytes;
+};
+
+pub struct:ModuleLayoutPlan = {
+    BundleLayout:bundle_layout;
+    List<StructLayoutPlan>:structs;
+    List<FieldLayout>:fields;
+    List<GlobalLayoutBinding>:globals;
+    bool:has_push_constant;
+    int32:push_constant_plan_idx;
+    int64:push_constant_bytes;
+    int64:push_constant_cap;
+    int64:max_gui_params_bytes_used;
+};
+
+// --- Pure NIKOS-Provable Core Layout Math ----------------------------------
+
+// Rounds non-negative `off` (clamped to [0, LAYOUT_MAX_BYTES]) up to the next multiple of `align` (> 0).
+pub func:align_up_bytes = int64(int64:off, int64:align) pure never fails {
+    int64:o = is (off < 0i64) : 0i64 : (is (off > LAYOUT_MAX_BYTES) : LAYOUT_MAX_BYTES : off);
+    if (align <= 1i64) { pass o; }
+    int64:a = is (align > 256i64) : 256i64 : align;
+    int64:rem = o % a;
+    if (rem == 0i64) { pass o; }
+    pass (o +% (a -% rem));
+};
+
+// Section 3 & Section 7 frozen contract: places a scalar or vector of `lanes` 4-byte elements
+// starting at `curr_off` under `LAYOUT_SCALAR_VK14` (1), `LAYOUT_STD430_WGSL` (2),
+// `LAYOUT_HLSL_CBUFFER` (3), or `LAYOUT_STD140` (4).
+pub func:place_vector_member = MemberPlacement(
+    int64:curr_off, int64:lanes, int64:layout_mode
+) pure never fails {
+    int64:off0 = is (curr_off < 0i64) : 0i64 : (is (curr_off > 65536i64) : 65536i64 : curr_off);
+    int64:n = is (lanes < 1i64) : 1i64 : (is (lanes > 4i64) : 4i64 : lanes);
+    int64:byte_sz = n * 4i64;
+
+    if (layout_mode == LAYOUT_SCALAR_VK14) {
+        int64:rem4 = off0 % 4i64;
+        int64:a4 = is (rem4 == 0i64) : off0 : (off0 +% (4i64 -% rem4));
+        pass MemberPlacement{ member_off: a4, next_off: a4 +% byte_sz, member_align: 4i64 };
+    }
+    if (layout_mode == LAYOUT_HLSL_CBUFFER) {
+        int64:rem_c4 = off0 % 4i64;
+        int64:ac = is (rem_c4 == 0i64) : off0 : (off0 +% (4i64 -% rem_c4));
+        int64:row_rem = ac % 16i64;
+        int64:eff_off = is ((row_rem +% byte_sz) > 16i64) : (ac +% (16i64 -% row_rem)) : ac;
+        pass MemberPlacement{ member_off: eff_off, next_off: eff_off +% byte_sz, member_align: 4i64 };
+    }
+    // WGSL / std430 / std140 vector rule: scalar=4, vec2=8, vec3=16 (size 12!), vec4=16
+    int64:al = is (n == 1i64) : 4i64 : (is (n == 2i64) : 8i64 : 16i64);
+    int64:rem_w = off0 % al;
+    int64:aw = is (rem_w == 0i64) : off0 : (off0 +% (al -% rem_w));
+    pass MemberPlacement{ member_off: aw, next_off: aw +% byte_sz, member_align: al };
+};
+
+// Maps `(BundleLayout, AddressSpace)` to the exact block layout rule per Section 3:
+//   - `BundleLayout.Scalar`: scalarBlockLayout for Uniform, Storage, and PushConstant.
+//   - `BundleLayout.Std`:    std140 for Uniform, std430 for Storage and PushConstant.
+pub func:layout_mode_for_space = LayoutMode(BundleLayout:bundle, AddressSpace:space) pure never fails {
+    if (bundle == BundleLayout.Scalar) { pass LayoutMode.ScalarVk14; }
+    if (space == AddressSpace.Uniform) { pass LayoutMode.Std140; }
+    pass LayoutMode.Std430Wgsl;
+};
+
+// Exact column-major `matCxR<f32>` layout (`cols` in 2..4, `rows` in 2..4) under scalar/std430/std140.
+pub func:compute_matrix_layout = MatrixLayout(int64:cols, int64:rows, LayoutMode:mode) pure never fails {
+    int64:c = is (cols < 2i64) : 2i64 : (is (cols > 4i64) : 4i64 : cols);
+    int64:r = is (rows < 2i64) : 2i64 : (is (rows > 4i64) : 4i64 : rows);
+    int64:col_sz = r * 4i64;
+
+    if (mode == LayoutMode.ScalarVk14) {
+        pass MatrixLayout{ align_bytes: 4i64, matrix_stride: col_sz, size_bytes: c * col_sz };
+    }
+    if (mode == LayoutMode.Std140) {
+        // std140 rounds matrix column stride & alignment up to 16 bytes (vec4)!
+        pass MatrixLayout{ align_bytes: 16i64, matrix_stride: 16i64, size_bytes: c * 16i64 };
+    }
+    // std430 / WGSL: each column is a vecR<f32> (R=2 -> align 8/stride 8; R=3,4 -> align 16/stride 16)
+    int64:cal = is (r == 2i64) : 8i64 : 16i64;
+    int64:stride = raw align_up_bytes(col_sz, cal);
+    pass MatrixLayout{ align_bytes: cal, matrix_stride: stride, size_bytes: c * stride };
+};
+
+// Exact array layout (`is_runtime == true` -> `size_bytes = 0`; else `arr_len * array_stride`).
+pub func:compute_array_layout = ArrayLayout(
+    int64:elem_align, int64:elem_size, int64:arr_len, bool:is_runtime, LayoutMode:mode
+) pure never fails {
+    if ((elem_align <= 0i64) || (elem_size <= 0i64) || (elem_size > LAYOUT_MAX_BYTES)) {
+        pass ArrayLayout{ valid: false, align_bytes: 0i64, array_stride: 0i64, size_bytes: 0i64 };
+    }
+    int64:al = is (mode == LayoutMode.Std140) : (raw align_up_bytes(elem_align, 16i64)) : elem_align;
+    int64:stride = raw align_up_bytes(elem_size, al);
+    if (is_runtime) {
+        pass ArrayLayout{ valid: true, align_bytes: al, array_stride: stride, size_bytes: 0i64 };
+    }
+    if ((arr_len <= 0i64) || (arr_len > 65536i64)) {
+        pass ArrayLayout{ valid: false, align_bytes: 0i64, array_stride: 0i64, size_bytes: 0i64 };
+    }
+    // Safe overflow guard: `stride <= LAYOUT_MAX_BYTES` and `arr_len <= 65536`.
+    if (stride > (LAYOUT_MAX_BYTES / arr_len)) {
+        pass ArrayLayout{ valid: false, align_bytes: 0i64, array_stride: 0i64, size_bytes: 0i64 };
+    }
+    pass ArrayLayout{ valid: true, align_bytes: al, array_stride: stride, size_bytes: arr_len *% stride };
+};
+
+pub func:check_push_constant_budget = bool(int64:size_bytes, int64:cap_bytes) pure never fails {
+    if ((size_bytes < 0i64) || (cap_bytes <= 0i64)) { pass false; }
+    pass (size_bytes <= cap_bytes);
+};
+
+// --- Deterministic Integer Formatting Helper (for Exact Byte-Overflow Diagnostics) ---
+
+func:digit_str = string(int64:d) pure never fails {
+    if (d == 0i64) { pass "0"; }
+    if (d == 1i64) { pass "1"; }
+    if (d == 2i64) { pass "2"; }
+    if (d == 3i64) { pass "3"; }
+    if (d == 4i64) { pass "4"; }
+    if (d == 5i64) { pass "5"; }
+    if (d == 6i64) { pass "6"; }
+    if (d == 7i64) { pass "7"; }
+    if (d == 8i64) { pass "8"; }
+    pass "9";
+};
+
+func:i64_to_dec = string(int64:v) never fails {
+    if (v == 0i64) { pass "0"; }
+    bool:neg = v < 0i64;
+    int64:x = is (neg) : (0i64 -% v) : v;
+    int64[24]:digs = [
+        0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64,
+        0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64,
+        0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64
+    ];
+    int64:len = 0i64;
+    while ((x > 0i64) && (len < 22i64)) decreases (22i64 - len) {
+        digs[len] = x % 10i64;
+        x = x / 10i64;
+        len = len +% 1i64;
+    }
+    string:out = is (neg) : "-" : "";
+    int64:k = len -% 1i64;
+    while (k >= 0i64) decreases (k + 1i64) {
+        out = string_concat(out, raw digit_str(digs[k]));
+        k = k -% 1i64;
+    }
+    pass out;
+};
+
+// --- Bottom-Up Iterative Type-Table Layout Solver (Zero Recursion) ---------
+
+func:invalid_type_layout = TypeLayout() pure never fails {
+    pass TypeLayout{
+        valid: false, align_bytes: 0i64, size_bytes: 0i64,
+        array_stride: 0i64, matrix_stride: 0i64,
+        is_bool_u32: false, has_runtime_array: false, has_atomic: false
+    };
+};
+
+// Computes exact `(align, size, array_stride, matrix_stride)` for every type in `ta`
+// under `mode` (`ScalarVk14`, `Std430Wgsl`, `Std140`) in one bottom-up O(N) pass.
+pub func:compute_type_table_layouts = List<TypeLayout>(
+    TypeArena->:ta, LayoutMode:mode
+) {
+    if (mode == LayoutMode.HlslCbuffer) { fail EShdTargetDeferred; }
+    int64:tcnt = ta.types.count;
+    List<TypeLayout>:out = raw list_init::<TypeLayout>(is (tcnt > 0i64) : tcnt : 1i64);
+
+    int64:ty_i = 0i64;
+    while (ty_i < tcnt) decreases (tcnt - ty_i) {
+        ShaderType:t = ta.types[ty_i];
+        TypeLayout:tl = raw invalid_type_layout();
+
+        pick (t.kind) {
+            (ShaderTypeKind.Void)             { },
+            (ShaderTypeKind.Texture2d)        { },
+            (ShaderTypeKind.StorageTexture2d) { },
+            (ShaderTypeKind.Sampler)          { },
+            (ShaderTypeKind.Scalar) {
+                tl = TypeLayout{
+                    valid: true, align_bytes: 4i64, size_bytes: 4i64,
+                    array_stride: 0i64, matrix_stride: 0i64,
+                    is_bool_u32: (t.scalar == ScalarKind.Bool),
+                    has_runtime_array: false, has_atomic: false
+                };
+            },
+            (ShaderTypeKind.Atomic) {
+                tl = TypeLayout{
+                    valid: true, align_bytes: 4i64, size_bytes: 4i64,
+                    array_stride: 0i64, matrix_stride: 0i64,
+                    is_bool_u32: false, has_runtime_array: false, has_atomic: true
+                };
+            },
+            (ShaderTypeKind.Vector) {
+                MemberPlacement:mp = raw place_vector_member(0i64, t.lanes => int64, raw layout_mode_code(mode));
+                tl = TypeLayout{
+                    valid: true, align_bytes: mp.member_align, size_bytes: mp.next_off,
+                    array_stride: 0i64, matrix_stride: 0i64,
+                    is_bool_u32: (t.scalar == ScalarKind.Bool),
+                    has_runtime_array: false, has_atomic: false
+                };
+            },
+            (ShaderTypeKind.Matrix) {
+                MatrixLayout:ml = raw compute_matrix_layout(t.cols => int64, t.lanes => int64, mode);
+                tl = TypeLayout{
+                    valid: true, align_bytes: ml.align_bytes, size_bytes: ml.size_bytes,
+                    array_stride: 0i64, matrix_stride: ml.matrix_stride,
+                    is_bool_u32: false, has_runtime_array: false, has_atomic: false
+                };
+            },
+            (ShaderTypeKind.FixedArray) {
+                int64:eid = t.elem_type.id => int64;
+                if ((eid >= 0i64) && (eid < ty_i) && out[eid].valid && (!(out[eid].has_runtime_array))) {
+                    TypeLayout:el = out[eid];
+                    ArrayLayout:al = raw compute_array_layout(el.align_bytes, el.size_bytes, t.arr_len => int64, false, mode);
+                    if (al.valid) {
+                        tl = TypeLayout{
+                            valid: true, align_bytes: al.align_bytes, size_bytes: al.size_bytes,
+                            array_stride: al.array_stride, matrix_stride: 0i64,
+                            is_bool_u32: el.is_bool_u32, has_runtime_array: false, has_atomic: el.has_atomic
+                        };
+                    }
+                }
+            },
+            (ShaderTypeKind.RuntimeArray) {
+                int64:eid = t.elem_type.id => int64;
+                if ((eid >= 0i64) && (eid < ty_i) && out[eid].valid && (!(out[eid].has_runtime_array))) {
+                    TypeLayout:el = out[eid];
+                    ArrayLayout:al = raw compute_array_layout(el.align_bytes, el.size_bytes, 0i64, true, mode);
+                    if (al.valid) {
+                        tl = TypeLayout{
+                            valid: true, align_bytes: al.align_bytes, size_bytes: 0i64,
+                            array_stride: al.array_stride, matrix_stride: 0i64,
+                            is_bool_u32: el.is_bool_u32, has_runtime_array: true, has_atomic: el.has_atomic
+                        };
+                    }
+                }
+            },
+            (ShaderTypeKind.Struct) {
+                int64:si = t.struct_idx => int64;
+                if ((si >= 0i64) && (si < ta.structs.count)) {
+                    StructTypeMeta:sm = ta.structs[si];
+                    int64:fs = sm.field_start => int64;
+                    int64:fc = sm.field_count => int64;
+                    bool:ok = (fc > 0i64);
+                    int64:cur_off = 0i64;
+                    int64:max_al = 4i64;
+                    bool:has_rt = false;
+                    bool:has_at = false;
+                    int64:k = 0i64;
+                    while ((k < fc) && ok) decreases (fc - k) {
+                        int64:ftid = ta.fields[fs +% k].ty.id => int64;
+                        if ((ftid < 0i64) || (ftid >= ty_i) || (!(out[ftid].valid))) {
+                            ok = false;
+                            break;
+                        }
+                        TypeLayout:fl = out[ftid];
+                        if (fl.has_runtime_array && (k != (fc -% 1i64))) { ok = false; break; }
+                        if (fl.has_runtime_array) { has_rt = true; }
+                        if (fl.has_atomic)        { has_at = true; }
+                        if (fl.align_bytes > max_al) { max_al = fl.align_bytes; }
+                        int64:foff = raw align_up_bytes(cur_off, fl.align_bytes);
+                        if ((foff +% fl.size_bytes) > LAYOUT_MAX_BYTES) { ok = false; break; }
+                        cur_off = foff +% fl.size_bytes;
+                        k = k +% 1i64;
+                    }
+                    if (ok) {
+                        int64:s_al = is (mode == LayoutMode.Std140) : (raw align_up_bytes(max_al, 16i64)) : max_al;
+                        int64:s_sz = raw align_up_bytes(cur_off, s_al);
+                        if (s_sz <= LAYOUT_MAX_BYTES) {
+                            tl = TypeLayout{
+                                valid: true, align_bytes: s_al, size_bytes: s_sz,
+                                array_stride: 0i64, matrix_stride: 0i64,
+                                is_bool_u32: false, has_runtime_array: has_rt, has_atomic: has_at
+                            };
+                        }
+                    }
+                }
+            }
+        }
+
+        drop list_push(@out, tl);
+        ty_i = ty_i +% 1i64;
+    }
+    pass out;
+};
+
+// Builds a complete `StructLayoutPlan` (appending per-field `FieldLayout` records to `out_fields`)
+// from precomputed `tlayouts` for struct type `struct_ty` under `mode`.
+func:build_struct_plan_from_table = StructLayoutPlan(
+    TypeArena->:ta, List<TypeLayout>->:tlayouts, ShaderTypeId:struct_ty,
+    LayoutMode:mode, List<FieldLayout>->:out_fields
+) {
+    int64:ty_i = struct_ty.id => int64;
+    if ((ty_i < 0i64) || (ty_i >= ta.types.count)) { fail EShdLayout; }
+    ShaderType:st = ta.types[ty_i];
+    if (st.kind != ShaderTypeKind.Struct) { fail EShdLayout; }
+    if (!((<-tlayouts)[ty_i].valid)) { fail EShdLayout; }
+
+    int64:si = st.struct_idx => int64;
+    StructTypeMeta:sm = ta.structs[si];
+    int64:fs = sm.field_start => int64;
+    int64:fc = sm.field_count => int64;
+    int32:fstart = out_fields.count =>! int32;
+
+    int64:cur_off = 0i64;
+    int64:max_al = 4i64;
+    bool:has_rt = false;
+    int64:rt_off = 0i64;
+    int64:rt_stride = 0i64;
+
+    int64:k = 0i64;
+    while (k < fc) decreases (fc - k) {
+        StructFieldMeta:fm = ta.fields[fs +% k];
+        TypeLayout:fl = (<-tlayouts)[fm.ty.id => int64];
+        if (!fl.valid) { fail EShdLayout; }
+        if (fl.align_bytes > max_al) { max_al = fl.align_bytes; }
+
+        int64:foff = raw align_up_bytes(cur_off, fl.align_bytes);
+        int64:pad_b = foff -% cur_off;
+        bool:is_rt = fl.has_runtime_array;
+        if (is_rt) {
+            has_rt = true;
+            rt_off = foff;
+            rt_stride = fl.array_stride;
+        }
+
+        drop list_push(out_fields, FieldLayout{
+            field_index: k =>! int32,
+            name_idx: fm.name_idx,
+            ty: fm.ty,
+            offset_bytes: foff,
+            size_bytes: fl.size_bytes,
+            align_bytes: fl.align_bytes,
+            pad_before_bytes: pad_b,
+            pad_before_u32s: pad_b / 4i64,
+            array_stride: fl.array_stride,
+            matrix_stride: fl.matrix_stride,
+            is_bool_u32: fl.is_bool_u32,
+            is_runtime_array: is_rt
+        });
+        cur_off = foff +% fl.size_bytes;
+        k = k +% 1i64;
+    }
+
+    int64:s_al = is (mode == LayoutMode.Std140) : (raw align_up_bytes(max_al, 16i64)) : max_al;
+    int64:s_sz = raw align_up_bytes(cur_off, s_al);
+    int64:tpad = s_sz -% cur_off;
+
+    pass StructLayoutPlan{
+        struct_ty: struct_ty,
+        struct_idx: st.struct_idx,
+        name_idx: sm.name_idx,
+        mode: mode,
+        field_start: fstart,
+        field_count: sm.field_count,
+        align_bytes: s_al,
+        size_bytes: s_sz,
+        fixed_prefix_bytes: cur_off,
+        tail_pad_bytes: tpad,
+        tail_pad_u32s: tpad / 4i64,
+        has_runtime_array: has_rt,
+        runtime_array_offset: rt_off,
+        runtime_array_stride: rt_stride
+    };
+};
+
+// Direct single-struct layout query helper (convenient for tests & standalone tools).
+pub func:solve_struct_layout = StructLayoutPlan(
+    TypeArena->:ta, ShaderTypeId:struct_ty, LayoutMode:mode, List<FieldLayout>->:out_fields
+) {
+    List<TypeLayout>:tlayouts = relay compute_type_table_layouts(ta, mode);
+    pass relay build_struct_plan_from_table(ta, @tlayouts, struct_ty, mode, out_fields);
+};
+
+// Looks up an already-solved `(struct_ty, mode)` entry in `ModuleLayoutPlan.structs` (or -1).
+pub func:find_struct_layout_plan = int32(
+    ModuleLayoutPlan->:plan, ShaderTypeId:struct_ty, LayoutMode:mode
+) never fails {
+    int64:n = plan.structs.count;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        if ((plan.structs[i].struct_ty.id == struct_ty.id) && (plan.structs[i].mode == mode)) {
+            pass (i =>! int32);
+        }
+        i = i +% 1i64;
+    }
+    pass -1i32;
+};
+
+// Recursively-free (iterative worklist) helper that ensures `root_ty` and every nested
+// struct reachable through fields/arrays under `mode` has a `StructLayoutPlan` in `plan`.
+func:ensure_struct_and_children_planned = int32(
+    TypeArena->:ta, List<TypeLayout>->:tlayouts, ShaderTypeId:root_struct_ty,
+    LayoutMode:mode, ModuleLayoutPlan->:plan
+) {
+    // Iterative worklist collecting reachable struct ShaderTypeIds (depth <= 8, bounded by ta.types.count).
+    int64:tcnt = ta.types.count;
+    List<int32>:work = raw list_init::<int32>(16i64);
+    List<int32>:order = raw list_init::<int32>(16i64);
+    drop list_push(@work, root_struct_ty.id);
+
+    int64:guard = tcnt * 4i64 +% 8i64;
+    while ((work.count > 0i64) && (guard > 0i64)) decreases guard {
+        guard = guard -% 1i64;
+        Result<int32>:popped = list_pop(@work);
+        if (popped.is_error) { break; }
+        int64:cid = popped.value => int64;
+        if ((cid < 0i64) || (cid >= tcnt)) { fail EShdLayout; }
+        ShaderType:ct = ta.types[cid];
+        if (ct.kind == ShaderTypeKind.FixedArray) {
+            drop list_push(@work, ct.elem_type.id);
+        } else if (ct.kind == ShaderTypeKind.RuntimeArray) {
+            drop list_push(@work, ct.elem_type.id);
+        } else if (ct.kind == ShaderTypeKind.Struct) {
+            drop list_push(@order, cid =>! int32);
+            StructTypeMeta:sm = ta.structs[ct.struct_idx => int64];
+            int64:fs = sm.field_start => int64;
+            int64:fc = sm.field_count => int64;
+            int64:k = 0i64;
+            while (k < fc) decreases (fc - k) {
+                drop list_push(@work, ta.fields[fs +% k].ty.id);
+                k = k +% 1i64;
+            }
+        }
+    }
+
+    // Plan in reverse discovery order (nested children before parents) & deduplicate.
+    int64:oi = order.count -% 1i64;
+    while (oi >= 0i64) decreases (oi + 1i64) {
+        ShaderTypeId:stid = ShaderTypeId{ id: order[oi] };
+        if ((raw find_struct_layout_plan(plan, stid, mode)) < 0i32) {
+            StructLayoutPlan:sp = relay build_struct_plan_from_table(
+                ta, tlayouts, stid, mode, @plan.fields
+            );
+            drop list_push(@plan.structs, sp);
+        }
+        oi = oi -% 1i64;
+    }
+
+    int32:root_idx = raw find_struct_layout_plan(plan, root_struct_ty, mode);
+    if (root_idx < 0i32) { fail EShdLayout; }
+    pass root_idx;
+};
+
+// Finds the index of the first field whose end offset exceeds `cap_bytes` (for AT-SHD-22 breakdown).
+func:first_overflowing_field = int32(
+    ModuleLayoutPlan->:plan, StructLayoutPlan:sp, int64:cap_bytes
+) never fails {
+    int64:fs = sp.field_start => int64;
+    int64:fc = sp.field_count => int64;
+    int64:k = 0i64;
+    while (k < fc) decreases (fc - k) {
+        FieldLayout:fl = plan.fields[fs +% k];
+        if ((fl.offset_bytes +% fl.size_bytes) > cap_bytes) { pass (k =>! int32); }
+        k = k +% 1i64;
+    }
+    pass (sp.field_count -% 1i32);
+};
+
+// Checks that a `@gui_fragment` `params` struct contains only allowed types (recursively-free
+// over nested structs & fixed arrays: f32/i32/u32, vectors, matCxR<f32>, fixed arrays/structs of those;
+// NEVER bool, atomics, runtime arrays, or resource handles!).
+func:gui_params_struct_valid = bool(TypeArena->:ta, ShaderTypeId:root_ty) never fails {
+    List<int32>:work = raw list_init::<int32>(16i64);
+    drop list_push(@work, root_ty.id);
+    int64:guard = ta.types.count * 4i64 +% 8i64;
+    while ((work.count > 0i64) && (guard > 0i64)) decreases guard {
+        guard = guard -% 1i64;
+        Result<int32>:popped = list_pop(@work);
+        if (popped.is_error) { break; }
+        int64:ty_i = popped.value => int64;
+        if ((ty_i < 0i64) || (ty_i >= ta.types.count)) { pass false; }
+        ShaderType:t = ta.types[ty_i];
+        if (t.kind == ShaderTypeKind.Struct) {
+            StructTypeMeta:sm = ta.structs[t.struct_idx => int64];
+            if (sm.has_runtime_array) { pass false; }
+            int64:fs = sm.field_start => int64;
+            int64:fc = sm.field_count => int64;
+            int64:k = 0i64;
+            while (k < fc) decreases (fc - k) {
+                drop list_push(@work, ta.fields[fs +% k].ty.id);
+                k = k +% 1i64;
+            }
+        } else if (t.kind == ShaderTypeKind.FixedArray) {
+            drop list_push(@work, t.elem_type.id);
+        } else if ((t.kind == ShaderTypeKind.Scalar) || (t.kind == ShaderTypeKind.Vector)) {
+            if (t.scalar == ScalarKind.Bool) { pass false; }
+        } else if (t.kind == ShaderTypeKind.Matrix) {
+            if (t.scalar != ScalarKind.F32) { pass false; }
+        } else {
+            pass false;
+        }
+    }
+    pass true;
+};
+
+// --- Main Module Layout Solver Entry Point (PORT-SHD-05, AT-SHD-11, AT-SHD-22) ---
+
+pub func:solve_module_layouts = ModuleLayoutPlan(
+    NpkShaderIR->:ir, BundleLayout:bundle_layout, ShaderLimits:lim, DiagList->:diags
+) {
+    if (!(raw shader_limits_valid(lim))) { fail EShdLimit; }
+
+    // Precompute type layout tables for the mode(s) used by `bundle_layout`.
+    List<TypeLayout>:tl_scalar = raw list_init::<TypeLayout>(1i64);
+    List<TypeLayout>:tl_std430 = raw list_init::<TypeLayout>(1i64);
+    List<TypeLayout>:tl_std140 = raw list_init::<TypeLayout>(1i64);
+    if (bundle_layout == BundleLayout.Scalar) {
+        tl_scalar = relay compute_type_table_layouts(@ir.types, LayoutMode.ScalarVk14);
+    } else {
+        tl_std430 = relay compute_type_table_layouts(@ir.types, LayoutMode.Std430Wgsl);
+        tl_std140 = relay compute_type_table_layouts(@ir.types, LayoutMode.Std140);
+    }
+
+    ModuleLayoutPlan:plan = ModuleLayoutPlan{
+        bundle_layout: bundle_layout,
+        structs: raw list_init::<StructLayoutPlan>(8i64),
+        fields: raw list_init::<FieldLayout>(32i64),
+        globals: raw list_init::<GlobalLayoutBinding>(8i64),
+        has_push_constant: false,
+        push_constant_plan_idx: -1i32,
+        push_constant_bytes: 0i64,
+        push_constant_cap: lim.max_push_constant_bytes,
+        max_gui_params_bytes_used: 0i64
+    };
+
+    bool:had_layout_err = false;
+    bool:had_limit_err = false;
+    int32:push_count = 0i32;
+
+    int64:gcnt = ir.globals.count;
+    int64:gi = 0i64;
+    while (gi < gcnt) decreases (gcnt - gi) {
+        IrGlobal:g = ir.globals[gi];
+        LayoutMode:gm = raw layout_mode_for_space(bundle_layout, g.space);
+        int64:gtid = g.ty.id => int64;
+        if ((gtid < 0i64) || (gtid >= ir.types.types.count)) {
+            drop diag_push(diags, DiagSeverity.Error, DiagCode.EShdLayout, g.span, "global has invalid type id");
+            fail EShdLayout;
+        }
+        ShaderType:gt = ir.types.types[gtid];
+
+        if ((g.space == AddressSpace.Uniform) || (g.space == AddressSpace.StorageRead)
+            || (g.space == AddressSpace.StorageReadWrite) || (g.space == AddressSpace.PushConstant)) {
+            if (gt.kind != ShaderTypeKind.Struct) {
+                drop diag_push(diags, DiagSeverity.Error, DiagCode.EShdLayout, g.span, "buffer/push_constant block global must have struct type");
+                had_layout_err = true;
+                drop list_push(@plan.globals, GlobalLayoutBinding{
+                    global_id: IrGlobalId{ id: gi =>! int32 }, space: g.space, mode: gm,
+                    struct_plan_idx: -1i32, size_bytes: 0i64, align_bytes: 0i64
+                });
+                gi = gi +% 1i64;
+                continue;
+            }
+
+            // Pick the matching layout table for this global's address space.
+            TypeLayout:gtl = raw invalid_type_layout();
+            if (gm == LayoutMode.ScalarVk14)      { gtl = tl_scalar[gtid]; }
+            else if (gm == LayoutMode.Std140)     { gtl = tl_std140[gtid]; }
+            else                                  { gtl = tl_std430[gtid]; }
+
+            if (!gtl.valid) {
+                drop diag_push(diags, DiagSeverity.Error, DiagCode.EShdLayout, g.span, "non-host-shareable member in buffer/push_constant block");
+                had_layout_err = true;
+                drop list_push(@plan.globals, GlobalLayoutBinding{
+                    global_id: IrGlobalId{ id: gi =>! int32 }, space: g.space, mode: gm,
+                    struct_plan_idx: -1i32, size_bytes: 0i64, align_bytes: 0i64
+                });
+                gi = gi +% 1i64;
+                continue;
+            }
+
+            // Atomics are only legal in StorageReadWrite (never Uniform, StorageRead, or PushConstant).
+            if (gtl.has_atomic && (g.space != AddressSpace.StorageReadWrite)) {
+                drop diag_push(diags, DiagSeverity.Error, DiagCode.EShdLayout, g.span, "atomic member is only allowed in storage read_write blocks");
+                had_layout_err = true;
+            }
+            // Runtime arrays are only legal in StorageRead / StorageReadWrite (never Uniform or PushConstant).
+            if (gtl.has_runtime_array && ((g.space == AddressSpace.Uniform) || (g.space == AddressSpace.PushConstant))) {
+                drop diag_push(diags, DiagSeverity.Error, DiagCode.EShdLayout, g.span, "runtime-sized array is forbidden in uniform or push_constant blocks");
+                had_layout_err = true;
+            }
+
+            int32:pidx = -1i32;
+            if (gm == LayoutMode.ScalarVk14) {
+                pidx = relay ensure_struct_and_children_planned(@ir.types, @tl_scalar, g.ty, gm, @plan);
+            } else if (gm == LayoutMode.Std140) {
+                pidx = relay ensure_struct_and_children_planned(@ir.types, @tl_std140, g.ty, gm, @plan);
+            } else {
+                pidx = relay ensure_struct_and_children_planned(@ir.types, @tl_std430, g.ty, gm, @plan);
+            }
+
+            StructLayoutPlan:sp = plan.structs[pidx => int64];
+            drop list_push(@plan.globals, GlobalLayoutBinding{
+                global_id: IrGlobalId{ id: gi =>! int32 }, space: g.space, mode: gm,
+                struct_plan_idx: pidx, size_bytes: sp.size_bytes, align_bytes: sp.align_bytes
+            });
+
+            if ((g.space == AddressSpace.PushConstant) || g.is_push_constant) {
+                push_count = push_count +% 1i32;
+                if (push_count > 1i32) {
+                    drop diag_push(diags, DiagSeverity.Error, DiagCode.EShdLayout, g.span, "at most one @push_constant block is permitted per module");
+                    had_layout_err = true;
+                }
+                plan.has_push_constant = true;
+                plan.push_constant_plan_idx = pidx;
+                plan.push_constant_bytes = sp.size_bytes;
+
+                // AT-SHD-22: Enforce Vulkan 1.4 (256 B) / Vulkan 1.3 (128 B) push-constant cap
+                // with exact byte-overflow breakdown!
+                if (!(raw check_push_constant_budget(sp.size_bytes, lim.max_push_constant_bytes))) {
+                    int64:ovf = sp.size_bytes -% lim.max_push_constant_bytes;
+                    int32:bfld = raw first_overflowing_field(@plan, sp, lim.max_push_constant_bytes);
+                    int64:boff = plan.fields[(sp.field_start => int64) +% (bfld => int64)].offset_bytes;
+                    string:msg = string_concat("push_constant block exceeds cap: ", raw i64_to_dec(sp.size_bytes));
+                    msg = string_concat(msg, " bytes > ");
+                    msg = string_concat(msg, raw i64_to_dec(lim.max_push_constant_bytes));
+                    msg = string_concat(msg, " byte limit (overflow +");
+                    msg = string_concat(msg, raw i64_to_dec(ovf));
+                    msg = string_concat(msg, " bytes at field #");
+                    msg = string_concat(msg, raw i64_to_dec(bfld => int64));
+                    msg = string_concat(msg, " offset ");
+                    msg = string_concat(msg, raw i64_to_dec(boff));
+                    msg = string_concat(msg, ")");
+                    drop diag_push(diags, DiagSeverity.Error, DiagCode.EShdLimit, g.span, msg);
+                    had_limit_err = true;
+                }
+            }
+        } else {
+            // ResourceHandle / Workgroup: record binding entry without block layout.
+            drop list_push(@plan.globals, GlobalLayoutBinding{
+                global_id: IrGlobalId{ id: gi =>! int32 }, space: g.space, mode: gm,
+                struct_plan_idx: -1i32, size_bytes: 0i64, align_bytes: 0i64
+            });
+        }
+        gi = gi +% 1i64;
+    }
+
+    // Validate `@gui_fragment` `params` uniform blocks (allowed member types & <= 1,024 B budget).
+    int64:ei = 0i64;
+    while (ei < ir.entries.count) decreases (ir.entries.count - ei) {
+        IrEntryPoint:ep = ir.entries[ei];
+        if ((ep.stage == ShaderStage.GuiFragment) && (ep.gui_params_global.id >= 0i32)) {
+            int64:pgi = ep.gui_params_global.id => int64;
+            if ((pgi >= gcnt) || (ir.globals[pgi].space != AddressSpace.Uniform)) {
+                drop diag_push(diags, DiagSeverity.Error, DiagCode.EShdLayout, ep.span, "@gui_fragment params must reference a uniform block");
+                had_layout_err = true;
+            } else {
+                if (!(raw gui_params_struct_valid(@ir.types, ir.globals[pgi].ty))) {
+                    drop diag_push(diags, DiagSeverity.Error, DiagCode.EShdLayout, ep.span, "@gui_fragment params contains disallowed type (bool/atomic/runtime array/handle)");
+                    had_layout_err = true;
+                }
+                int64:psz = plan.globals[pgi].size_bytes;
+                if (psz > plan.max_gui_params_bytes_used) { plan.max_gui_params_bytes_used = psz; }
+                if (psz > lim.max_gui_params_bytes) {
+                    int64:ovf = psz -% lim.max_gui_params_bytes;
+                    string:msg = string_concat("@gui_fragment params exceeds cap: ", raw i64_to_dec(psz));
+                    msg = string_concat(msg, " bytes > ");
+                    msg = string_concat(msg, raw i64_to_dec(lim.max_gui_params_bytes));
+                    msg = string_concat(msg, " byte limit (overflow +");
+                    msg = string_concat(msg, raw i64_to_dec(ovf));
+                    msg = string_concat(msg, " bytes)");
+                    drop diag_push(diags, DiagSeverity.Error, DiagCode.EShdLimit, ep.span, msg);
+                    had_limit_err = true;
+                }
+            }
+        }
+        ei = ei +% 1i64;
+    }
+
+    if (had_layout_err) { fail EShdLayout; }
+    if (had_limit_err)  { fail EShdLimit; }
+    pass plan;
+};
