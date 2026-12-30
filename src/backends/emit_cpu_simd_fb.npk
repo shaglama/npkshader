@@ -1771,7 +1771,7 @@ func:write_function = NIL(
     int64:i = 0i64;
     while (i < bp.order.count) decreases (bp.order.count - i) {
         int64:b = bp.order[i] => int64;
-        if ((bp.reachable[b] != 0i32) && (ir.blocks[b0 +% b].term_kind == IrTermKind.TermReturn)) { returns = returns +% 1i64; }
+        if ((bp.reachable[b] != 0i32) && (ir.blocks[b0 +% b].term_kind == IrTermKind.TermReturn)) { returns = returns +% (is (w.loop_of[b] < 0i32) : 1i64 : 2i64); }
         i = i +% 1i64;
     }
     w.collects_result = (returns != 1i64);
@@ -1840,8 +1840,7 @@ func:write_function = NIL(
         bool:last_return = (!w.collects_result) && (w.cur_loop < 0i32) && (w.mask_of[b] < 0i32);
         if ((!last_return) && (!w.collects_result) && (blk.term_kind == IrTermKind.TermReturn)) {
             // The only return is conditional: the lanes that never get there are not used by the caller.
-            last_return = (w.cur_loop < 0i32);
-            if (!last_return) { fail EShdIrInvalid; }
+            last_return = true;
         }
         relay write_terminator(w, ir, f, @bp, b, last_return);
     }

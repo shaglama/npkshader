@@ -862,6 +862,20 @@ func:test_pass_s4_arith_and_casts = int32() {
 
 // --- Test 4: `@gui_fragment`-Only Domain Pins vs Non-GUI Stage Zero-Selects ---
 
+// The parameters every `@gui_fragment` function has.
+func:add_gui_inputs = NIL(NpkShaderIR->:ir, IrFuncId:f, ShaderLimits:lim) {
+    fixed ShaderTypeId[3]:TYPES = [TY_VEC2_F32, TY_VEC2_F32, TY_F32];
+    int64:k = 0i64;
+    while (k < 3i64) decreases (3i64 - k) {
+        discard(relay ir_func_add_param(ir, f, IrParam{
+            name_idx: 0i32, ty: TYPES[k], has_location: false, location: 0i32, builtin: BuiltinKind.None, interp: InterpMode.Perspective,
+            has_blend_src: false, blend_src: 0i32, span: NO_SPAN
+        }, lim));
+        k = k +% 1i64;
+    }
+    pass NIL;
+};
+
 func:build_domain_pin_module = NpkShaderIR(ShaderStage:stage, ShaderLimits:lim) {
     NpkShaderIR:ir = raw ir_module_init();
     StructFieldMeta[4]:uf = [
@@ -878,6 +892,7 @@ func:build_domain_pin_module = NpkShaderIR(ShaderStage:stage, ShaderLimits:lim) 
 
     int32:fnm = raw ir_intern_name(@ir, "fs_pins");
     IrFuncId:fid = relay ir_add_func(@ir, fnm, TY_VEC4_F32, NO_SPAN, lim);
+    relay add_gui_inputs(@ir, fid, lim);
     IrBlockId:b = relay ir_func_add_block(@ir, fid, lim);
 
     IrInstId[4]:u = [NO_IR_INST, NO_IR_INST, NO_IR_INST, NO_IR_INST];
@@ -1074,6 +1089,7 @@ func:failsafe = int32(Error:e) {
         (EShdIrInvalid)     { exit 123i32; },
         (EShdRecursion)     { exit 124i32; },
         (EShdPurity)        { exit 125i32; },
+        (EShdUnsupported)   { exit 131i32; },
         (EShdLoopBound)     { exit 126i32; },
         (EShdUniformity)    { exit 127i32; },
         (EShdImport)        { exit 128i32; },

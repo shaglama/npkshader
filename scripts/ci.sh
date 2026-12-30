@@ -24,7 +24,7 @@ run_step() {
     "$@"
 }
 
-TOTAL=17
+TOTAL=18
 if (( has_nikos )); then
     run_step 1 "$TOTAL" "Phase-0 seed (AT-SHD-03)" bash scripts/verify_seed.sh --require-nikos
 else
@@ -44,12 +44,13 @@ run_step 12 "$TOTAL" "WP-SHD-11 SPIR-V 1.6 emitter, self-check & goldens (PORT-S
 run_step 13 "$TOTAL" "WP-SHD-14 *_refl.npk host structs, bindings & Q16.16 params (PORT-SHD-09, AT-SHD-16)" python3 -B tests/wp14_npk_reflection/wp14_npk_reflection.py
 run_step 14 "$TOTAL" "WP-SHD-15 Q16.16 SIMD CPU kernels, range analysis & lavapipe references (PORT-SHD-10, AT-SHD-17)" python3 -B tests/wp15_cpu_kernel/wp15_cpu_kernel.py
 run_step 15 "$TOTAL" "WP-SHD-16 UI shader library: embedding, deny_cpu_range & lavapipe references (PORT-SHD-12, AT-SHD-06, AT-SHD-18)" python3 -B tests/wp16_stdlib_ui/wp16_stdlib_ui.py
-run_step 16 "$TOTAL" "WP-SHD-33 Q16.16 scalar+SIMD runtime (AT-SHD-25)" python3 -B tests/wp33_q16_rt/wp33_q16_rt.py
+run_step 16 "$TOTAL" "WP-SHD-17 fuzzer: 50,000 programs, language rules & exact random kernels (AT-SHD-23)" python3 -B tests/wp17_fuzz/wp17_fuzz.py
+run_step 17 "$TOTAL" "WP-SHD-33 Q16.16 scalar+SIMD runtime (AT-SHD-25)" python3 -B tests/wp33_q16_rt/wp33_q16_rt.py
 
 if (( has_nikos )); then
-    run_step 17 "$TOTAL" "NIKOS gate controls (54 faults + prepared programs)" python3 -B tests/nikos_gate.py
+    run_step 18 "$TOTAL" "NIKOS gate controls (54 faults + prepared programs)" python3 -B tests/nikos_gate.py
     echo "[ci] $TOTAL/$TOTAL GATES GREEN"
 else
-    echo "=== [17/$TOTAL] NIKOS gate controls: SKIPPED (NPKSHADER_ALLOW_NO_NIKOS=1) ==="
-    echo "[ci] 16/$TOTAL GATES GREEN (1 SKIPPED: NIKOS; per-WP NIKOS harnesses also skipped)"
+    echo "=== [18/$TOTAL] NIKOS gate controls: SKIPPED (NPKSHADER_ALLOW_NO_NIKOS=1) ==="
+    echo "[ci] 17/$TOTAL GATES GREEN (1 SKIPPED: NIKOS; per-WP NIKOS harnesses also skipped)"
 fi

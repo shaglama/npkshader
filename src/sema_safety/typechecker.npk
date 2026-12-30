@@ -231,8 +231,12 @@ struct:LocalBinding = {
 
 #[derive(Copy)]
 struct:LoopTarget = {
-    IrBlockId:cont_blk;
-    IrBlockId:merge_blk;
+    IrBlockId:cont_blk;        // where `continue` goes; NO_IR_BLOCK outside loops
+    IrBlockId:merge_blk;       // where `break` goes: after the loop or the switch
+    bool:is_switch;
+    bool:left_by_break;
+    int32:body_depth;          // scope of the loop's body
+    int64:seen_locals;         // names declared in the body before every `continue`
 };
 
 struct:TypeChecker = {
@@ -295,6 +299,91 @@ func:tc_err = NIL(
     else                                     { tc.had_type_err = true; }
     drop diag_push(diags, DiagSeverity.Error, code, sp, msg);
     pass NIL;
+};
+
+func:is_builtin_type_name = bool(string:nm) never fails {
+    fixed string[23]:NAMES = ["bool", "i32", "u32", "f32", "f16", "vec2", "vec3", "vec4", "mat2x2", "mat2x3", "mat2x4", "mat3x2", "mat3x3", "mat3x4", "mat4x2", "mat4x3", "mat4x4", "array", "atomic", "ptr", "sampler", "texture_2d", "texture_storage_2d"];
+    int64:i = 0i64;
+    while (i < 23i64) decreases (23i64 - i) { if (string_equals(NAMES[i], nm)) { pass true; } i = i +% 1i64; }
+    pass false;
+};
+
+// A module has one namespace: constants, types, variables and functions share it.
+func:check_module_name = NIL(TypeChecker->:tc, string:nm, SourceSpan:sp, bool:is_function, DiagList->:diags) never fails {
+    if (raw is_builtin_type_name(nm)) {
+        drop tc_err(tc, diags, DiagCode.EShdUnsupported, sp, string_concat("the name of a built-in type cannot be declared again: ", nm));
+        pass NIL;
+    }
+    if (is_function && ((raw lookup_builtin_func(nm)).found)) {
+        drop tc_err(tc, diags, DiagCode.EShdUnsupported, sp, string_concat("the name of a built-in function cannot be declared again: ", nm));
+        pass NIL;
+    }
+    if (((raw find_type_sym(tc, nm)).id >= 0i32) || ((raw find_const_sym(tc, nm)) >= 0i64) || ((raw find_global_sym(tc, nm)) >= 0i64) || ((raw find_func_sym(tc, nm)) >= 0i64)) {
+        drop tc_err(tc, diags, DiagCode.EShdType, sp, string_concat("name declared twice at module scope: ", nm));
+    }
+    pass NIL;
+};
+
+// Names in one block differ; an inner block may use a name again.
+func:check_local_name = NIL(TypeChecker->:tc, string:nm, SourceSpan:sp, DiagList->:diags) never fails {
+    if (raw is_builtin_type_name(nm)) {
+        drop tc_err(tc, diags, DiagCode.EShdUnsupported, sp, string_concat("the name of a built-in type cannot be declared again: ", nm));
+        pass NIL;
+    }
+    int64:i = tc.locals.count -% 1i64;
+    while (i >= 0i64) decreases (i + 1i64) {
+        if (tc.locals[i].scope_depth != tc.scope_depth) { pass NIL; }
+        if (string_equals(tc.locals[i].name, nm)) {
+            drop tc_err(tc, diags, DiagCode.EShdType, sp, string_concat("name declared twice in one block: ", nm));
+            pass NIL;
+        }
+        i = i -% 1i64;
+    }
+    pass NIL;
+};
+
+// A variable, a parameter or a result holds a value. False after a diagnostic.
+func:check_value_type = bool(TypeChecker->:tc, ShaderTypeId:ty, SourceSpan:sp, DiagList->:diags) never fails {
+    TypeContents:c = raw type_contents(@tc.ir.types, ty);
+    if (c.is_void)       { drop tc_err(tc, diags, DiagCode.EShdType, sp, "the function gives no value"); }
+    if (c.atomics)        { drop tc_err(tc, diags, DiagCode.EShdType, sp, "an atomic is not a value: read it with atomicLoad"); }
+    if (c.runtime_array) { drop tc_err(tc, diags, DiagCode.EShdType, sp, "an array without a length is not a value: index it"); }
+    if (c.handle)        { drop tc_err(tc, diags, DiagCode.EShdType, sp, "a texture or sampler is not a value: use the variable itself"); }
+    pass (!(c.atomics || c.runtime_array || c.handle || c.is_void));
+};
+
+// Whether a value depends on nothing but constants: no parameter, variable or call on the way to it.
+func:is_from_constants = bool(TypeChecker->:tc, IrInstId:root) never fails {
+    List<int32>:todo = raw list_init::<int32>(16i64);
+    drop list_push(@todo, root.id);
+    int64:fuel = 65536i64;
+    while ((todo.count > 0i64) && (fuel > 0i64)) decreases fuel {
+        fuel = fuel -% 1i64;
+        int32:id = raw list_pop(@todo);
+        if (id < 0i32) { continue; }
+        IrInst:i = tc.ir.insts[id => int64];
+        pick (i.op) {
+            (IrOp.Param) { pass false; }, (IrOp.LocalLoad) { pass false; }, (IrOp.GlobalLoad) { pass false; }, (IrOp.GlobalElemLoad) { pass false; },
+            (IrOp.Call)  { pass false; }, (IrOp.AtomicOp) { pass false; }, (IrOp.ArrayLength) { pass false; }, (*) { }
+        }
+        drop list_push(@todo, i.op0.id);
+        drop list_push(@todo, i.op1.id);
+        drop list_push(@todo, i.op2.id);
+        if ((i.op == IrOp.Construct) || (i.op == IrOp.BuiltinCall)) {
+            int64:k = 0i64;
+            while (k < (i.extra_count => int64)) decreases ((i.extra_count => int64) - k) {
+                drop list_push(@todo, tc.ir.arg_vals[(i.extra_start => int64) +% k].id);
+                k = k +% 1i64;
+            }
+        }
+    }
+    pass true;
+};
+
+// `f32` bits as numbers in the same order.
+func:f32_order = int64(uint32:bits) pure never fails {
+    int64:mag = (bits & 2147483647u32) => int64;
+    pass is ((bits >> 31u32) != 0u32) : (0i64 -% mag) : mag;
 };
 
 func:ast_name = string(AstModule->:m, int32:idx) never fails {
@@ -1381,6 +1470,7 @@ struct:ExpFrame = {
     ShaderTypeId:chain_cur_ty;
     bool:has_tail_swiz;
     SwizzleInfo:tail_swiz;
+    IrInstId:tail_index;       // an index into the swizzled vector
     bool:atomic_wait_val;
     SourceSpan:span;
 };
@@ -1391,7 +1481,7 @@ func:make_exp_frame = ExpFrame(ExpFrameKind:k, AstExprId:eid, SourceSpan:sp) pur
         saved_v0: NO_IR_INST, ctor_ty: NO_TYPE, is_type_ctor: false, is_builtin: false,
         bf: BuiltinFunc.Abs, callee_sym: -1i64, glob_sym: -1i64,
         step_base: 0i64, next_step: 0i64, total_steps: 0i64, chain_cur_ty: NO_TYPE,
-        has_tail_swiz: false, tail_swiz: SwizzleInfo{ valid: false, out_lanes: 0i32, packed_mask: 0u32 },
+        has_tail_swiz: false, tail_swiz: SwizzleInfo{ valid: false, out_lanes: 0i32, packed_mask: 0u32 }, tail_index: NO_IR_INST,
         atomic_wait_val: false, span: sp
     };
 };
@@ -1481,6 +1571,11 @@ func:lower_expr = IrInstId(
                     if ((tc.cur_stage == ShaderStage.GuiFragment)
                         && (gsp != AddressSpace.Uniform) && (gsp != AddressSpace.PushConstant)) {
                         drop tc_err(tc, diags, DiagCode.EShdPurity, ex.span, "@gui_fragment cannot read storage, workgroup, or texture/sampler globals");
+                        cur_val = NO_IR_INST; have_val = true; continue;
+                    }
+                    TypeContents:gc = raw type_contents(@tc.ir.types, tc.global_syms[gi].ty);
+                    if (gc.atomics || gc.runtime_array) {
+                        discard(raw check_value_type(tc, tc.global_syms[gi].ty, ex.span, diags));
                         cur_val = NO_IR_INST; have_val = true; continue;
                     }
                     IrInst:gl = raw ir_blank_inst(IrOp.GlobalLoad, tc.global_syms[gi].ty, ex.span);
@@ -1974,9 +2069,12 @@ func:lower_expr = IrInstId(
                         drop tc_err(tc, diags, DiagCode.EShdType, prev_st.span, "index must be i32 or u32");
                         fsp = fsp -% 1i64; stsp = top.step_base; cur_val = NO_IR_INST; continue;
                     }
-                    IrIndexStep:ist = IrIndexStep{ is_const: false, const_idx: 0i32, dyn_idx: cur_val };
-                    if (stsp < step_vals.count) { step_vals[stsp] = ist; } else { drop list_push(@step_vals, ist); }
-                    stsp = stsp +% 1i64;
+                    if (top.has_tail_swiz) { frames[fsp -% 1i64].tail_index = cur_val; }
+                    else {
+                        IrIndexStep:ist = IrIndexStep{ is_const: false, const_idx: 0i32, dyn_idx: cur_val };
+                        if (stsp < step_vals.count) { step_vals[stsp] = ist; } else { drop list_push(@step_vals, ist); }
+                        stsp = stsp +% 1i64;
+                    }
                 }
             }
 
@@ -1988,7 +2086,46 @@ func:lower_expr = IrInstId(
             while (ns < top.total_steps) decreases (top.total_steps - ns) {
                 PlaceStepAst:st = ast_steps_pool[top.arg_base +% ns];
                 ShaderType:ct = tc.ir.types.types[cty_id.id => int64];
-                if (st.is_field) {
+                if (frames[fsp -% 1i64].has_tail_swiz) {
+                    // More access after `.xyz`: another swizzle is taken together with it, an index is applied to
+                    // the swizzled value after the load.
+                    SwizzleInfo:s1 = frames[fsp -% 1i64].tail_swiz;
+                    if (frames[fsp -% 1i64].tail_index.id >= 0i32) {
+                        drop tc_err(tc, diags, DiagCode.EShdType, st.span, "field access on non-struct/vector");
+                        failed_ch = true; break;
+                    }
+                    if (!st.is_field) {
+                        frames[fsp -% 1i64].next_step = ns +% 1i64;
+                        frames[fsp -% 1i64].chain_cur_ty = cty_id;
+                        have_val = false;
+                        want_eid = st.idx_expr;
+                        need_dyn = true;
+                        break;
+                    }
+                    string:snm = raw ast_name(m, st.name_idx);
+                    SwizzleInfo:s2 = raw parse_swizzle_mask(snm, s1.out_lanes);
+                    if (!s2.valid) {
+                        drop tc_err(tc, diags, DiagCode.EShdType, st.span, string_concat("invalid vector swizzle: ", snm));
+                        failed_ch = true; break;
+                    }
+                    uint32:both = 0u32;
+                    int32:lk = 0i32;
+                    while (lk < s2.out_lanes) decreases (s2.out_lanes - lk) {
+                        uint32:from = (s2.packed_mask >> ((lk *% 2i32) =>! uint32)) & 3u32;
+                        both = both | (((s1.packed_mask >> (from *% 2u32)) & 3u32) << ((lk *% 2i32) =>! uint32));
+                        lk = lk +% 1i32;
+                    }
+                    if (s2.out_lanes == 1i32) {
+                        IrIndexStep:ist = IrIndexStep{ is_const: true, const_idx: both =>! int32, dyn_idx: NO_IR_INST };
+                        if (stsp < step_vals.count) { step_vals[stsp] = ist; } else { drop list_push(@step_vals, ist); }
+                        stsp = stsp +% 1i64;
+                        cty_id = raw type_scalar_id(ct.scalar);
+                        frames[fsp -% 1i64].has_tail_swiz = false;
+                    } else {
+                        frames[fsp -% 1i64].tail_swiz = SwizzleInfo{ valid: true, out_lanes: s2.out_lanes, packed_mask: both };
+                    }
+                    ns = ns +% 1i64;
+                } else if (st.is_field) {
                     string:fnm = raw ast_name(m, st.name_idx);
                     if (ct.kind == ShaderTypeKind.Struct) {
                         int32:fi = raw find_struct_field_idx(tc, cty_id, fnm);
@@ -2013,15 +2150,9 @@ func:lower_expr = IrInstId(
                             stsp = stsp +% 1i64;
                             cty_id = raw type_scalar_id(ct.scalar);
                         } else {
-                            // Multi-lane swizzle must be the final step -> apply `IrOp.Swizzle` after GlobalElemLoad!
-                            if (ns != (top.total_steps -% 1i64)) {
-                                drop tc_err(tc, diags, DiagCode.EShdType, st.span, "cannot chain access after multi-lane swizzle on buffer");
-                                failed_ch = true; break;
-                            }
+                            // `IrOp.Swizzle` comes after GlobalElemLoad.
                             frames[fsp -% 1i64].has_tail_swiz = true;
                             frames[fsp -% 1i64].tail_swiz = sw;
-                            ns = ns +% 1i64;
-                            break;
                         }
                     } else {
                         drop tc_err(tc, diags, DiagCode.EShdType, st.span, "field access on non-struct/vector");
@@ -2052,11 +2183,13 @@ func:lower_expr = IrInstId(
 
             bool:do_swiz = frames[fsp -% 1i64].has_tail_swiz;
             SwizzleInfo:sw = frames[fsp -% 1i64].tail_swiz;
+            IrInstId:tail_index = frames[fsp -% 1i64].tail_index;
             int64:sb = top.step_base;
             int64:se = stsp;
             stsp = sb;
             fsp = fsp -% 1i64;
             if (failed_ch) { cur_val = NO_IR_INST; continue; }
+            if (!(raw check_value_type(tc, cty_id, top.span, diags))) { cur_val = NO_IR_INST; continue; }
 
             int32:ss = relay ir_append_index_steps(@tc.ir, step_vals[sb...se], tc.lim);
             IrInst:gel = raw ir_blank_inst(IrOp.GlobalElemLoad, cty_id, top.span);
@@ -2069,6 +2202,11 @@ func:lower_expr = IrInstId(
                 IrInst:sw_i = raw ir_blank_inst(IrOp.Swizzle, out_v, top.span);
                 sw_i.op0 = loaded; sw_i.imm_u32 = sw.packed_mask;
                 cur_val = relay emit_inst(tc, sw_i);
+                if (tail_index.id >= 0i32) {
+                    IrInst:ex_i = raw ir_blank_inst(IrOp.ElemExtract, raw type_scalar_id(vt.scalar), top.span);
+                    ex_i.op0 = cur_val; ex_i.op1 = tail_index;
+                    cur_val = relay emit_inst(tc, ex_i);
+                }
             } else {
                 cur_val = loaded;
             }
@@ -2423,8 +2561,14 @@ func:lower_simple_stmt = NIL(
         IrInstId:iv = relay lower_expr(tc, m, st.expr, diags);
         if (iv.id < 0i32) { pass NIL; }
         ShaderTypeId:vty = tc.ir.insts[iv.id => int64].ty;
+        drop check_local_name(tc, raw ast_name(m, st.name_ident_idx), st.span, diags);
+        if (!(raw check_value_type(tc, vty, st.span, diags))) { pass NIL; }
         if ((decl_ty.id >= 0i32) && (decl_ty.id != vty.id)) {
             drop tc_err(tc, diags, DiagCode.EShdType, st.span, "let/const initializer type does not match annotation");
+            pass NIL;
+        }
+        if ((st.kind == AstStmtKind.ConstDecl) && (!(raw is_from_constants(tc, iv)))) {
+            drop tc_err(tc, diags, DiagCode.EShdType, st.span, "const must be a compile-time constant; use let");
             pass NIL;
         }
         ConstVal:cv = raw invalid_const();
@@ -2459,9 +2603,12 @@ func:lower_simple_stmt = NIL(
                 drop tc_err(tc, diags, DiagCode.EShdType, st.span, "uninitialized var requires explicit type annotation");
                 pass NIL;
             }
+            if (!(raw check_value_type(tc, vty, st.span, diags))) { pass NIL; }
             iv = relay emit_inst(tc, raw ir_blank_inst(IrOp.ConstZero, vty, st.span));
         }
+        if (!(raw check_value_type(tc, vty, st.span, diags))) { pass NIL; }
         string:vnm = raw ast_name(m, st.name_ident_idx);
+        drop check_local_name(tc, vnm, st.span, diags);
         int32:inm = raw ir_intern_name(@tc.ir, string_concat(vnm, ""));
         IrLocalId:lid = relay ir_func_add_local(@tc.ir, tc.cur_fn, IrLocal{
             name_idx: inm, ty: vty, is_immutable: false, span: st.span
@@ -2483,7 +2630,10 @@ func:lower_simple_stmt = NIL(
     }
 
     if ((st.kind == AstStmtKind.PhonyAssign) || (st.kind == AstStmtKind.ExprCall)) {
-        discard(relay lower_expr(tc, m, st.expr, diags));
+        IrInstId:v = relay lower_expr(tc, m, st.expr, diags);
+        if ((st.kind == AstStmtKind.PhonyAssign) && (v.id >= 0i32) && (tc.ir.insts[v.id => int64].ty.id == TY_VOID.id)) {
+            discard(raw check_value_type(tc, TY_VOID, st.span, diags));
+        }
         pass NIL;
     }
 
@@ -2493,17 +2643,25 @@ func:lower_simple_stmt = NIL(
             pass NIL;
         }
         IrBlockId:mb = tc.loops[tc.loops.count -% 1i64].merge_blk;
+        tc.loops[tc.loops.count -% 1i64].left_by_break = true;
         relay ir_set_term_branch(@tc.ir, tc.cur_blk, mb, st.span);
         tc.cur_blk_term = true;
         pass NIL;
     }
 
     if (st.kind == AstStmtKind.Continue) {
-        if (tc.loops.count <= 0i64) {
+        // The innermost loop, past any switch.
+        int64:lk = tc.loops.count -% 1i64;
+        while ((lk > 0i64) && tc.loops[lk].is_switch) decreases lk { lk = lk -% 1i64; }
+        if ((lk < 0i64) || tc.loops[lk].is_switch) {
             drop tc_err(tc, diags, DiagCode.EShdType, st.span, "'continue' outside loop");
             pass NIL;
         }
-        IrBlockId:cb = tc.loops[tc.loops.count -% 1i64].cont_blk;
+        // Names declared after this point have no value in `continuing` when it is reached from here.
+        int64:seen = tc.locals.count;
+        while ((seen > 0i64) && (tc.locals[seen -% 1i64].scope_depth > tc.loops[lk].body_depth)) decreases seen { seen = seen -% 1i64; }
+        if (seen < tc.loops[lk].seen_locals) { tc.loops[lk].seen_locals = seen; }
+        IrBlockId:cb = tc.loops[lk].cont_blk;
         relay ir_set_term_branch(@tc.ir, tc.cur_blk, cb, st.span);
         tc.cur_blk_term = true;
         pass NIL;
@@ -2546,6 +2704,15 @@ func:lower_simple_stmt = NIL(
     pass NIL;
 };
 
+// A statement without a body that control always leaves at its end.
+func:is_plain_stmt = bool(AstStmtKind:k) pure never fails {
+    pick (k) {
+        (AstStmtKind.Empty) { pass true; }, (AstStmtKind.LetDecl) { pass true; }, (AstStmtKind.VarDecl) { pass true; }, (AstStmtKind.ConstDecl) { pass true; },
+        (AstStmtKind.ConstAssert) { pass true; }, (AstStmtKind.Assign) { pass true; }, (AstStmtKind.PhonyAssign) { pass true; }, (AstStmtKind.Inc) { pass true; },
+        (AstStmtKind.Dec) { pass true; }, (AstStmtKind.ExprCall) { pass true; }, (*) { pass false; }
+    }
+};
+
 // --- Iterative Non-Recursive Structured Statement & Control-Flow Lowerer ---
 
 #[derive(Copy)]
@@ -2570,6 +2737,7 @@ struct:CfFrame = {
     IrBlockId:b_merge;
     int64:case_blk_base;
     bool:any_fallthrough;
+    bool:keeps_scope;          // a loop's body: its names go when the loop is done
     SourceSpan:span;
 };
 
@@ -2577,8 +2745,29 @@ func:make_cf_frame = CfFrame(CfFrameKind:k, AstStmtId:sid, int32:sc, SourceSpan:
     pass CfFrame{
         kind: k, stmt_id: sid, next_idx: 0i64, end_idx: 0i64, saved_scope: sc,
         b_hdr: NO_IR_BLOCK, b_else: NO_IR_BLOCK, b_cont: NO_IR_BLOCK, b_merge: NO_IR_BLOCK,
-        case_blk_base: 0i64, any_fallthrough: false, span: sp
+        case_blk_base: 0i64, any_fallthrough: false, keeps_scope: false, span: sp
     };
+};
+
+// An access to an array without a length is guarded by a branch (Pass S1: it may be empty), which a loop's continue
+// block cannot hold.
+func:check_continue_block = NIL(TypeChecker->:tc, IrBlockId:cb, DiagList->:diags) never fails {
+    IrInstId:cur = tc.ir.blocks[cb.id => int64].inst_head;
+    int64:guard = tc.ir.insts.count +% 1i64;
+    while ((cur.id >= 0i32) && (guard > 0i64)) decreases guard {
+        guard = guard -% 1i64;
+        IrInst:i = tc.ir.insts[cur.id => int64];
+        cur = i.next_inst;
+        if ((i.op != IrOp.GlobalElemLoad) && (i.op != IrOp.GlobalElemStore) && (i.op != IrOp.AtomicOp)) { continue; }
+        ShaderType:t = tc.ir.types.types[tc.ir.globals[i.imm_i32 => int64].ty.id => int64];
+        if ((t.kind != ShaderTypeKind.Struct) || (i.extra_count < 2i32)) { continue; }
+        IrIndexStep:st = tc.ir.index_steps[i.extra_start => int64];
+        ShaderTypeId:m = tc.ir.types.fields[(tc.ir.types.structs[t.struct_idx => int64].field_start => int64) +% (st.const_idx => int64)].ty;
+        if (tc.ir.types.types[m.id => int64].kind == ShaderTypeKind.RuntimeArray) {
+            drop tc_err(tc, diags, DiagCode.EShdUnsupported, i.span, "an array without a length cannot be accessed in a 'continuing' block or the update of a 'for'; do it in the loop body");
+        }
+    }
+    pass NIL;
 };
 
 // Lowers an entire function body `root_blk_stmt` iteratively using an explicit `CfFrame` stack.
@@ -2606,8 +2795,10 @@ func:lower_func_body = NIL(
 
         if (top.kind == CfFrameKind.BlockList) {
             if (top.next_idx >= top.end_idx) {
-                drop pop_scope(tc, top.saved_scope +% 1i32);
-                tc.scope_depth = top.saved_scope;
+                if (!top.keeps_scope) {
+                    drop pop_scope(tc, top.saved_scope +% 1i32);
+                    tc.scope_depth = top.saved_scope;
+                }
                 sp = sp -% 1i64;
                 continue;
             }
@@ -2675,12 +2866,17 @@ func:lower_func_body = NIL(
                 int64:blk_base = sw_blks.count;
                 List<IrSwitchCase>:ir_cases = raw list_init::<IrSwitchCase>(8i64);
                 IrBlockId:def_blk = NO_IR_BLOCK;
+                bool:has_default = false;
                 int64:ci = 0i64;
                 while (ci < cc) decreases (cc - ci) {
                     IrBlockId:cb = relay ir_func_add_block(@tc.ir, tc.cur_fn, tc.lim);
                     drop list_push(@sw_blks, cb);
                     AstSwitchCase:asc = m.switch_cases[cs +% ci];
-                    if (asc.is_default) { def_blk = cb; }
+                    if (asc.is_default) {
+                        if (has_default) { drop tc_err(tc, diags, DiagCode.EShdType, asc.span, "switch has two default cases"); }
+                        has_default = true;
+                        def_blk = cb;
+                    }
                     int64:ss = asc.selectors_start => int64;
                     int64:sc = asc.selectors_count => int64;
                     int64:si = 0i64;
@@ -2690,6 +2886,14 @@ func:lower_func_body = NIL(
                             drop tc_err(tc, diags, DiagCode.EShdType, asc.span, "switch case selector must be a constant matching selector type");
                         } else {
                             int32:bits = is (cv.kind == ScalarKind.I32) : cv.ival : (cv.uval =>! int32);
+                            int64:dk = 0i64;
+                            while (dk < ir_cases.count) decreases (ir_cases.count - dk) {
+                                if (ir_cases[dk].val_bits == bits) {
+                                    drop tc_err(tc, diags, DiagCode.EShdType, asc.span, "switch has two cases for the same value");
+                                    break;
+                                }
+                                dk = dk +% 1i64;
+                            }
                             drop list_push(@ir_cases, IrSwitchCase{ val_bits: bits, target: cb });
                         }
                         si = si +% 1i64;
@@ -2705,6 +2909,9 @@ func:lower_func_body = NIL(
                 swf.next_idx = 0i64; swf.end_idx = cc;
                 swf.b_merge = b_merge; swf.case_blk_base = blk_base;
                 swf.any_fallthrough = def_is_merge;
+                drop list_push(@tc.loops, LoopTarget{
+                    cont_blk: NO_IR_BLOCK, merge_blk: b_merge, is_switch: true, left_by_break: false, body_depth: tc.scope_depth, seen_locals: 0i64
+                });
                 if (sp < stk.count) { stk[sp] = swf; } else { drop list_push(@stk, swf); }
                 sp = sp +% 1i64;
                 tc.cur_blk_term = true;
@@ -2762,7 +2969,10 @@ func:lower_func_body = NIL(
                     relay ir_set_term_loop(@tc.ir, b_hdr, b_body, b_cont, b_merge, has_mt, mt_val, false, st.span);
                 }
 
-                drop list_push(@tc.loops, LoopTarget{ cont_blk: b_cont, merge_blk: b_merge });
+                drop list_push(@tc.loops, LoopTarget{
+                    cont_blk: b_cont, merge_blk: b_merge, is_switch: false, left_by_break: false,
+                    body_depth: tc.scope_depth +% 1i32, seen_locals: 9223372036854775807i64
+                });
 
                 CfFrame:lf = raw make_cf_frame(CfFrameKind.LoopAfterBody, sid, loop_outer_sc, st.span);
                 lf.b_hdr = b_hdr; lf.b_cont = b_cont; lf.b_merge = b_merge;
@@ -2774,6 +2984,7 @@ func:lower_func_body = NIL(
                 int32:body_sc = tc.scope_depth;
                 tc.scope_depth = body_sc +% 1i32;
                 CfFrame:bf = raw make_cf_frame(CfFrameKind.BlockList, st.body, body_sc, bb.span);
+                bf.keeps_scope = (st.kind == AstStmtKind.Loop);          // `continuing` sees the names of the body
                 bf.next_idx = bb.stmts_start => int64;
                 bf.end_idx  = (bb.stmts_start => int64) +% (bb.stmts_count => int64);
                 if (sp < stk.count) { stk[sp] = bf; } else { drop list_push(@stk, bf); }
@@ -2862,6 +3073,8 @@ func:lower_func_body = NIL(
                 stk[sp -% 1i64].any_fallthrough = true;
             }
             if (top.next_idx >= top.end_idx) {
+                LoopTarget:done = raw list_pop(@tc.loops);
+                if (done.left_by_break) { ft_now = true; }
                 if (!ft_now) {
                     relay ir_set_term_unreachable(@tc.ir, top.b_merge, top.span);
                     tc.cur_blk = top.b_merge; tc.cur_blk_term = true;
@@ -2892,8 +3105,8 @@ func:lower_func_body = NIL(
             if (!tc.cur_blk_term) {
                 relay ir_set_term_branch(@tc.ir, tc.cur_blk, top.b_cont, top.span);
             }
-            Result<LoopTarget>:plt = list_pop(@tc.loops);
-            discard(plt.is_error);
+            LoopTarget:lt = raw list_pop(@tc.loops);
+            while (tc.locals.count > lt.seen_locals) decreases (tc.locals.count - lt.seen_locals) { discard(raw list_pop(@tc.locals)); }
             AstStmt:lst = m.stmts[top.stmt_id.id => int64];
             tc.cur_blk = top.b_cont; tc.cur_blk_term = false;
 
@@ -2907,7 +3120,10 @@ func:lower_func_body = NIL(
                     AstStmt:cb = m.stmts[lst.cont_block.id => int64];
                     int64:ck = 0i64;
                     while (ck < (cb.stmts_count => int64)) decreases ((cb.stmts_count => int64) - ck) {
-                        relay lower_simple_stmt(tc, m, m.stmt_list[(cb.stmts_start => int64) +% ck], diags);
+                        AstStmtId:cs_id = m.stmt_list[(cb.stmts_start => int64) +% ck];
+                        AstStmt:cst = m.stmts[cs_id.id => int64];
+                        if (raw is_plain_stmt(cst.kind)) { if (!cst.pruned) { relay lower_simple_stmt(tc, m, cs_id, diags); } }
+                        else { drop tc_err(tc, diags, DiagCode.EShdUnsupported, cst.span, "a 'continuing' block holds plain statements only; blocks, branches, loops and jumps belong in the loop body"); }
                         ck = ck +% 1i64;
                     }
                 }
@@ -2926,6 +3142,7 @@ func:lower_func_body = NIL(
                 relay ir_set_term_branch(@tc.ir, tc.cur_blk, top.b_hdr, top.span);
             }
 
+            drop check_continue_block(tc, top.b_cont, diags);
             drop pop_scope(tc, top.saved_scope +% 1i32);
             tc.scope_depth = top.saved_scope;
             tc.cur_blk = top.b_merge; tc.cur_blk_term = false;
@@ -3070,6 +3287,90 @@ func:validate_call_graph_and_purity = NIL(
 
 // --- Top-Level Module Declaration Registration & Lowering ------------------
 
+// What a module-scope variable needs: an address space that fits its type, and a place where the host binds it.
+func:check_module_variable = NIL(TypeChecker->:tc, AstDecl:d, ShaderTypeId:ty, int64:group_no, int64:binding_no, DiagList->:diags) never fails {
+    ShaderTypeKind:kind = tc.ir.types.types[ty.id => int64].kind;
+    TypeContents:c = raw type_contents(@tc.ir.types, ty);
+    bool:is_handle = (kind == ShaderTypeKind.Texture2d) || (kind == ShaderTypeKind.StorageTexture2d) || (kind == ShaderTypeKind.Sampler);
+    bool:pushed = (d.addr_space == AddressSpace.PushConstant) || d.attrs.has_push_constant;
+    bool:in_buffer = (d.addr_space == AddressSpace.Uniform) || (d.addr_space == AddressSpace.StorageRead) || (d.addr_space == AddressSpace.StorageReadWrite);
+    if ((d.addr_space == AddressSpace.ResourceHandle) && (!is_handle) && (!pushed)) {
+        drop tc_err(tc, diags, DiagCode.EShdType, d.span, "a module-scope variable needs var<uniform>, var<storage>, var<workgroup> or @push_constant, or a texture or sampler type");
+        pass NIL;
+    }
+    if (((d.addr_space != AddressSpace.ResourceHandle) || pushed) && c.handle) {
+        drop tc_err(tc, diags, DiagCode.EShdType, d.span, "textures and samplers are variables of their own, without an address space");
+        pass NIL;
+    }
+    if ((in_buffer || pushed) && (kind != ShaderTypeKind.Struct)) {
+        drop tc_err(tc, diags, DiagCode.EShdLayout, d.span, "a uniform, storage or push-constant variable holds a struct");
+        pass NIL;
+    }
+    if (c.runtime_array && (d.addr_space != AddressSpace.StorageRead) && (d.addr_space != AddressSpace.StorageReadWrite)) {
+        drop tc_err(tc, diags, DiagCode.EShdLayout, d.span, "an array without a length belongs in a storage buffer");
+    }
+    if (c.atomics && (d.addr_space != AddressSpace.StorageReadWrite) && (d.addr_space != AddressSpace.Workgroup)) {
+        drop tc_err(tc, diags, DiagCode.EShdType, d.span, "atomics belong in var<storage, read_write> or var<workgroup>");
+    }
+    if (pushed) {
+        int64:i = 0i64;
+        while (i < tc.ir.globals.count) decreases (tc.ir.globals.count - i) {
+            if (tc.ir.globals[i].is_push_constant) { drop tc_err(tc, diags, DiagCode.EShdLayout, d.span, "a module has one @push_constant variable at most"); break; }
+            i = i +% 1i64;
+        }
+    }
+    if (pushed || (d.addr_space == AddressSpace.Workgroup)) {
+        if (d.attrs.has_group || d.attrs.has_binding) { drop tc_err(tc, diags, DiagCode.EShdType, d.span, "a workgroup or push-constant variable has no @group and @binding"); }
+        pass NIL;
+    }
+    if ((!d.attrs.has_group) || (!d.attrs.has_binding)) {
+        drop tc_err(tc, diags, DiagCode.EShdType, d.span, "a buffer, texture or sampler needs both @group and @binding");
+        pass NIL;
+    }
+    if ((group_no < 0i64) || (group_no > 65535i64) || (binding_no < 0i64) || (binding_no > 65535i64)) {
+        drop tc_err(tc, diags, DiagCode.EShdType, d.span, "@group and @binding are constant integers from 0 to 65535");
+        pass NIL;
+    }
+    int64:i = 0i64;
+    while (i < tc.ir.globals.count) decreases (tc.ir.globals.count - i) {
+        IrGlobal:g = tc.ir.globals[i];
+        if (g.has_binding && ((g.group => int64) == group_no) && ((g.binding => int64) == binding_no)) {
+            drop tc_err(tc, diags, DiagCode.EShdLayout, d.span, "two variables of the module have the same @group and @binding");
+            break;
+        }
+        i = i +% 1i64;
+    }
+    pass NIL;
+};
+
+// The parts of an entry point's result that only make sense together.
+func:check_entry_result = NIL(TypeChecker->:tc, AstDecl:d, ShaderTypeId:rty, DiagList->:diags) never fails {
+    bool:has_position = d.ret_attrs.has_builtin && (d.ret_attrs.builtin == BuiltinKind.Position);
+    int32[2]:blend = [0i32, 0i32];
+    bool:other_blend = d.ret_attrs.has_blend_src;
+    ShaderType:rt = tc.ir.types.types[rty.id => int64];
+    if (rt.kind == ShaderTypeKind.Struct) {
+        StructTypeMeta:sm = tc.ir.types.structs[rt.struct_idx => int64];
+        int64:k = 0i64;
+        while (k < (sm.field_count => int64)) decreases ((sm.field_count => int64) - k) {
+            StructFieldMeta:f = tc.ir.types.fields[(sm.field_start => int64) +% k];
+            if (f.builtin == BuiltinKind.Position) { has_position = true; }
+            if (f.has_blend_src) {
+                if ((f.blend_src == 0i32) || (f.blend_src == 1i32)) { blend[f.blend_src => int64] = blend[f.blend_src => int64] +% 1i32; } else { other_blend = true; }
+                if ((!f.has_location) || (f.location != 0i32)) { other_blend = true; }
+            }
+            k = k +% 1i64;
+        }
+    }
+    if ((d.attrs.stage == ShaderStage.Vertex) && (!has_position)) {
+        drop tc_err(tc, diags, DiagCode.EShdType, d.span, "@vertex entry point needs a @builtin(position) output");
+    }
+    if (other_blend || (blend[0i64] != blend[1i64]) || (blend[0i64] > 1i32)) {
+        drop tc_err(tc, diags, DiagCode.EShdType, d.span, "@blend_src(0) and @blend_src(1) come as a pair of outputs at @location(0)");
+    }
+    pass NIL;
+};
+
 func:register_module_decls = NIL(
     TypeChecker->:tc, AstModule->:m, int32:mod_slot, DiagList->:diags
 ) {
@@ -3086,6 +3387,7 @@ func:register_module_decls = NIL(
             }
         } else if (d.kind == AstDeclKind.Const) {
             string:nm = raw ast_name(m, d.name_ident_idx);
+            drop check_module_name(tc, nm, d.span, false, diags);
             ShaderTypeId:decl_ty = NO_TYPE;
             if (d.ty.id >= 0i32) { decl_ty = relay resolve_ast_type(tc, m, d.ty, diags); }
             ConstVal:cv = raw eval_const_expr(tc, m, d.expr);
@@ -3101,12 +3403,14 @@ func:register_module_decls = NIL(
             }
         } else if (d.kind == AstDeclKind.Alias) {
             string:nm = raw ast_name(m, d.name_ident_idx);
+            drop check_module_name(tc, nm, d.span, false, diags);
             ShaderTypeId:aty = relay resolve_ast_type(tc, m, d.ty, diags);
             if (aty.id >= 0i32) {
                 drop list_push(@tc.type_syms, TypeSym{ name: move(nm), ty: aty });
             }
         } else if (d.kind == AstDeclKind.Struct) {
             string:snm = raw ast_name(m, d.name_ident_idx);
+            drop check_module_name(tc, snm, d.span, false, diags);
             int32:ir_snm = raw ir_intern_name(@tc.ir, string_concat(snm, ""));
             List<StructFieldMeta>:flds = raw list_init::<StructFieldMeta>(8i64);
             int64:fs = d.fields_start => int64;
@@ -3120,6 +3424,14 @@ func:register_module_decls = NIL(
                     if (fty.id < 0i32) { fok = false; }
                     else {
                         int32:fnm = raw ir_intern_name(@tc.ir, raw ast_name(m, af.name_ident_idx));
+                        int64:same = 0i64;
+                        while (same < flds.count) decreases (flds.count - same) {
+                            if (flds[same].name_idx == fnm) {
+                                drop tc_err(tc, diags, DiagCode.EShdType, af.span, string_concat("struct has two members of the same name: ", raw ast_name(m, af.name_ident_idx)));
+                                break;
+                            }
+                            same = same +% 1i64;
+                        }
                         int32:loc_v = is (af.attrs.has_location) : ((raw eval_const_i64(tc, m, af.attrs.location_expr, 0i64)) =>! int32) : 0i32;
                         int32:bsrc = is (af.attrs.has_blend_src) : ((raw eval_const_i64(tc, m, af.attrs.blend_src_expr, 0i64)) =>! int32) : 0i32;
                         uint32:rlo = 0u32;
@@ -3131,6 +3443,9 @@ func:register_module_decls = NIL(
                                 drop tc_err(tc, diags, DiagCode.EShdType, af.span, "@range(lo, hi) requires constant f32 bounds");
                             } else {
                                 rlo = clo.uval; rhi = chi.uval;
+                                if ((raw f32_order(rlo)) > (raw f32_order(rhi))) {
+                                    drop tc_err(tc, diags, DiagCode.EShdType, af.span, "@range needs a numeric member and lo <= hi");
+                                }
                             }
                         }
                         drop list_push(@flds, StructFieldMeta{
@@ -3156,11 +3471,15 @@ func:register_module_decls = NIL(
             }
         } else if (d.kind == AstDeclKind.GlobalVar) {
             string:gnm = raw ast_name(m, d.name_ident_idx);
+            drop check_module_name(tc, gnm, d.span, false, diags);
             ShaderTypeId:gty = relay resolve_ast_type(tc, m, d.ty, diags);
             if (gty.id >= 0i32) {
                 int32:ir_gnm = raw ir_intern_name(@tc.ir, string_concat(gnm, ""));
-                uint32:grp = is (d.attrs.has_group) : ((raw eval_const_i64(tc, m, d.attrs.group_expr, 0i64)) =>! uint32) : 0u32;
-                uint32:bnd = is (d.attrs.has_binding) : ((raw eval_const_i64(tc, m, d.attrs.binding_expr, 0i64)) =>! uint32) : 0u32;
+                int64:group_no = is (d.attrs.has_group) : (raw eval_const_i64(tc, m, d.attrs.group_expr, -1i64)) : 0i64;
+                int64:binding_no = is (d.attrs.has_binding) : (raw eval_const_i64(tc, m, d.attrs.binding_expr, -1i64)) : 0i64;
+                drop check_module_variable(tc, d, gty, group_no, binding_no, diags);
+                uint32:grp = group_no =>! uint32;
+                uint32:bnd = binding_no =>! uint32;
                 bool:is_pc = (d.addr_space == AddressSpace.PushConstant) || d.attrs.has_push_constant;
                 IrGlobalId:glob_id = relay ir_add_global(@tc.ir, IrGlobal{
                     name_idx: ir_gnm, space: d.addr_space, ty: gty,
@@ -3177,10 +3496,12 @@ func:register_module_decls = NIL(
                 drop tc_err(tc, diags, DiagCode.EShdType, d.span, string_concat("duplicate function name (overloading forbidden): ", fnm));
                 di = di +% 1i64; continue;
             }
+            drop check_module_name(tc, fnm, d.span, true, diags);
             ShaderTypeId:rty = TY_VOID;
             if (d.ret_type.id >= 0i32) {
                 rty = relay resolve_ast_type(tc, m, d.ret_type, diags);
                 if (rty.id < 0i32) { rty = TY_VOID; }
+                else { discard(raw check_value_type(tc, rty, d.span, diags)); }
             }
             int32:ir_fnm = raw ir_intern_name(@tc.ir, string_concat(fnm, ""));
             IrFuncId:fid = relay ir_add_func(@tc.ir, ir_fnm, rty, d.span, tc.lim);
@@ -3202,6 +3523,29 @@ func:register_module_decls = NIL(
                 AstFnParam:ap = m.fn_params[ps +% pk];
                 ShaderTypeId:pty = relay resolve_ast_type(tc, m, ap.ty, diags);
                 if (pty.id < 0i32) { pty = TY_I32; }
+                TypeContents:ptc = raw type_contents(@tc.ir.types, pty);
+                if (ptc.atomics || ptc.runtime_array || (ptc.handle && (tc.ir.types.types[pty.id => int64].kind == ShaderTypeKind.Struct))) {
+                    discard(raw check_value_type(tc, pty, ap.span, diags));
+                }
+                int64:pj = 0i64;
+                while (pj < pk) decreases (pk - pj) {
+                    if (string_equals(raw ast_name(m, m.fn_params[ps +% pj].name_ident_idx), raw ast_name(m, ap.name_ident_idx))) {
+                        drop tc_err(tc, diags, DiagCode.EShdType, ap.span, string_concat("function has two parameters of the same name: ", raw ast_name(m, ap.name_ident_idx)));
+                        break;
+                    }
+                    pj = pj +% 1i64;
+                }
+                if (ap.attrs.has_builtin) {
+                    pj = 0i64;
+                    while (pj < pk) decreases (pk - pj) {
+                        AstFnParam:other = m.fn_params[ps +% pj];
+                        if (other.attrs.has_builtin && (other.attrs.builtin == ap.attrs.builtin)) {
+                            drop tc_err(tc, diags, DiagCode.EShdType, ap.span, "entry point has two parameters for the same @builtin");
+                            break;
+                        }
+                        pj = pj +% 1i64;
+                    }
+                }
                 int32:pnm = raw ir_intern_name(@tc.ir, raw ast_name(m, ap.name_ident_idx));
                 int32:loc_v = is (ap.attrs.has_location) : ((raw eval_const_i64(tc, m, ap.attrs.location_expr, 0i64)) =>! int32) : 0i32;
                 int32:bsrc = is (ap.attrs.has_blend_src) : ((raw eval_const_i64(tc, m, ap.attrs.blend_src_expr, 0i64)) =>! int32) : 0i32;
@@ -3258,7 +3602,9 @@ func:register_module_decls = NIL(
                         int64:x64 = raw eval_const_i64(tc, m, d.attrs.wg_x, 0i64);
                         int64:y64 = is (d.attrs.wg_y.id >= 0i32) : (raw eval_const_i64(tc, m, d.attrs.wg_y, 0i64)) : 1i64;
                         int64:z64 = is (d.attrs.wg_z.id >= 0i32) : (raw eval_const_i64(tc, m, d.attrs.wg_z, 0i64)) : 1i64;
-                        if (!(raw check_wg_invocations(x64, y64, z64, tc.lim.max_workgroup_invocations))) {
+                        if ((x64 < 1i64) || (y64 < 1i64) || (z64 < 1i64)) {
+                            drop tc_err(tc, diags, DiagCode.EShdLimit, d.span, "@workgroup_size takes constant integers of at least 1");
+                        } else if (!(raw check_wg_invocations(x64, y64, z64, tc.lim.max_workgroup_invocations))) {
                             drop tc_err(tc, diags, DiagCode.EShdLimit, d.span, "@workgroup_size exceeds max_workgroup_invocations");
                         } else {
                             wx = x64 =>! uint32; wy = y64 =>! uint32; wz = z64 =>! uint32;
@@ -3272,6 +3618,10 @@ func:register_module_decls = NIL(
                         drop tc_err(tc, diags, DiagCode.EShdType, d.span, "@gui_fragment must return vec4<f32>");
                     }
                 }
+                if (d.attrs.has_workgroup_size && (d.attrs.stage != ShaderStage.Compute)) {
+                    drop tc_err(tc, diags, DiagCode.EShdType, d.span, "@workgroup_size belongs to @compute");
+                }
+                drop check_entry_result(tc, d, rty, diags);
                 relay ir_add_entry_point(@tc.ir, IrEntryPoint{
                     func_id: fid, stage: d.attrs.stage, name_idx: ir_fnm,
                     wg_x: wx, wg_y: wy, wg_z: wz, gui_params_global: gui_params_gid, span: d.span
@@ -3373,7 +3723,14 @@ func:tc_finalize_check = NIL(TypeChecker->:tc, DiagList->:diags) {
     if (tc.had_limit_err)     { fail EShdLimit; }
     if (tc.had_type_err)      { fail EShdType; }
     // Self-check every lowered module against `verify_ir_module` (AT-SHD-02)!
-    relay verify_ir_module(@tc.ir, tc.lim);
+    Result<NIL>:ok = verify_ir_module(@tc.ir, tc.lim);
+    if (ok.is_error) {
+        if (diags.items.count == 0i64) {
+            // Every rule above has a message of its own; this one keeps a rule that lacks it from failing in silence.
+            drop diag_push(diags, DiagSeverity.Error, DiagCode.EShdIrInvalid, NO_SPAN, "the module breaks a rule the compiler checks only on its intermediate form (please report this)");
+        }
+        fail ok.err;
+    }
     pass NIL;
 };
 

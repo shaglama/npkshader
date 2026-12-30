@@ -743,6 +743,51 @@ pub func:type_is_numeric_scalar = bool(ShaderType:t) pure never fails {
     pass (t.scalar != ScalarKind.Bool);
 };
 
+// What a type is made of, at any depth.
+#[derive(Copy)]
+pub struct:TypeContents = {
+    bool:atomics;
+    bool:runtime_array;
+    bool:handle;           // texture or sampler
+    bool:is_void;
+};
+
+pub func:type_contents = TypeContents(TypeArena->:a, ShaderTypeId:root) never fails {
+    TypeContents:c = TypeContents{ atomics: false, runtime_array: false, handle: false, is_void: false };
+    List<int32>:todo = raw list_init::<int32>(16i64);
+    drop list_push(@todo, root.id);
+    int64:fuel = 65536i64;
+    while ((todo.count > 0i64) && (fuel > 0i64)) decreases fuel {
+        fuel = fuel -% 1i64;
+        int64:ti = (raw list_pop(@todo)) => int64;
+        if ((ti < 0i64) || (ti >= a.types.count)) { c.is_void = true; continue; }
+        ShaderType:t = a.types[ti];
+        pick (t.kind) {
+            (ShaderTypeKind.Void)         { c.is_void = true; },
+            (ShaderTypeKind.Atomic)       { c.atomics = true; },
+            (ShaderTypeKind.RuntimeArray) { c.runtime_array = true; drop list_push(@todo, t.elem_type.id); },
+            (ShaderTypeKind.FixedArray)   { drop list_push(@todo, t.elem_type.id); },
+            (ShaderTypeKind.Texture2d)    { c.handle = true; }, (ShaderTypeKind.StorageTexture2d) { c.handle = true; }, (ShaderTypeKind.Sampler) { c.handle = true; },
+            (ShaderTypeKind.Struct) {
+                StructTypeMeta:sm = a.structs[t.struct_idx => int64];
+                int64:k = 0i64;
+                while (k < (sm.field_count => int64)) decreases ((sm.field_count => int64) - k) {
+                    drop list_push(@todo, a.fields[(sm.field_start => int64) +% k].ty.id);
+                    k = k +% 1i64;
+                }
+            },
+            (*) { }
+        }
+    }
+    pass c;
+};
+
+// Whether a variable, a parameter or a result can have this type: no atomic, no array without a length, no handle.
+pub func:type_is_value = bool(TypeArena->:a, ShaderTypeId:t) never fails {
+    TypeContents:c = raw type_contents(a, t);
+    pass (!(c.atomics || c.runtime_array || c.handle || c.is_void));
+};
+
 // Section 2.1: @gui_fragment params may contain f32, i32, u32, their vectors,
 // matCxR<f32>, and fixed arrays of those (never bool, runtime arrays, atomics, or handles).
 pub func:type_allowed_in_gui_params = bool(TypeArena->:a, ShaderTypeId:tid_val) never fails {

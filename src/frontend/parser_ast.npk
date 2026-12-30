@@ -833,6 +833,7 @@ func:parse_expr_or_type = EtResult(
     bool:cur_stop_gt = false;
     int32:cur_depth = base_depth;
     AstExprId:cur_expr = NO_AST_EXPR;
+    AstExprId:in_parens = NO_AST_EXPR;     // the last expression that was closed by its own `)`
     AstTypeId:cur_type = NO_AST_TYPE;
 
     // Guaranteed linear termination measure over token count.
@@ -1385,7 +1386,7 @@ func:parse_expr_or_type = EtResult(
                 // Reject chained comparisons like `a < b < c` (WGSL §8.16)
                 if ((bprec == 6i32) && (cur_expr.id >= 0i32)) {
                     AstExpr:le = ps.ast.exprs[cur_expr.id => int64];
-                    if ((le.kind == AstExprKind.Binary) && (raw ast_is_cmp_binop(le.binary_op))) {
+                    if ((le.kind == AstExprKind.Binary) && (raw ast_is_cmp_binop(le.binary_op)) && (cur_expr.id != in_parens.id)) {
                         drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "chained comparison operators require parentheses in NpkSL/WGSL");
                     }
                 }
@@ -1472,6 +1473,7 @@ func:parse_expr_or_type = EtResult(
                 } else {
                     drop parse_err(ps, diags, DiagCode.EShdParse, (raw cur_tok(ps, ts)).span, "expected ')' closing parenthesized expression");
                 }
+                in_parens = cur_expr;
                 continue;
             }
             if (top.kind == EtFrameKind.Index) {

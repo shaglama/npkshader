@@ -119,7 +119,7 @@ func:test_refusals = int32() never fails {
     if (!(raw refused(string_concat("struct MBinding { a: f32, };\n@group(0) @binding(0) var<uniform> u: MBinding;\n", c), "m_refl", "", un, "two names of the shader become the same host name, rename one: MBinding"))) { pass 46i32; }
 
     // Bounds that say nothing.
-    if (!(raw refused(string_concat("struct P { @range(2.0, 1.0) a: f32, };\n", gui), "m_refl", "./q.npk", DiagCode.EShdType, "@range needs a numeric member and lo <= hi: a"))) { pass 47i32; }
+    if (!(raw refused(string_concat("struct P { @range(2.0, 1.0) a: f32, };\n", gui), "m_refl", "./q.npk", DiagCode.EShdType, "@range needs a numeric member and lo <= hi"))) { pass 47i32; }
     if (!(raw refused(string_concat("struct P { @range(1.2, 1.8) a: i32, };\n", gui), "m_refl", "./q.npk", DiagCode.EShdType, "@range holds no value of the member's type: a"))) { pass 48i32; }
     if (!(raw refused(string_concat("struct Q { a: f32, };\nstruct P { @range(0.0, 1.0) q: Q, };\n", gui), "m_refl", "./q.npk", DiagCode.EShdType, "@range needs a numeric member"))) { pass 49i32; }
     pass 0i32;

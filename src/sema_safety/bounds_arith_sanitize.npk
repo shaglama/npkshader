@@ -691,6 +691,16 @@ func:guard_runtime_array_access = NIL(
     ShaderTypeId:res_ty = ir.insts[ii].ty;
     bool:produces_val = (res_ty.id != TY_VOID.id);
 
+    // A loop's continue block goes back to the header and nowhere else, so it has no room for the branch this needs.
+    // The typechecker refuses such an access with a message.
+    int64:lb0 = ir.funcs[fi].block_start => int64;
+    int64:lb = 0i64;
+    while (lb < (ir.funcs[fi].block_count => int64)) decreases ((ir.funcs[fi].block_count => int64) - lb) {
+        IrBlock:hb = ir.blocks[lb0 +% lb];
+        if ((hb.term_kind == IrTermKind.TermLoop) && (hb.target1.id == ir.insts[ii].parent_block.id)) { fail EShdUnsupported; }
+        lb = lb +% 1i64;
+    }
+
     // If parent block is a TermLoop header, lift its instructions into a dedicated body-entry
     // block first so the TermLoop header stays intact and the back-edge invariant holds!
     IrBlockId:parent_bid = ir.insts[ii].parent_block;
@@ -789,18 +799,6 @@ func:guard_runtime_array_access = NIL(
     ir.blocks[cnt_i].max_trips         = ir.blocks[pre_i].max_trips;
     ir.blocks[cnt_i].is_canonical_loop = ir.blocks[pre_i].is_canonical_loop;
     ir.blocks[cnt_i].term_span         = ir.blocks[pre_i].term_span;
-
-    // If `b_pre` was a TermLoop continue block, `b_cont` now carries its latch terminator!
-    int64:b0 = ir.funcs[fi].block_start => int64;
-    int64:bn = ir.funcs[fi].block_count => int64;
-    int64:rb = 0i64;
-    while (rb < bn) decreases (bn - rb) {
-        int64:hbi = b0 +% rb;
-        if ((ir.blocks[hbi].term_kind == IrTermKind.TermLoop) && (ir.blocks[hbi].target1.id == b_pre.id)) {
-            ir.blocks[hbi].target1 = b_cont;
-        }
-        rb = rb +% 1i64;
-    }
 
     // 3. Emit `len = ArrayLength(g); has = len > 0u; if (has) b_access else b_empty (merge b_cont)` in `b_pre`.
     IrInst:alen_i = raw ir_blank_inst(IrOp.ArrayLength, TY_U32, sp);

@@ -1,0 +1,825 @@
+// WP-SHD-17 (AT-SHD-23): fuzzes the whole compiler, after the DarthShader method: programs are mutated as syntax and,
+// past the typechecker, as IR, so that the back ends see more than what the front end lets through.
+//
+//   test_darthshader_ast_ir_fuzz                     a small run: 500 programs
+//   test_darthshader_ast_ir_fuzz fuzz REPORT FIRST COUNT EVERY SPV_PREFIX [CORPUS.npksl...]
+//   test_darthshader_ast_ir_fuzz kernels COUNT OUT.npksl
+//   test_darthshader_ast_ir_fuzz check REPORT FILE.npksl...
+//
+// `fuzz` takes COUNT seeds from FIRST and makes five programs of each:
+//   valid     A random program the compiler must accept, from every stage (tests/fuzz/npksl_gen.npk).
+//   text      It, or a corpus shader, with tokens exchanged for others of their sort, deleted, doubled, moved,
+//             replaced or nested, or bytes changed.
+//   syntax    Its syntax tree with operators, literals, names, types, expressions and statements exchanged.
+//   typed     Its IR changed so that every type still fits. `verify_ir_module` must accept that.
+//   hostile   Its IR with any field set to anything. `verify_ir_module` may refuse it; what it accepts must be safe.
+// What is checked:
+//   - No trap: one would end the process through `failsafe` (exit 90 and up), whatever the program.
+//   - A program is compiled, or refused with a diagnostic (hostile IR: with any error).
+//   - The IR passes `verify_ir_module` after every pass.
+//   - What was accepted is emitted, in both block layouts, and the emitter's own check of the module holds.
+// REPORT gets a line of counts, or the seed, the kind and what went wrong. Every EVERY-th compiled module is written
+// to SPV_PREFIX<seed>.<kind>.spv, for spirv-val.
+//
+// `kernels` writes COUNT @gui_fragment shaders as one module, for AT-SHD-26. `check` compiles files and writes a line
+// for each: `ok`, or `LINE MESSAGE` of the first diagnostic.
+mod:test_darthshader_ast_ir_fuzz;
+
+use "./fuzz/npksl_gen.npk".*;
+use "../src/sema_safety/typechecker.npk".*;
+use "../src/sema_safety/uniformity_loops.npk".*;
+use "../src/sema_safety/bounds_arith_sanitize.npk".*;
+use "../src/sema_safety/layout_solver.npk".*;
+use "../src/backends/emit_spirv_1_6.npk".*;
+use "../src/backends/emit_npk_reflection.npk".*;
+use "../src/backends/emit_cpu_simd_fb.npk".*;
+use "../src/backends/cpu_range.npk".*;
+use "../src/backends/text_out.npk".{put_int, to_text};
+
+// --- Compiling One Program -------------------------------------------------
+
+// What became of a program: compiled, refused as it should be, or one of the failures below.
+fixed int32:COMPILED = 0i32;
+fixed int32:REFUSED = 1i32;
+
+struct:Outcome = {
+    int32:code;
+    List<uint32>:words;          // SPIR-V under the scalar layout, when it was compiled
+    string:why;                  // first diagnostic, when it was refused
+    int32:line;
+};
+
+func:refused_or = Outcome(int32:code, DiagList->:dl) never fails {
+    // A refusal says why.
+    if (dl.items.count == 0i64) { pass raw gave(code); }
+    pass Outcome{ code: REFUSED, words: raw list_init::<uint32>(1i64), why: string_concat(dl.items[0i64].message, ""), line: dl.items[0i64].line };
+};
+
+func:gave = Outcome(int32:code) never fails {
+    pass Outcome{ code: code, words: raw list_init::<uint32>(1i64), why: "", line: 0i32 };
+};
+
+func:is_gui = bool(NpkShaderIR->:ir) never fails {
+    int64:i = 0i64;
+    while (i < ir.entries.count) decreases (ir.entries.count - i) {
+        if (ir.entries[i].stage != ShaderStage.GuiFragment) { pass false; }
+        i = i +% 1i64;
+    }
+    pass (ir.entries.count > 0i64);
+};
+
+// Everything after the typechecker. With `hostile`, the IR need not make sense: an error needs no diagnostic.
+func:finish = Outcome(NpkShaderIR->:ir, bool:hostile, DiagList->:dl) never fails {
+    ShaderLimits:lim = SHADER_DEFAULT_LIMITS;
+    Result<PassS2S3Report>:p23 = verify_uniformity_and_loops(ir, lim, dl);
+    if (p23.is_error) { pass is (hostile) : (raw gave(REFUSED)) : (raw refused_or(20i32, dl)); }
+    Result<NIL>:v1 = verify_ir_module(ir, lim);
+    if (v1.is_error) { pass raw gave(21i32); }
+    Result<PassS1S4Report>:p14 = inject_bounds_and_div_sanitizers(ir, lim);
+    if (p14.is_error) { pass is (hostile) : (raw gave(REFUSED)) : (raw gave(22i32)); }
+    Result<NIL>:v2 = verify_ir_module(ir, lim);
+    if (v2.is_error) { pass raw gave(23i32); }
+
+    Result<ModuleLayoutPlan>:scalar = solve_module_layouts(ir, BundleLayout.Scalar, lim, dl);
+    if (scalar.is_error) { pass is (hostile) : (raw gave(REFUSED)) : (raw refused_or(24i32, dl)); }
+    ModuleLayoutPlan:plan = move(scalar.value);
+    Result<List<uint32>>:spv = emit_spirv_1_6_words(ir, @plan, lim, dl);
+    if (spv.is_error) { pass is (hostile) : (raw gave(REFUSED)) : (raw refused_or(25i32, dl)); }
+    List<uint32>:words = move(spv.value);
+    Result<string>:refl = emit_nitpick_reflection_npk(ir, @plan, "m_refl", "./q16_rt.npk", dl);
+    if (refl.is_error && (!hostile)) { pass raw refused_or(26i32, dl); }
+
+    // Some structs are too large under the other layout; that is reported, and all that can go wrong.
+    Result<ModuleLayoutPlan>:std = solve_module_layouts(ir, BundleLayout.Std, lim, dl);
+    if (std.is_error) { if (!hostile) { pass raw refused_or(27i32, dl); } }
+    else {
+        ModuleLayoutPlan:plan2 = move(std.value);
+        Result<List<uint32>>:spv2 = emit_spirv_1_6_words(ir, @plan2, lim, dl);
+        if (spv2.is_error && (!hostile)) { pass raw refused_or(28i32, dl); }
+    }
+    if (raw is_gui(ir)) {
+        Result<string>:kernel = emit_nitpick_cpu_simd_tile_npk(ir, "m_cpu_fb", "./q16_rt.npk", "./m_refl.npk", lim, dl);
+        if (kernel.is_error && (!hostile)) { pass raw refused_or(29i32, dl); }
+        DiagList:warnings = raw diag_list_new(64i64);
+        Result<CpuRangeReport>:rep = check_cpu_range(ir, false, @warnings);
+        if (rep.is_error && (!hostile)) { pass raw gave(30i32); }
+    }
+    pass Outcome{ code: COMPILED, words: move(words), why: "", line: 0i32 };
+};
+
+func:lower = NpkShaderIR(AstModule->:m, DiagList->:dl) {
+    pass relay lower_single_module(m, SHADER_DEFAULT_LIMITS, dl);
+};
+
+func:front = NpkShaderIR(string:src, DiagList->:dl) {
+    AstModule:m = relay parse_npksl_module(src, 0i32, SHADER_DEFAULT_LIMITS, dl);
+    pass relay lower(@m, dl);
+};
+
+func:compile_text = Outcome(string:src) never fails {
+    DiagList:dl = raw diag_list_new(64i64);
+    Result<NpkShaderIR>:r = front(src, @dl);
+    if (r.is_error) { pass raw refused_or(10i32, @dl); }
+    NpkShaderIR:ir = move(r.value);
+    Result<NIL>:v = verify_ir_module(@ir, SHADER_DEFAULT_LIMITS);
+    if (v.is_error) { pass raw gave(11i32); }
+    pass raw finish(@ir, false, @dl);
+};
+
+// --- Text Mutations --------------------------------------------------------
+
+// A token of the base program or of the dictionary.
+#[derive(Copy)]
+struct:Piece = { bool:from_words; int64:at; int64:len; int32:sort; };
+
+// What a token can be exchanged with and still fit the grammar: names, numbers, operators. 0: nothing.
+func:token_sort = int32(TokenKind:k) never fails {
+    pick (k) {
+        (TokenKind.Ident)  { pass 1i32; }, (TokenKind.IntLit) { pass 2i32; }, (TokenKind.UintLit) { pass 2i32; }, (TokenKind.FloatLit) { pass 2i32; },
+        (TokenKind.KwTrue) { pass 2i32; }, (TokenKind.KwFalse) { pass 2i32; },
+        (TokenKind.Plus)   { pass 3i32; }, (TokenKind.Star) { pass 3i32; }, (TokenKind.Slash) { pass 3i32; }, (TokenKind.Percent) { pass 3i32; },
+        (TokenKind.Amp)    { pass 3i32; }, (TokenKind.Pipe) { pass 3i32; }, (TokenKind.Caret) { pass 3i32; }, (TokenKind.Shl) { pass 3i32; },
+        (TokenKind.EqEq)   { pass 3i32; }, (TokenKind.BangEq) { pass 3i32; }, (TokenKind.LtEq) { pass 3i32; }, (TokenKind.GtEq) { pass 3i32; },
+        (TokenKind.AmpAmp) { pass 3i32; }, (TokenKind.PipePipe) { pass 3i32; },
+        (TokenKind.Eq)     { pass 4i32; }, (TokenKind.PlusEq) { pass 4i32; }, (TokenKind.MinusEq) { pass 4i32; }, (TokenKind.StarEq) { pass 4i32; }, (TokenKind.SlashEq) { pass 4i32; },
+        (TokenKind.PlusPlus) { pass 5i32; }, (TokenKind.MinusMinus) { pass 5i32; }, (TokenKind.KwBreak) { pass 6i32; }, (TokenKind.KwContinue) { pass 6i32; }, (TokenKind.KwDiscard) { pass 6i32; },
+        (TokenKind.KwLet)  { pass 7i32; }, (TokenKind.KwVar) { pass 7i32; }, (*) { pass 0i32; }
+    }
+};
+
+pub func:dictionary = string() never fails {
+    pass "fn let var const struct if else for while loop continuing break continue return switch case default discard true false alias import const_assert ( ) { } [ ] < > , ; : :: . -> @ = == != <= >= << >> <<= >>= + - * / % & && | || ^ ~ ! ++ -- += -= *= /= %= &= |= ^= _ @vertex @fragment @compute @gui_fragment @workgroup_size @group @binding @location @builtin @range @max_trips @push_constant @interpolate @blend_src @if bool i32 u32 f32 f16 vec2 vec3 vec4 mat2x2 mat4x3 array atomic sampler texture_2d texture_storage_2d ptr uniform storage read read_write workgroup function private 0 1 -1 2147483648 4294967295u 4294967296 0xffffffffffu 1.0 1e39 1e-50 0x1p4 1.5f 99999999999999999999 params v1 v2 v3 in_uv rect_px select vec4<f32> array<f32,65537> array<vec4<f32>,0> #define /* */ // \" position vertex_index frag_depth main pow normalize textureSample arrayLength atomicAdd dpdx";
+};
+
+func:piece_byte = uint8(fixed uint8[]:base, fixed uint8[]:words, Piece:p, int64:i) never fails {
+    pass is (p.from_words) : words[p.at +% i] : base[p.at +% i];
+};
+
+func:some_word = Piece(Rng->:r, fixed uint8[]:words) never fails {
+    int64:at = raw below(r, words.len);
+    while ((at > 0i64) && (words[at -% 1i64] != 32u8)) decreases at { at = at -% 1i64; }
+    int64:len = 0i64;
+    while (((at +% len) < words.len) && (words[at +% len] != 32u8)) decreases (words.len - len) { len = len +% 1i64; }
+    pass Piece{ from_words: true, at: at, len: len, sort: 0i32 };
+};
+
+func:mutate_text = string(Rng->:r, string:src) never fails {
+    fixed uint8[]:base = string_bytes(src);
+    string:dict = raw dictionary();
+    fixed uint8[]:words = string_bytes(dict);
+    DiagList:dl = raw diag_list_new(64i64);
+    List<Piece>:pieces = raw list_init::<Piece>(256i64);
+    Result<TokenStream>:tr = tokenize_npksl(src, 0i32, SHADER_DEFAULT_LIMITS, @dl);
+    if (tr.is_error) { pass string_concat(src, ""); }
+    TokenStream:ts = move(tr.value);
+    int64:i = 0i64;
+    while (i < ts.tokens.count) decreases (ts.tokens.count - i) {
+        SourceSpan:sp = ts.tokens[i].span;
+        if (sp.byte_len > 0i32) { drop list_push(@pieces, Piece{ from_words: false, at: sp.byte_off => int64, len: sp.byte_len => int64, sort: raw token_sort(ts.tokens[i].kind) }); }
+        i = i +% 1i64;
+    }
+    int64:times = 1i64 +% (raw below(r, 4i64));
+    while ((times > 0i64) && (pieces.count > 4i64)) decreases times {
+        times = times -% 1i64;
+        int64:n = pieces.count;
+        int64:a = raw below(r, n);
+        int64:b = raw below(r, n);
+        int64:how = raw below(r, 18i64);
+        if (how >= 9i64) {
+            // Another token of the same sort.
+            int64:k = 0i64;
+            while (k < n) decreases (n - k) {
+                Piece:w = pieces[(b +% k) % n];
+                if ((w.sort != 0i32) && (w.sort == pieces[a].sort)) { pieces[a] = w; break; }
+                k = k +% 1i64;
+            }
+        }
+        else if (how < 3i64)  { Piece:w = raw some_word(r, words); pieces[a] = w; }
+        else if (how == 3i64) { Piece:w = pieces[b]; pieces[a] = w; }
+        else if (how == 4i64) { Piece:w = pieces[a]; Piece:v = pieces[b]; pieces[a] = v; pieces[b] = w; }
+        else {
+            // Rebuild with a run of tokens left out, written again elsewhere, or one token many times.
+            int64:run_len = 1i64 +% (raw below(r, 12i64));
+            List<Piece>:next_p = raw list_init::<Piece>(n +% 64i64);
+            int64:k = 0i64;
+            while (k < n) decreases (n - k) {
+                if (k == b) {
+                    if (how == 6i64) {
+                        int64:e = 0i64;
+                        while ((e < run_len) && ((a +% e) < n)) decreases (run_len - e) { Piece:w = pieces[a +% e]; drop list_push(@next_p, w); e = e +% 1i64; }
+                    }
+                    if (how == 7i64) {
+                        Piece:w = pieces[a];
+                        int64:e = 0i64;
+                        int64:reps = 1i64 +% (raw below(r, 200i64));
+                        while (e < reps) decreases (reps - e) { drop list_push(@next_p, w); e = e +% 1i64; }
+                    }
+                    if (how == 8i64) { Piece:w = raw some_word(r, words); drop list_push(@next_p, w); }
+                }
+                if ((how != 5i64) || (k < a) || (k >= (a +% run_len))) { Piece:w = pieces[k]; drop list_push(@next_p, w); }
+                k = k +% 1i64;
+            }
+            pieces = move(next_p);
+        }
+    }
+    List<uint8>:out = raw list_init::<uint8>(base.len +% 64i64);
+    i = 0i64;
+    while (i < pieces.count) decreases (pieces.count - i) {
+        Piece:p = pieces[i];
+        int64:k = 0i64;
+        while (k < p.len) decreases (p.len - k) { drop list_push(@out, raw piece_byte(base, words, p, k)); k = k +% 1i64; }
+        drop list_push(@out, is ((i & 15i64) == 15i64) : 10u8 : 32u8);
+        i = i +% 1i64;
+    }
+    bool:bytes_too = raw chance(r, 10i64);
+    if (bytes_too && (out.count > 0i64)) {
+        int64:k = 1i64 +% (raw below(r, 6i64));
+        while (k > 0i64) decreases k {
+            k = k -% 1i64;
+            int64:at = raw below(r, out.count);
+            uint8:v = (raw below(r, 256i64)) =>! uint8;
+            out[at] = v;
+        }
+    }
+    fixed uint8[]:b = out[0i64...out.count];
+    pass string_concat(string_from_bytes(b.ptr, b.len), "");
+};
+
+// --- Syntax Tree Mutations -------------------------------------------------
+
+func:some_binary = BinaryOp(Rng->:r) never fails {
+    fixed BinaryOp[18]:OPS = [
+        BinaryOp.Add, BinaryOp.Sub, BinaryOp.Mul, BinaryOp.Div, BinaryOp.Mod, BinaryOp.BitAnd, BinaryOp.BitOr, BinaryOp.BitXor, BinaryOp.Shl, BinaryOp.Shr,
+        BinaryOp.Eq, BinaryOp.Ne, BinaryOp.Lt, BinaryOp.Le, BinaryOp.Gt, BinaryOp.Ge, BinaryOp.LogAnd, BinaryOp.LogOr
+    ];
+    int64:k = raw below(r, 18i64);
+    pass OPS[k];
+};
+
+func:some_expr_kind = AstExprKind(Rng->:r) never fails {
+    fixed AstExprKind[13]:KINDS = [
+        AstExprKind.Invalid, AstExprKind.BoolLit, AstExprKind.IntLit, AstExprKind.UintLit, AstExprKind.FloatLit, AstExprKind.Ident, AstExprKind.Unary,
+        AstExprKind.AddrOf, AstExprKind.Binary, AstExprKind.Field, AstExprKind.Index, AstExprKind.Call, AstExprKind.TypeCtor
+    ];
+    int64:k = raw below(r, 13i64);
+    pass KINDS[k];
+};
+
+// A tree is built from the leaves up, so an expression with a smaller number cannot contain one with a larger:
+// exchanging a child for any smaller number never makes a cycle.
+func:mutate_syntax = NIL(Rng->:r, AstModule->:m) never fails {
+    int64:times = 1i64 +% (raw below(r, 3i64));
+    while (times > 0i64) decreases times {
+        times = times -% 1i64;
+        int64:how = raw below(r, 13i64);
+        if ((how < 9i64) && (m.exprs.count > 0i64)) {
+            int64:at = raw below(r, m.exprs.count);
+            AstExpr:e = m.exprs[at];
+            if (how == 0i64)      { e.binary_op = raw some_binary(r); }
+            else if (how == 1i64) { int64:k = raw below(r, 3i64); e.unary_op = is (k == 0i64) : UnaryOp.Neg : (is (k == 1i64) : UnaryOp.Not : UnaryOp.BitNot); }
+            else if (how == 2i64) { e.u32_val = raw rng_next(r); e.is_min_mag = raw chance(r, 10i64); }
+            else if (how == 3i64) { if ((e.lhs.id > 0i32) && (at > 0i64)) { e.lhs = AstExprId{ id: (raw below(r, e.lhs.id => int64)) =>! int32 }; } }
+            else if (how == 4i64) { if ((e.rhs.id > 0i32) && (at > 0i64)) { e.rhs = AstExprId{ id: (raw below(r, e.rhs.id => int64)) =>! int32 }; } }
+            else if (how == 5i64) { if ((e.name_ident_idx >= 0i32) && (m.idents.count > 0i64)) { e.name_ident_idx = (raw below(r, m.idents.count)) =>! int32; } }
+            else if (how == 6i64) { if ((e.ctor_type.id >= 0i32) && (m.types.count > 0i64)) { e.ctor_type = AstTypeId{ id: (raw below(r, m.types.count)) =>! int32 }; } }
+            else if (how == 7i64) { if (e.args_count > 0i32) { e.args_count = e.args_count -% 1i32; } }
+            else {
+                // A leaf becomes another kind of leaf; anything else keeps what its children need.
+                AstExprKind:k = raw some_expr_kind(r);
+                bool:leaf = (e.lhs.id < 0i32) && (e.rhs.id < 0i32) && (e.args_count == 0i32);
+                bool:to_leaf = (k == AstExprKind.BoolLit) || (k == AstExprKind.IntLit) || (k == AstExprKind.UintLit) || (k == AstExprKind.FloatLit);
+                if (leaf && to_leaf) { e.kind = k; }
+                if ((e.lhs.id >= 0i32) && (e.rhs.id >= 0i32)) { e.kind = is ((e.u32_val & 1u32) == 0u32) : AstExprKind.Index : AstExprKind.Binary; }
+            }
+            m.exprs[at] = e;
+        }
+        else if ((how == 9i64) && (m.types.count > 1i64)) {
+            int64:at = raw below(r, m.types.count);
+            AstType:t = m.types[at];
+            int64:k = raw below(r, 4i64);
+            if (k == 0i64)      { int64:s = raw below(r, 4i64); t.scalar_kind = is (s == 0i64) : ScalarKind.Bool : (is (s == 1i64) : ScalarKind.I32 : (is (s == 2i64) : ScalarKind.U32 : ScalarKind.F32)); }
+            else if (k == 1i64) { t.lanes = 2i32 +% ((raw below(r, 3i64)) =>! int32); }
+            else if (k == 2i64) { if ((t.elem_type.id > 0i32)) { t.elem_type = AstTypeId{ id: (raw below(r, t.elem_type.id => int64)) =>! int32 }; } }
+            else                { if (t.name_ident_idx >= 0i32) { t.name_ident_idx = (raw below(r, m.idents.count)) =>! int32; } }
+            m.types[at] = t;
+        }
+        else if ((how < 13i64) && (m.stmt_list.count > 1i64)) {
+            // Exchange two statements of the lists, or double one: lists hold leaves of the statement tree or whole blocks.
+            int64:a = raw below(r, m.stmt_list.count);
+            int64:b = raw below(r, m.stmt_list.count);
+            AstStmtId:x = m.stmt_list[a];
+            AstStmtId:y = m.stmt_list[b];
+            AstStmtKind:kx = m.stmts[x.id => int64].kind;
+            AstStmtKind:ky = m.stmts[y.id => int64].kind;
+            bool:flat = (raw is_flat(kx)) && (raw is_flat(ky));
+            if (flat) { m.stmt_list[a] = y; if (how == 10i64) { m.stmt_list[b] = x; } }
+        }
+    }
+    pass NIL;
+};
+
+func:is_flat = bool(AstStmtKind:k) never fails {
+    pick (k) {
+        (AstStmtKind.Block) { pass false; }, (AstStmtKind.If) { pass false; }, (AstStmtKind.Switch) { pass false; }, (AstStmtKind.For) { pass false; },
+        (AstStmtKind.While) { pass false; }, (AstStmtKind.Loop) { pass false; }, (*) { pass true; }
+    }
+};
+
+func:compile_syntax = Outcome(Rng->:r, string:src) never fails {
+    DiagList:dl = raw diag_list_new(64i64);
+    Result<AstModule>:mr = parse_npksl_module(src, 0i32, SHADER_DEFAULT_LIMITS, @dl);
+    if (mr.is_error) { pass raw refused_or(12i32, @dl); }
+    AstModule:m = move(mr.value);
+    drop mutate_syntax(r, @m);
+    Result<NpkShaderIR>:ir_r = lower(@m, @dl);
+    if (ir_r.is_error) { pass raw refused_or(13i32, @dl); }
+    NpkShaderIR:ir = move(ir_r.value);
+    Result<NIL>:v = verify_ir_module(@ir, SHADER_DEFAULT_LIMITS);
+    if (v.is_error) { pass raw gave(14i32); }
+    pass raw finish(@ir, false, @dl);
+};
+
+// --- IR Mutations ----------------------------------------------------------
+
+func:some_live_inst = int64(Rng->:r, NpkShaderIR->:ir) never fails {
+    int64:n = ir.insts.count;
+    int64:start = raw below(r, n);
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) {
+        int64:at = (start +% k) % n;
+        if (ir.insts[at].alive) { pass at; }
+        k = k +% 1i64;
+    }
+    pass -1i64;
+};
+
+// An instruction before `at` in its block with a value of type `ty`, or `else_id`.
+func:earlier_value = IrInstId(Rng->:r, NpkShaderIR->:ir, int64:at, ShaderTypeId:ty, IrInstId:else_id) never fails {
+    IrInstId:cur = ir.insts[at].prev_inst;
+    IrInstId:found = else_id;
+    int64:guard = 200i64;
+    while ((cur.id >= 0i32) && (guard > 0i64)) decreases guard {
+        guard = guard -% 1i64;
+        IrInst:i = ir.insts[cur.id => int64];
+        if (i.ty.id == ty.id) {
+            bool:take = raw chance(r, 40i64);
+            found = cur;
+            if (take) { pass found; }
+        }
+        cur = i.prev_inst;
+    }
+    pass found;
+};
+
+// A variable of the same function and type as `loc`, or `loc`.
+func:other_local = int32(Rng->:r, NpkShaderIR->:ir, int64:at, int32:loc) never fails {
+    IrFunc:f = ir.funcs[ir.blocks[ir.insts[at].parent_block.id => int64].parent_func.id => int64];
+    int64:n = f.local_count => int64;
+    if (n == 0i64) { pass loc; }
+    int64:start = raw below(r, n);
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) {
+        int64:l = (f.local_start => int64) +% ((start +% k) % n);
+        if (ir.locals[l].ty.id == ir.locals[loc => int64].ty.id) { pass l =>! int32; }
+        k = k +% 1i64;
+    }
+    pass loc;
+};
+
+// Another operator that has the same types.
+func:kindred_binary = BinaryOp(Rng->:r, BinaryOp:bop, bool:whole) never fails {
+    int64:k = raw below(r, 5i64);
+    bool:order = (bop == BinaryOp.Lt) || (bop == BinaryOp.Le) || (bop == BinaryOp.Gt) || (bop == BinaryOp.Ge);
+    if (order) { pass is (k == 0i64) : BinaryOp.Lt : (is (k == 1i64) : BinaryOp.Le : (is (k == 2i64) : BinaryOp.Gt : (is (k == 3i64) : BinaryOp.Ge : BinaryOp.Ne))); }
+    if ((bop == BinaryOp.Eq) || (bop == BinaryOp.Ne)) { pass is (bop == BinaryOp.Eq) : BinaryOp.Ne : BinaryOp.Eq; }
+    if ((bop == BinaryOp.LogAnd) || (bop == BinaryOp.LogOr)) { pass is (k < 2i64) : BinaryOp.LogAnd : BinaryOp.LogOr; }
+    if ((bop == BinaryOp.Shl) || (bop == BinaryOp.Shr)) { pass is (k < 2i64) : BinaryOp.Shl : BinaryOp.Shr; }
+    if ((bop == BinaryOp.BitAnd) || (bop == BinaryOp.BitOr) || (bop == BinaryOp.BitXor)) { pass is (k == 0i64) : BinaryOp.BitAnd : (is (k == 1i64) : BinaryOp.BitOr : (is (k == 2i64) : BinaryOp.BitXor : BinaryOp.Add)); }
+    // Products of matrices have types of their own.
+    if (!whole) { pass bop; }
+    pass is (k == 0i64) : BinaryOp.Add : (is (k == 1i64) : BinaryOp.Sub : (is (k == 2i64) : BinaryOp.Mul : (is (k == 3i64) : BinaryOp.Div : BinaryOp.Mod)));
+};
+
+func:kindred_builtin = BuiltinFunc(Rng->:r, BuiltinFunc:bf) never fails {
+    fixed BuiltinFunc[14]:ONE = [
+        BuiltinFunc.Floor, BuiltinFunc.Ceil, BuiltinFunc.Round, BuiltinFunc.Trunc, BuiltinFunc.Fract, BuiltinFunc.Sqrt, BuiltinFunc.InverseSqrt,
+        BuiltinFunc.Exp, BuiltinFunc.Exp2, BuiltinFunc.Log, BuiltinFunc.Log2, BuiltinFunc.Sin, BuiltinFunc.Cos, BuiltinFunc.Tan
+    ];
+    int64:k = raw below(r, 14i64);
+    int64:i = 0i64;
+    while (i < 14i64) decreases (14i64 - i) { if (ONE[i] == bf) { pass ONE[k]; } i = i +% 1i64; }
+    if ((bf == BuiltinFunc.Min) || (bf == BuiltinFunc.Max)) { pass is (k < 7i64) : BuiltinFunc.Min : BuiltinFunc.Max; }
+    if ((bf == BuiltinFunc.Pow) || (bf == BuiltinFunc.Atan2) || (bf == BuiltinFunc.Step)) { pass is (k < 5i64) : BuiltinFunc.Pow : (is (k < 10i64) : BuiltinFunc.Atan2 : BuiltinFunc.Step); }
+    if ((bf == BuiltinFunc.All) || (bf == BuiltinFunc.Any)) { pass is (k < 7i64) : BuiltinFunc.All : BuiltinFunc.Any; }
+    pass bf;
+};
+
+func:is_pure_op = bool(IrOp:op) never fails {
+    pick (op) {
+        (IrOp.LocalStore) { pass false; }, (IrOp.GlobalStore) { pass false; }, (IrOp.LocalElemStore) { pass false; }, (IrOp.GlobalElemStore) { pass false; },
+        (IrOp.Call) { pass false; }, (IrOp.BuiltinCall) { pass false; }, (IrOp.AtomicOp) { pass false; }, (*) { pass true; }
+    }
+};
+
+// Changes that keep every type: what comes out is as valid as what went in.
+func:mutate_typed = NIL(Rng->:r, NpkShaderIR->:ir) {
+    int64:times = 1i64 +% (raw below(r, 6i64));
+    while (times > 0i64) decreases times {
+        times = times -% 1i64;
+        int64:at = raw some_live_inst(r, ir);
+        if (at < 0i64) { pass NIL; }
+        IrInst:ins = ir.insts[at];
+        int64:how = raw below(r, 8i64);
+        pick (ins.op) {
+            (IrOp.Binary) {
+                bool:whole = (ir.insts[ins.op0.id => int64].ty.id == ir.insts[ins.op1.id => int64].ty.id) && (ir.insts[ins.op0.id => int64].ty.id == ins.ty.id)
+                    && (ir.types.types[ins.ty.id => int64].kind != ShaderTypeKind.Matrix);
+                if (how < 4i64) { ir.insts[at].binary_op = raw kindred_binary(r, ins.binary_op, whole); }
+                else if (how < 6i64) { IrInstId:x = raw earlier_value(r, ir, at, ir.insts[ins.op0.id => int64].ty, ins.op0); ir.insts[at].op0 = x; }
+                else { IrInstId:x = raw earlier_value(r, ir, at, ir.insts[ins.op1.id => int64].ty, ins.op1); ir.insts[at].op1 = x; }
+            },
+            (IrOp.Unary)     { IrInstId:x = raw earlier_value(r, ir, at, ir.insts[ins.op0.id => int64].ty, ins.op0); ir.insts[at].op0 = x; },
+            (IrOp.Cast)      { IrInstId:x = raw earlier_value(r, ir, at, ir.insts[ins.op0.id => int64].ty, ins.op0); ir.insts[at].op0 = x; },
+            (IrOp.Select)    { ir.insts[at].op1 = ins.op2; ir.insts[at].op2 = ins.op1; },
+            (IrOp.ConstI32)  { ir.insts[at].imm_i32 = (raw rng_next(r)) =>! int32; },
+            (IrOp.ConstU32)  { ir.insts[at].imm_u32 = is (how < 4i64) : ((raw rng_next(r)) & 63u32) : (raw rng_next(r)); },
+            (IrOp.ConstF32)  { ir.insts[at].imm_u32 = is (how == 0i64) : 2143289344u32 : (is (how == 1i64) : 2139095040u32 : (raw rng_next(r))); },
+            (IrOp.ConstBool) { ir.insts[at].imm_i32 = 1i32 -% ins.imm_i32; },
+            (IrOp.LocalLoad) { int32:l = raw other_local(r, ir, at, ins.imm_i32); ir.insts[at].imm_i32 = l; },
+            (IrOp.LocalStore) {
+                if (how == 0i64) { relay ir_inst_remove(ir, IrInstId{ id: at =>! int32 }); }
+                else if (how < 4i64) { int32:l = raw other_local(r, ir, at, ins.imm_i32); ir.insts[at].imm_i32 = l; }
+                else { IrInstId:x = raw earlier_value(r, ir, at, ir.insts[ins.op0.id => int64].ty, ins.op0); ir.insts[at].op0 = x; }
+            },
+            (IrOp.LocalElemStore) { IrInstId:x = raw earlier_value(r, ir, at, ir.insts[ins.op0.id => int64].ty, ins.op0); ir.insts[at].op0 = x; },
+            (IrOp.Swizzle) {
+                int64:lanes = ir.types.types[ir.insts[ins.op0.id => int64].ty.id => int64].lanes => int64;
+                uint32:mask = 0u32;
+                int64:k = 0i64;
+                while (k < 4i64) decreases (4i64 - k) { mask = mask | (((raw below(r, lanes)) =>! uint32) << ((k *% 2i64) =>! uint32)); k = k +% 1i64; }
+                ir.insts[at].imm_u32 = mask;
+            },
+            (IrOp.BuiltinCall) {
+                ir.insts[at].builtin_fn = raw kindred_builtin(r, ins.builtin_fn);
+                if ((ins.extra_count > 0i32) && (how > 4i64)) {
+                    int64:k = (ins.extra_start => int64) +% (raw below(r, ins.extra_count => int64));
+                    IrInstId:was = ir.arg_vals[k];
+                    ShaderTypeKind:tk = ir.types.types[ir.insts[was.id => int64].ty.id => int64].kind;
+                    if ((tk == ShaderTypeKind.Scalar) || (tk == ShaderTypeKind.Vector)) { IrInstId:x = raw earlier_value(r, ir, at, ir.insts[was.id => int64].ty, was); ir.arg_vals[k] = x; }
+                }
+            },
+            (*) { }
+        }
+        // Repeat an instruction without effects; the copy has no user until another change gives it one.
+        if ((how == 7i64) && (raw is_pure_op(ins.op))) {
+            IrInst:copy = ir.insts[at];
+            copy.alive = true;
+            discard(relay ir_inst_insert_before(ir, IrInstId{ id: at =>! int32 }, copy, SHADER_DEFAULT_LIMITS));
+        }
+        // A branch the other way round, where neither arm is the merge block.
+        if ((how == 6i64) && (ir.blocks.count > 0i64)) {
+            int64:b = raw below(r, ir.blocks.count);
+            IrBlock:blk = ir.blocks[b];
+            if ((blk.term_kind == IrTermKind.TermCondBranch) && (blk.merge_blk.id >= 0i32) && (blk.target0.id != blk.merge_blk.id) && (blk.target1.id != blk.merge_blk.id)) {
+                ir.blocks[b].target0 = blk.target1;
+                ir.blocks[b].target1 = blk.target0;
+            }
+        }
+    }
+    pass NIL;
+};
+
+fixed int64:N_OPS = 28i64;
+
+func:op_number = IrOp(int64:k) never fails {
+    fixed IrOp[29]:OPS = [
+        IrOp.ConstBool, IrOp.ConstI32, IrOp.ConstU32, IrOp.ConstF32, IrOp.ConstZero, IrOp.Param, IrOp.LocalLoad, IrOp.LocalStore, IrOp.GlobalLoad, IrOp.GlobalStore,
+        IrOp.FieldExtract, IrOp.ElemExtract, IrOp.ElemExtractConst, IrOp.Swizzle, IrOp.VectorInsert, IrOp.Construct, IrOp.LocalElemStore, IrOp.GlobalElemLoad,
+        IrOp.GlobalElemStore, IrOp.ArrayLength, IrOp.Unary, IrOp.Binary, IrOp.Cast, IrOp.Select, IrOp.Call, IrOp.BuiltinCall, IrOp.AtomicOp, IrOp.ConstZero, IrOp.Param
+    ];
+    pass OPS[k];
+};
+
+func:term_number = IrTermKind(int64:k) never fails {
+    fixed IrTermKind[8]:TERMS = [
+        IrTermKind.TermUnset, IrTermKind.TermBranch, IrTermKind.TermCondBranch, IrTermKind.TermSwitch, IrTermKind.TermLoop, IrTermKind.TermReturn,
+        IrTermKind.TermDiscard, IrTermKind.TermUnreachable
+    ];
+    pass TERMS[k];
+};
+
+func:builtin_number = BuiltinFunc(Rng->:r) never fails {
+    fixed BuiltinFunc[20]:SOME = [
+        BuiltinFunc.Select, BuiltinFunc.WorkgroupBarrier, BuiltinFunc.TextureSample, BuiltinFunc.TextureLoad, BuiltinFunc.TextureDimensions, BuiltinFunc.TextureStore,
+        BuiltinFunc.Clamp, BuiltinFunc.Mix, BuiltinFunc.Dot, BuiltinFunc.Cross, BuiltinFunc.Normalize, BuiltinFunc.Determinant, BuiltinFunc.Transpose, BuiltinFunc.Length,
+        BuiltinFunc.Dpdx, BuiltinFunc.All, BuiltinFunc.Min, BuiltinFunc.Reflect, BuiltinFunc.AtomicAdd, BuiltinFunc.Smoothstep
+    ];
+    int64:k = raw below(r, 20i64);
+    pass SOME[k];
+};
+
+// A number that is often close to a valid one.
+func:odd_number = int32(Rng->:r, int64:around, int64:count) never fails {
+    int64:k = raw below(r, 10i64);
+    if (k < 5i64)  { pass (raw below(r, count)) =>! int32; }
+    if (k == 5i64) { pass count =>! int32; }
+    if (k == 6i64) { pass -1i32; }
+    if (k == 7i64) { pass (around +% 1i64) =>! int32; }
+    if (k == 8i64) { pass 2147483647i32; }
+    pass (raw rng_next(r)) =>! int32;
+};
+
+func:mutate_hostile = NIL(Rng->:r, NpkShaderIR->:ir) never fails {
+    int64:times = 1i64 +% (raw below(r, 3i64));
+    while (times > 0i64) decreases times {
+        times = times -% 1i64;
+        int64:k = raw below(r, 40i64);
+        if (k < 20i64) {
+            int64:at = raw below(r, ir.insts.count);
+            IrInst:i = ir.insts[at];
+            if (k == 0i64)       { i.op = raw op_number(raw below(r, N_OPS)); }
+            else if (k == 1i64)  { i.ty = ShaderTypeId{ id: raw odd_number(r, i.ty.id => int64, ir.types.types.count) }; }
+            else if (k == 2i64)  { i.parent_block = IrBlockId{ id: raw odd_number(r, i.parent_block.id => int64, ir.blocks.count) }; }
+            else if (k == 3i64)  { i.prev_inst = IrInstId{ id: raw odd_number(r, i.prev_inst.id => int64, ir.insts.count) }; }
+            else if (k == 4i64)  { i.next_inst = IrInstId{ id: raw odd_number(r, i.next_inst.id => int64, ir.insts.count) }; }
+            else if (k < 7i64)   { i.op0 = IrInstId{ id: raw odd_number(r, i.op0.id => int64, ir.insts.count) }; }
+            else if (k < 9i64)   { i.op1 = IrInstId{ id: raw odd_number(r, i.op1.id => int64, ir.insts.count) }; }
+            else if (k == 9i64)  { i.op2 = IrInstId{ id: raw odd_number(r, i.op2.id => int64, ir.insts.count) }; }
+            else if (k < 13i64)  { i.imm_i32 = raw odd_number(r, i.imm_i32 => int64, 1i64 +% (raw below(r, 20i64))); }
+            else if (k == 13i64) { i.imm_u32 = raw rng_next(r); }
+            else if (k == 14i64) { i.binary_op = raw some_binary(r); }
+            else if (k == 15i64) { i.builtin_fn = raw builtin_number(r); }
+            else if (k == 16i64) { i.extra_start = raw odd_number(r, i.extra_start => int64, ir.arg_vals.count +% 1i64); }
+            else if (k == 17i64) { i.extra_count = raw odd_number(r, i.extra_count => int64, 5i64); }
+            else if (k == 18i64) { i.flags = raw rng_next(r); }
+            else                 { i.alive = !i.alive; }
+            ir.insts[at] = i;
+        } else if (k < 31i64) {
+            int64:at = raw below(r, ir.blocks.count);
+            IrBlock:b = ir.blocks[at];
+            if (k == 20i64)      { b.term_kind = raw term_number(raw below(r, 8i64)); }
+            else if (k == 21i64) { b.term_val = IrInstId{ id: raw odd_number(r, b.term_val.id => int64, ir.insts.count) }; }
+            else if (k == 22i64) { b.target0 = IrBlockId{ id: raw odd_number(r, b.target0.id => int64, ir.blocks.count) }; }
+            else if (k == 23i64) { b.target1 = IrBlockId{ id: raw odd_number(r, b.target1.id => int64, ir.blocks.count) }; }
+            else if (k == 24i64) { b.merge_blk = IrBlockId{ id: raw odd_number(r, b.merge_blk.id => int64, ir.blocks.count) }; }
+            else if (k == 25i64) { b.inst_head = IrInstId{ id: raw odd_number(r, b.inst_head.id => int64, ir.insts.count) }; }
+            else if (k == 26i64) { b.inst_tail = IrInstId{ id: raw odd_number(r, b.inst_tail.id => int64, ir.insts.count) }; }
+            else if (k == 27i64) { b.inst_count = raw odd_number(r, b.inst_count => int64, 30i64); }
+            else if (k == 28i64) { b.case_start = raw odd_number(r, b.case_start => int64, ir.switch_cases.count +% 1i64); b.case_count = raw odd_number(r, b.case_count => int64, 4i64); }
+            else if (k == 29i64) { b.has_max_trips = !b.has_max_trips; b.max_trips = raw odd_number(r, b.max_trips => int64, 300i64); }
+            else                 { b.is_canonical_loop = !b.is_canonical_loop; b.parent_func = IrFuncId{ id: raw odd_number(r, b.parent_func.id => int64, ir.funcs.count) }; }
+            ir.blocks[at] = b;
+        } else if (k < 35i64) {
+            int64:at = raw below(r, ir.funcs.count);
+            IrFunc:f = ir.funcs[at];
+            if (k == 31i64)      { f.block_start = raw odd_number(r, f.block_start => int64, ir.blocks.count); }
+            else if (k == 32i64) { f.block_count = raw odd_number(r, f.block_count => int64, ir.blocks.count); }
+            else if (k == 33i64) { f.local_start = raw odd_number(r, f.local_start => int64, ir.locals.count +% 1i64); f.param_count = raw odd_number(r, f.param_count => int64, 6i64); }
+            else                 { f.ret_type = ShaderTypeId{ id: raw odd_number(r, f.ret_type.id => int64, ir.types.types.count) }; f.param_start = raw odd_number(r, f.param_start => int64, ir.params.count +% 1i64); }
+            ir.funcs[at] = f;
+        } else if ((k == 35i64) && (ir.arg_vals.count > 0i64)) {
+            int64:at = raw below(r, ir.arg_vals.count);
+            IrInstId:was = ir.arg_vals[at];
+            ir.arg_vals[at] = IrInstId{ id: raw odd_number(r, was.id => int64, ir.insts.count) };
+        } else if ((k == 36i64) && (ir.index_steps.count > 0i64)) {
+            int64:at = raw below(r, ir.index_steps.count);
+            IrIndexStep:s = ir.index_steps[at];
+            s.is_const = raw chance(r, 50i64);
+            s.const_idx = raw odd_number(r, s.const_idx => int64, 5i64);
+            s.dyn_idx = IrInstId{ id: raw odd_number(r, s.dyn_idx.id => int64, ir.insts.count) };
+            ir.index_steps[at] = s;
+        } else if ((k == 37i64) && (ir.locals.count > 0i64)) {
+            int64:at = raw below(r, ir.locals.count);
+            ir.locals[at].ty = ShaderTypeId{ id: raw odd_number(r, 0i64, ir.types.types.count) };
+        } else if ((k == 38i64) && (ir.globals.count > 0i64)) {
+            int64:at = raw below(r, ir.globals.count);
+            int64:s = raw below(r, 4i64);
+            if (s == 0i64)      { ir.globals[at].ty = ShaderTypeId{ id: raw odd_number(r, 0i64, ir.types.types.count) }; }
+            else if (s == 1i64) { ir.globals[at].space = AddressSpace.Workgroup; }
+            else if (s == 2i64) { ir.globals[at].group = raw rng_next(r); }
+            else                { ir.globals[at].has_binding = !ir.globals[at].has_binding; }
+        } else if (ir.entries.count > 0i64) {
+            int64:s = raw below(r, 4i64);
+            if (s == 0i64)      { ir.entries[0i64].func_id = IrFuncId{ id: raw odd_number(r, 0i64, ir.funcs.count) }; }
+            else if (s == 1i64) { ir.entries[0i64].wg_x = raw rng_next(r); ir.entries[0i64].wg_y = raw rng_next(r); }
+            else if (s == 2i64) { ir.entries[0i64].stage = is (raw chance(r, 50i64)) : ShaderStage.GuiFragment : ShaderStage.Compute; }
+            else                { ir.entries[0i64].gui_params_global = IrGlobalId{ id: raw odd_number(r, 0i64, ir.globals.count +% 1i64) }; }
+        }
+    }
+    pass NIL;
+};
+
+func:compile_ir = Outcome(Rng->:r, string:src, bool:hostile) never fails {
+    DiagList:dl = raw diag_list_new(64i64);
+    Result<NpkShaderIR>:ir_r = front(src, @dl);
+    if (ir_r.is_error) { pass raw gave(15i32); }
+    NpkShaderIR:ir = move(ir_r.value);
+    if (hostile) {
+        // Before the passes, or after them, where the back ends trust what the passes established.
+        bool:late = raw chance(r, 50i64);
+        if (late) {
+            Result<PassS2S3Report>:p = verify_uniformity_and_loops(@ir, SHADER_DEFAULT_LIMITS, @dl);
+            Result<PassS1S4Report>:q = inject_bounds_and_div_sanitizers(@ir, SHADER_DEFAULT_LIMITS);
+            if (p.is_error || q.is_error) { pass raw gave(16i32); }
+        }
+        drop mutate_hostile(r, @ir);
+        Result<NIL>:v = verify_ir_module(@ir, SHADER_DEFAULT_LIMITS);
+        if (v.is_error) { pass raw gave(REFUSED); }
+        pass raw finish(@ir, true, @dl);
+    }
+    Result<NIL>:mr = mutate_typed(r, @ir);
+    if (mr.is_error) { pass raw gave(17i32); }
+    Result<NIL>:v = verify_ir_module(@ir, SHADER_DEFAULT_LIMITS);
+    if (v.is_error) { pass raw gave(18i32); }
+    pass raw finish(@ir, false, @dl);
+};
+
+// --- The Gate --------------------------------------------------------------
+
+func:number = int64(cstring:a) never fails {
+    int64:v = 0i64;
+    int64:i = 0i64;
+    while (i < a.len) decreases (a.len - i) { v = (v *% 10i64) +% ((a.ptr[i] =>! uint8) => int64) -% 48i64; i = i +% 1i64; }
+    pass v;
+};
+
+func:stage_of = GenStage(int64:seed) never fails {
+    int64:k = seed % 6i64;
+    pass is (k < 3i64) : GenStage.Gui : (is (k == 3i64) : GenStage.Fragment : (is (k == 4i64) : GenStage.Vertex : GenStage.Compute));
+};
+
+func:say = NIL(List<uint8>->:t, string:s) never fails {
+    fixed uint8[]:b = string_bytes(s);
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) { drop list_push(t, b[i]); i = i +% 1i64; }
+    pass NIL;
+};
+
+func:base_program = string(int64:seed) never fails {
+    pass raw generate_shader(seed, GenOptions{ stage: raw stage_of(seed), whole_numbers: (seed % 5i64) == 0i64, seq: 0i32, size: 40i64 +% ((seed % 7i64) *% 25i64) });
+};
+
+func:kind_name = string(int64:kind) never fails {
+    pass is (kind == 0i64) : "valid" : (is (kind == 1i64) : "text" : (is (kind == 2i64) : "syntax" : (is (kind == 3i64) : "typed" : "hostile")));
+};
+
+func:write_words = NIL(string:path, List<uint32>->:words) {
+    List<uint8>:b = raw list_init::<uint8>((words.count *% 4i64) +% 1i64);
+    int64:i = 0i64;
+    while (i < words.count) decreases (words.count - i) {
+        uint32:w = (<-words)[i];
+        drop list_push(@b, (w & 255u32) =>! uint8);
+        drop list_push(@b, ((w >> 8u32) & 255u32) =>! uint8);
+        drop list_push(@b, ((w >> 16u32) & 255u32) =>! uint8);
+        drop list_push(@b, (w >> 24u32) =>! uint8);
+        i = i +% 1i64;
+    }
+    fixed uint8[]:v = b[0i64...b.count];
+    relay write_file(relay to_cstring(path), string_from_bytes(v.ptr, v.len));
+    pass NIL;
+};
+
+func:fuzz_one = Outcome(int64:seed, int64:kind, string:base, cstring[]:corpus) {
+    Rng:r = raw rng_new((seed *% 5i64) +% kind +% 1000003i64);
+    if (kind == 0i64) { pass raw compile_text(base); }
+    if (kind == 1i64) {
+        if ((corpus.len > 0i64) && (raw chance(@r, 40i64))) {
+            string:src = relay read_file(corpus[raw below(@r, corpus.len)]);
+            pass raw compile_text(raw mutate_text(@r, src));
+        }
+        pass raw compile_text(raw mutate_text(@r, base));
+    }
+    if (kind == 2i64) { pass raw compile_syntax(@r, base); }
+    pass raw compile_ir(@r, base, kind == 4i64);
+};
+
+func:is_wrong = bool(Outcome->:o, int64:kind) never fails {
+    pass ((o.code != COMPILED) && ((o.code != REFUSED) || (kind == 0i64)));
+};
+
+// 500 programs, as a test that needs no arguments.
+func:self_test = int32(cstring[]:none) {
+    int64:i = 0i64;
+    while (i < 500i64) decreases (500i64 - i) {
+        int64:kind = i % 5i64;
+        int64:seed = 900000i64 +% (i / 5i64);
+        Outcome:o = relay fuzz_one(seed, kind, raw base_program(seed), none);
+        if (raw is_wrong(@o, kind)) { pass (1i32 +% (kind =>! int32)); }
+        i = i +% 1i64;
+    }
+    pass 0i32;
+};
+
+func:fuzz = int32(cstring[]:argv) {
+    int64:first = raw number(argv[3i64]);
+    int64:count = raw number(argv[4i64]);
+    int64:every = raw number(argv[5i64]);
+    int64[10]:tally = [0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64];
+    List<uint8>:t = raw list_init::<uint8>(256i64);
+    int64:seed = first;
+    while (seed < (first +% count)) decreases (first +% count - seed) {
+        string:base = raw base_program(seed);
+        int64:kind = 0i64;
+        while (kind < 5i64) decreases (5i64 - kind) {
+            Outcome:o = relay fuzz_one(seed, kind, base, argv[7i64...argv.len]);
+            if (raw is_wrong(@o, kind)) {
+                drop say(@t, "seed "); drop put_int(@t, seed); drop say(@t, " "); drop say(@t, raw kind_name(kind));
+                drop say(@t, " code "); drop put_int(@t, o.code => int64); drop say(@t, ": "); drop put_int(@t, o.line => int64); drop say(@t, " "); drop say(@t, o.why);
+                drop say(@t, "\n"); drop say(@t, base);
+                relay write_file(argv[2i64], raw to_text(@t));
+                pass 1i32;
+            }
+            tally[(kind *% 2i64) +% (o.code => int64)] = tally[(kind *% 2i64) +% (o.code => int64)] +% 1i64;
+            if ((o.code == COMPILED) && (every > 0i64) && (((seed *% 5i64) +% kind) % every == 0i64)) {
+                List<uint8>:p = raw list_init::<uint8>(256i64);
+                drop say(@p, string_from_bytes(argv[6i64].ptr, argv[6i64].len));
+                drop put_int(@p, seed); drop say(@p, "."); drop say(@p, raw kind_name(kind)); drop say(@p, ".spv");
+                relay write_words(raw to_text(@p), @o.words);
+            }
+            kind = kind +% 1i64;
+        }
+        seed = seed +% 1i64;
+    }
+    int64:i = 0i64;
+    while (i < 10i64) decreases (10i64 - i) { drop put_int(@t, tally[i]); drop say(@t, " "); i = i +% 1i64; }
+    drop say(@t, "\n");
+    relay write_file(argv[2i64], raw to_text(@t));
+    pass 0i32;
+};
+
+// COUNT @gui_fragment shaders, every other one of whole numbers only, as one module. All of them compile.
+func:write_kernels = int32(cstring[]:argv) {
+    int64:count = raw number(argv[2i64]);
+    List<uint8>:t = raw list_init::<uint8>(1048576i64);
+    int64:k = 0i64;
+    while (k < count) decreases (count - k) {
+        drop say(@t, raw generate_shader(77000i64 +% k, GenOptions{ stage: GenStage.Gui, whole_numbers: (k % 2i64) == 0i64, seq: k =>! int32, size: 90i64 }));
+        k = k +% 1i64;
+    }
+    relay write_file(argv[3i64], raw to_text(@t));
+    pass 0i32;
+};
+
+func:check_files = int32(cstring[]:argv) {
+    List<uint8>:t = raw list_init::<uint8>(4096i64);
+    int64:k = 3i64;
+    while (k < argv.len) decreases (argv.len - k) {
+        string:src = relay read_file(argv[k]);
+        Outcome:o = raw compile_text(src);
+        if (o.code == COMPILED) { drop say(@t, "ok"); }
+        else if (o.code == REFUSED) { drop put_int(@t, o.line => int64); drop say(@t, " "); drop say(@t, o.why); }
+        else { drop say(@t, "code "); drop put_int(@t, o.code => int64); }
+        drop say(@t, "\n");
+        k = k +% 1i64;
+    }
+    relay write_file(argv[2i64], raw to_text(@t));
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    int32:r = 2i32;
+    if (argv.len <= 1i64) { r = self_test(argv[0i64...0i64]) ?! EShdIrInvalid; exit r; }
+    if (argv.len < 4i64) { exit 2i32; }
+    uint8:mode = argv[1i64].ptr[0i64] =>! uint8;
+    if (mode == 107u8)                             { r = write_kernels(argv) ?! EShdIrInvalid; }      // kernels
+    else if (mode == 99u8)                         { r = check_files(argv) ?! EShdIrInvalid; }        // check
+    else if ((mode == 102u8) && (argv.len > 6i64)) { r = fuzz(argv) ?! EShdIrInvalid; }
+    exit r;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (EShdType)           { exit 220i32; },
+        (EShdLimit)          { exit 221i32; },
+        (EShdLayout)         { exit 222i32; },
+        (EShdIrInvalid)      { exit 223i32; },
+        (EShdCpuRange)       { exit 234i32; },
+        (EShdRecursion)      { exit 224i32; },
+        (EShdPurity)         { exit 225i32; },
+        (EShdLoopBound)      { exit 226i32; },
+        (EShdUniformity)     { exit 227i32; },
+        (EShdImport)         { exit 228i32; },
+        (EShdLex)            { exit 229i32; },
+        (EShdParse)          { exit 230i32; },
+        (EShdUnsupported)    { exit 231i32; },
+        (EShdTargetDeferred) { exit 232i32; },
+        (EShdModuleTooLarge) { exit 233i32; },
+        (CastRange)          { exit 90i32; },
+        (*)                  { exit 99i32; }
+    }
+    exit 9i32;
+};

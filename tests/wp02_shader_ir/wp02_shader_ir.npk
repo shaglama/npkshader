@@ -204,6 +204,7 @@ func:test_valid_full_module = int32() {
     IrBlockId:b_swc0  = relay ir_func_add_block(@ir, f_m, lim);
     IrBlockId:b_swdef = relay ir_func_add_block(@ir, f_m, lim);
     IrBlockId:b_swmrg = relay ir_func_add_block(@ir, f_m, lim);
+    IrBlockId:b_lnext = relay ir_func_add_block(@ir, f_m, lim);
 
     IrInst:i_len = raw ir_blank_inst(IrOp.ArrayLength, TY_U32, NO_SPAN);
     i_len.imm_i32 = g_sto.id;
@@ -256,7 +257,8 @@ func:test_valid_full_module = int32() {
     IrInst:i_brk = raw ir_blank_inst(IrOp.ConstBool, TY_BOOL, NO_SPAN);
     i_brk.imm_i32 = 0i32;
     IrInstId:v_brk = relay ir_block_append_inst(@ir, b_lbody, i_brk, lim);
-    relay ir_set_term_cond(@ir, b_lbody, v_brk, b_lmrg, b_lcont, b_lcont, NO_SPAN);
+    relay ir_set_term_cond(@ir, b_lbody, v_brk, b_lmrg, b_lnext, b_lnext, NO_SPAN);
+    relay ir_set_term_branch(@ir, b_lnext, b_lcont, NO_SPAN);
     IrInst:i_b = raw ir_blank_inst(IrOp.ConstBool, TY_BOOL, NO_SPAN);
     i_b.imm_i32 = 0i32;
     IrInstId:v_b = relay ir_block_append_inst(@ir, b_lcont, i_b, lim);
@@ -522,6 +524,29 @@ func:test_type_confusion_recursion_purity = int32() {
         Result<NIL>:ver = verify_ir_module(@ir, lim);
         if (!ver.is_error) { pass 57i32; }
         if ((raw err_tag(ver.err)) != 7i32) { pass 57i32; }
+    }
+
+    // 3d'. sqrt(f32) passes; sqrt(i32) and max(f32, i32) have no such types -> EShdIrInvalid
+    {
+        int64:k = 0i64;
+        while (k < 3i64) decreases (3i64 - k) {
+            NpkShaderIR:ir = raw ir_module_init();
+            IrFuncId:f = relay ir_add_func(@ir, 0i32, TY_VOID, NO_SPAN, lim);
+            IrBlockId:b = relay ir_func_add_block(@ir, f, lim);
+            IrInstId:vf = relay ir_block_append_inst(@ir, b, raw ir_blank_inst(IrOp.ConstF32, TY_F32, NO_SPAN), lim);
+            IrInstId:vi = relay ir_block_append_inst(@ir, b, raw ir_blank_inst(IrOp.ConstI32, TY_I32, NO_SPAN), lim);
+            IrInstId[2]:args = [is (k == 1i64) : vi : vf, vi];
+            IrInst:bi = raw ir_blank_inst(IrOp.BuiltinCall, is (k == 1i64) : TY_I32 : TY_F32, NO_SPAN);
+            bi.builtin_fn = is (k == 2i64) : BuiltinFunc.Max : BuiltinFunc.Sqrt;
+            bi.extra_count = is (k == 2i64) : 2i32 : 1i32;
+            bi.extra_start = relay ir_append_args(@ir, args[0i64...(bi.extra_count => int64)], lim);
+            IrInstId:vb = relay ir_block_append_inst(@ir, b, bi, lim);
+            if (vb.id < 0i32) { pass 58i32; }
+            relay ir_set_term_return(@ir, b, NO_IR_INST, NO_SPAN);
+            Result<NIL>:ver = verify_ir_module(@ir, lim);
+            if (ver.is_error != (k > 0i64)) { pass 58i32; }
+            k = k +% 1i64;
+        }
     }
 
     // 3e. @gui_fragment discard -> EShdPurity

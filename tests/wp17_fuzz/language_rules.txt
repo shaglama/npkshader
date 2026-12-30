@@ -1,0 +1,691 @@
+Rules of the language, one small program each: what the compiler says about it. `ok`: it compiles. Otherwise the line
+and the message of the first diagnostic. wp17_fuzz.py compares both.
+
+//! 3 name declared twice at module scope: u
+struct S { a: f32, };
+@group(0) @binding(0) var<uniform> u: S;
+@group(0) @binding(1) var<uniform> u: S;
+@compute @workgroup_size(4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) { let x = u.a; }
+
+//! 3 name declared twice at module scope: u
+struct S { a: f32, };
+@group(0) @binding(0) var<uniform> u: S;
+fn u() -> f32 { return 1.0; }
+@compute @workgroup_size(4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) { }
+
+//! 2 name declared twice at module scope: S
+const S: f32 = 1.0;
+struct S { a: f32, };
+@compute @workgroup_size(4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) { }
+
+//! 2 name declared twice at module scope: S
+struct S { a: f32, };
+struct S { b: f32, };
+@compute @workgroup_size(4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) { var s: S; }
+
+//! 2 name declared twice at module scope: A
+const A: f32 = 1.0;
+const A: f32 = 2.0;
+@compute @workgroup_size(4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) { let x = A; }
+
+//! 2 name declared twice in one block: x
+@compute @workgroup_size(4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) { let x = 1; let x = 2; }
+
+//! 1 name declared twice in one block: a
+fn f(a: f32) -> f32 { let a = 2.0; return a; }
+@compute @workgroup_size(4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) { let x = f(1.0); }
+
+//! ok
+@compute @workgroup_size(4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) { let x = 1; if true { let x = 2.0; } }
+
+//! ok
+@compute @workgroup_size(4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) { let i = 1; for (var i = 0; i < 2; i++) { let i = 2u; } }
+
+//! 1 struct has two members of the same name: a
+struct S { a: f32, a: i32, };
+@compute @workgroup_size(4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) { var s: S; }
+
+//! 1 function has two parameters of the same name: a
+fn f(a: f32, a: f32) -> f32 { return a; }
+@compute @workgroup_size(4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) { let x = f(1.0, 2.0); }
+
+//! 2 switch has two cases for the same value
+@compute @workgroup_size(4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) { switch 1 { case 1: { } case 1: { } default: { } } }
+
+//! 2 switch has two default cases
+@compute @workgroup_size(4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) { switch 1 { default: { } default: { } } }
+
+//! 2 switch statement requires a 'default' clause in NpkSL v1
+@compute @workgroup_size(4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) { switch 1 { case 1: { } } }
+
+//! 1 a module-scope variable needs var<uniform>, var<storage>, var<workgroup> or @push_constant, or a texture or sampler type
+var x: f32;
+@compute @workgroup_size(4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) { }
+
+//! 1 var<private> is not supported in NpkSL v1
+var<private> x: f32;
+@compute @workgroup_size(4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) { }
+
+//! 1 a uniform, storage or push-constant variable holds a struct
+@group(0) @binding(0) var<uniform> u: f32;
+@compute @workgroup_size(4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) { let x = u; }
+
+//! 2 a buffer, texture or sampler needs both @group and @binding
+struct S { a: f32, };
+var<uniform> u: S;
+@compute @workgroup_size(4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) { let x = u.a; }
+
+//! 2 a buffer, texture or sampler needs both @group and @binding
+struct S { a: f32, };
+@group(0) var<uniform> u: S;
+@compute @workgroup_size(4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) { let x = u.a; }
+
+//! 3 two variables of the module have the same @group and @binding
+struct S { a: f32, };
+@group(0) @binding(0) var<uniform> u: S;
+@group(0) @binding(0) var<uniform> v: S;
+@compute @workgroup_size(4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) { let x = u.a + v.a; }
+
+//! 3 at most one @push_constant block is permitted per module
+struct S { a: f32, };
+@push_constant var u: S;
+@push_constant var v: S;
+@compute @workgroup_size(4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) { let x = u.a + v.a; }
+
+//! 1 a workgroup or push-constant variable has no @group and @binding
+@group(0) @binding(0) var<workgroup> w: f32;
+@compute @workgroup_size(4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) { }
+
+//! 1 invalid struct declaration (nesting > 8, > 128 fields, or misplaced runtime array)
+struct S { a: array<f32>, b: f32, };
+@group(0) @binding(0) var<storage, read> u: S;
+@compute @workgroup_size(4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) { let x = u.b; }
+
+//! 2 an array without a length belongs in a storage buffer
+struct S { a: array<f32>, };
+@group(0) @binding(0) var<uniform> u: S;
+@compute @workgroup_size(4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) { }
+
+//! 3 an array without a length is not a value: index it
+struct S { a: array<f32>, };
+@compute @workgroup_size(4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) { var s: S; }
+
+//! 4 an array without a length is not a value: index it
+struct S { a: array<f32>, };
+@group(0) @binding(0) var<storage, read_write> u: S;
+@compute @workgroup_size(4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) { let s = u; }
+
+//! 2 left-hand side of assignment is not a mutable variable or writable buffer
+@compute @workgroup_size(4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) { let x = 1; x = 2; }
+
+//! 1 left-hand side of assignment is not a mutable variable or writable buffer
+fn f(a: f32) -> f32 { a = 2.0; return a; }
+@compute @workgroup_size(4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) { let x = f(1.0); }
+
+//! 2 @vertex entry point needs a @builtin(position) output
+@vertex
+fn vs() -> @location(0) vec4<f32> { return vec4<f32>(0.0); }
+
+//! 2 @vertex entry point needs a @builtin(position) output
+@vertex
+fn vs() { }
+
+//! 2 entry-point input or output needs @location or @builtin
+@fragment
+fn fs(uv: vec2<f32>) -> @location(0) vec4<f32> { return vec4<f32>(uv, uv); }
+
+//! 2 entry-point input or output needs @location or @builtin
+@fragment
+fn fs() -> vec4<f32> { return vec4<f32>(1.0); }
+
+//! 2 @location is used twice in the same interface
+@fragment
+fn fs(@location(0) a: f32, @location(0) b: f32) -> @location(0) vec4<f32> { return vec4<f32>(a, b, a, b); }
+
+//! 1 @location is used twice in the same interface
+struct O { @location(0) a: vec4<f32>, @location(0) b: vec4<f32>, };
+@fragment
+fn fs() -> O { var o: O; return o; }
+
+//! 2 @builtin is not available in this stage and direction, or has another type
+@vertex
+fn vs(@builtin(vertex_index) v: f32) -> @builtin(position) vec4<f32> { return vec4<f32>(v); }
+
+//! 2 @builtin is not available in this stage and direction, or has another type
+@fragment
+fn f2(@builtin(vertex_index) v: u32) -> @location(0) vec4<f32> { return vec4<f32>(1.0); }
+
+//! 2 entry point has two parameters for the same @builtin
+@compute @workgroup_size(1)
+fn cs(@builtin(workgroup_id) a: vec3<u32>, @builtin(workgroup_id) b: vec3<u32>) { }
+
+//! 2 @location needs a numeric scalar or vector of a vertex or fragment entry point
+@fragment
+fn fs(@location(0) a: mat2x2<f32>) -> @location(0) vec4<f32> { return vec4<f32>(1.0); }
+
+//! 2 @location needs a numeric scalar or vector of a vertex or fragment entry point
+@fragment
+fn fs(@location(0) @interpolate(flat) a: bool) -> @location(0) vec4<f32> { return vec4<f32>(1.0); }
+
+//! 2 @location needs a numeric scalar or vector of a vertex or fragment entry point
+@compute @workgroup_size(1)
+fn cs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }
+
+//! 2 @location needs a numeric scalar or vector of a vertex or fragment entry point
+@compute @workgroup_size(1)
+fn cs(@location(0) a: f32) { }
+
+//! 4 an atomic is not a value: read it with atomicLoad
+struct S { a: atomic<u32>, };
+@group(0) @binding(0) var<storage, read_write> u: S;
+@compute @workgroup_size(4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) { let x = u.a; }
+
+//! 2 an atomic is not a value: read it with atomicLoad
+@compute @workgroup_size(4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) { var x: atomic<u32>; }
+
+//! 4 assignment RHS type does not match LHS type (no implicit conversion)
+struct S { a: atomic<u32>, };
+@group(0) @binding(0) var<storage, read_write> u: S;
+@compute @workgroup_size(4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) { u.a = 3u; }
+
+//! 2 atomics belong in var<storage, read_write> or var<workgroup>
+struct S { a: atomic<u32>, };
+@group(0) @binding(0) var<uniform> u: S;
+@compute @workgroup_size(4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) { }
+
+//! 2 atomics belong in var<storage, read_write> or var<workgroup>
+struct S { a: atomic<u32>, };
+@group(0) @binding(0) var<storage, read> u: S;
+@compute @workgroup_size(4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) { let x = atomicLoad(&u.a); }
+
+//! 4 an atomic is not a value: read it with atomicLoad
+struct S { a: atomic<u32>, };
+@group(0) @binding(0) var<storage, read_write> u: S;
+@compute @workgroup_size(4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) { let x = u; }
+
+//! 3 the function gives no value
+fn f() { }
+@compute @workgroup_size(4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) { let x = f(); }
+
+//! 1 duplicate stage attribute on function
+@vertex @fragment
+fn x() -> @builtin(position) vec4<f32> { return vec4<f32>(1.0); }
+
+//! 2 @workgroup_size belongs to @compute
+@fragment @workgroup_size(1)
+fn x() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }
+
+//! 2 a texture or sampler is not a value: use the variable itself
+@compute @workgroup_size(4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) { var t: texture_2d<f32>; }
+
+//! 1 struct must declare at least one field
+struct S { };
+@compute @workgroup_size(4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) { }
+
+//! 1 unknown type name: S
+struct S { a: S, };
+@compute @workgroup_size(4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) { }
+
+//! 1 unknown type name: B
+struct A { b: B, };
+struct B { a: A, };
+@compute @workgroup_size(4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) { }
+
+//! 2 @group and @binding are constant integers from 0 to 65535
+struct S { a: f32, };
+@group(-1) @binding(0) var<uniform> u: S;
+@compute @workgroup_size(4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) { let x = u.a; }
+
+//! 2 @location is a constant integer from 0 to 31
+@fragment
+fn fs(@location(400000000) a: f32) -> @location(0) vec4<f32> { return vec4<f32>(a); }
+
+//! 1 unknown type name: Q
+fn f(a: Q) -> f32 { return 1.0; }
+@compute @workgroup_size(4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) { }
+
+//! 1 unknown type name: Q
+fn f() -> Q { }
+@compute @workgroup_size(4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) { }
+
+//! 1 the name of a built-in function cannot be declared again: sin
+fn sin(x: f32) -> f32 { return x; }
+@compute @workgroup_size(4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) { let y = sin(1.0); }
+
+//! 2 fixed array length must be a constant in 1..65536
+@compute @workgroup_size(4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) { var a: array<f32, 0>; }
+
+//! 3 struct constructor field count mismatch
+struct S { a: f32, };
+@compute @workgroup_size(4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) { let t = S(1.0, 2.0); }
+
+//! 2 @workgroup_size takes constant integers of at least 1
+@compute @workgroup_size(0)
+fn cs() { }
+
+//! 2 @workgroup_size takes constant integers of at least 1
+@compute @workgroup_size(-4)
+fn cs() { }
+
+//! ok
+@compute @workgroup_size(4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) { return; let x = 1; }
+
+//! 4 duplicate function name (overloading forbidden): cs
+@compute @workgroup_size(4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) { }
+@compute @workgroup_size(4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) { }
+
+//! 2 the name of a built-in type cannot be declared again: f32
+@compute @workgroup_size(4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) { let f32 = 1; }
+
+//! 2 undeclared identifier: x
+@compute @workgroup_size(4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) { let y = x; let x = 1; }
+
+//! 2 undeclared identifier: x
+@compute @workgroup_size(4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) { let x = x; }
+
+//! 3 undeclared identifier: f
+fn f() -> f32 { return 1.0; }
+@compute @workgroup_size(4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) { let x = f; }
+
+//! 3 undeclared identifier: S
+struct S { a: f32, };
+@compute @workgroup_size(4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) { let x = S; }
+
+//! 2 a workgroup or push-constant variable has no @group and @binding
+struct S { a: f32, };
+@group(0) @binding(0) @push_constant var u: S;
+@compute @workgroup_size(4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) { let x = u.a; }
+
+//! 1 @range needs a numeric member and lo <= hi
+struct P { @range(2.0, 1.0) a: f32, };
+@gui_fragment
+fn g(u: vec2<f32>, r: vec2<f32>, t: f32, p: P) -> vec4<f32> { return vec4<f32>(p.a); }
+
+//! 3 @blend_src(0) and @blend_src(1) come as a pair of outputs at @location(0)
+struct O { @location(0) @blend_src(1) a: vec4<f32>, };
+@fragment
+fn fs() -> O { var o: O; return o; }
+
+//! 4 a 'continuing' block holds plain statements only; blocks, branches, loops and jumps belong in the loop body
+@compute @workgroup_size(8, 4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+var x = 0u;
+@max_trips(4) loop { x++; continuing { if gid.x > 1u { x += 5u; } } }
+}
+
+//! ok
+@compute @workgroup_size(8, 4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+var x = 0u;
+@max_trips(4) loop { let y = x + 1u; continuing { x = y; } }
+}
+
+//! 4 a 'continuing' block holds plain statements only; blocks, branches, loops and jumps belong in the loop body
+@compute @workgroup_size(8, 4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+var x = 0u;
+@max_trips(4) loop { x++; continuing { { x += 2u; } } }
+}
+
+//! 4 undeclared identifier: y
+@compute @workgroup_size(8, 4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+var x = 0u;
+@max_trips(4) loop { if x > 2u { continue; } let y = x + 1u; continuing { x = y; } }
+}
+
+//! ok
+@compute @workgroup_size(8, 4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+var x = 0u;
+@max_trips(4) loop { let y = x + 1u; if x > 2u { let z = 1u; continue; } continuing { x = y; } }
+}
+
+//! 4 a 'continuing' block holds plain statements only; blocks, branches, loops and jumps belong in the loop body
+@compute @workgroup_size(8, 4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+var x = 0u;
+@max_trips(4) loop { x++; continuing { break; } }
+}
+
+//! ok
+@compute @workgroup_size(8, 4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+var x = 0u;
+@max_trips(2) loop { x++; if (gid.x > 3u) { break; } }
+workgroupBarrier();
+}
+
+//! 5 collective/derivative op requires uniform control flow (W3C WGSL uniformity)
+@compute @workgroup_size(8, 4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+var x = 0u;
+for (var i = 0; i < 4; i++) { if gid.x > 3u { return; } }
+workgroupBarrier();
+}
+
+//! ok
+@compute @workgroup_size(8, 4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+var x = 0u;
+switch x { case 1u: { if gid.x > 3u { break; } x++; } default: { } }
+workgroupBarrier();
+}
+
+//! 5 collective/derivative op requires uniform control flow (W3C WGSL uniformity)
+@compute @workgroup_size(8, 4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+var x = 0u;
+switch x { case 1u: { if gid.x > 3u { break; }
+workgroupBarrier(); } default: { } }
+}
+
+//! ok
+@compute @workgroup_size(8, 4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+var x = 0u;
+let b = (gid.x < 3u) == (gid.y < 3u); if b { x++; }
+}
+
+//! 4 chained comparison operators require parentheses in NpkSL/WGSL
+@compute @workgroup_size(8, 4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+var x = 0u;
+let b = gid.x < 3u == true; if b { x++; }
+}
+
+//! 4 chained comparison operators require parentheses in NpkSL/WGSL
+@compute @workgroup_size(8, 4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+var x = 0u;
+let b = gid.x < (3u) == true; if b { x++; }
+}
+
+//! 4 'continue' outside loop
+@compute @workgroup_size(8, 4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+var x = 0u;
+switch (gid.x) { case 1u: { continue; } default: { } }
+}
+
+//! ok
+@compute @workgroup_size(8, 4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+var x = 0u;
+switch (gid.x) { case 1u: { x++; break; } default: { } }
+}
+
+//! 4 'break' outside loop
+@compute @workgroup_size(8, 4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+var x = 0u;
+break;
+}
+
+//! 4 'continue' outside loop
+@compute @workgroup_size(8, 4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+var x = 0u;
+x = 1u; continue;
+}
+
+//! 4 binary operator operand type mismatch (no implicit conversions in NpkSL)
+@compute @workgroup_size(8, 4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+var x = 0u;
+_ = gid.x + 1;
+}
+
+//! 4 binary operator operand type mismatch (no implicit conversions in NpkSL)
+@compute @workgroup_size(8, 4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+var x = 0u;
+let y = 1.0 + 1;
+}
+
+//! 4 let/const initializer type does not match annotation
+@compute @workgroup_size(8, 4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+var x = 0u;
+let y: i32 = 1u;
+}
+
+//! 4 assignment RHS type does not match LHS type (no implicit conversion)
+@compute @workgroup_size(8, 4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+var x = 0u;
+x = 1.0;
+}
+
+//! 4 if condition must have type bool
+@compute @workgroup_size(8, 4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+var x = 0u;
+if x { }
+}
+
+//! 4 const must be a compile-time constant; use let
+@compute @workgroup_size(8, 4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+var x = 0u;
+const c = gid.x;
+}
+
+//! 4 const must be a compile-time constant; use let
+@compute @workgroup_size(8, 4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+var x = 0u;
+const c = vec2<u32>(gid.x, 1u);
+}
+
+//! ok
+@compute @workgroup_size(8, 4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+var x = 0u;
+const c = vec2<f32>(1.0, sqrt(2.0));
+}
+
+//! 4 invalid vector swizzle: z
+@compute @workgroup_size(8, 4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+var x = 0u;
+let v = vec2<f32>(1.0); let q = v.z;
+}
+
+//! 4 invalid vector swizzle: xg
+@compute @workgroup_size(8, 4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+var x = 0u;
+let v = vec2<f32>(1.0); let q = v.xg;
+}
+
+//! 4 only single-component vector writes (e.g. v.x = e) are supported in NpkSL v1
+@compute @workgroup_size(8, 4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+var x = 0u;
+var v = vec2<f32>(1.0); v.xy = v;
+}
+
+//! 4 non-canonical loop requires @max_trips(N) with N >= 1 (GPU TDR guard)
+@compute @workgroup_size(8, 4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+var x = 0u;
+while x < 3u { x++; }
+}
+
+//! 4 @max_trips bound out of stage range
+@compute @workgroup_size(8, 4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+var x = 0u;
+@max_trips(0) while x < 3u { x++; }
+}
+
+//! 4 matrix constructor argument count mismatch
+@compute @workgroup_size(8, 4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+var x = 0u;
+let m = mat2x2<f32>(1.0, 2.0, 3.0);
+}
+
+//! 4 binary operator operand type mismatch (no implicit conversions in NpkSL)
+@compute @workgroup_size(8, 4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+var x = 0u;
+let q = 1u << 3;
+}
+
+//! 4 unary operator type mismatch
+@compute @workgroup_size(8, 4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+var x = 0u;
+let q = -x;
+}
+
+//! 4 binary operator operand type mismatch (no implicit conversions in NpkSL)
+@compute @workgroup_size(8, 4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+var x = 0u;
+let q = gid && gid;
+}
+
+//! 4 select argument types do not match (expected T, T, bool/vecN<bool>)
+@compute @workgroup_size(8, 4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+var x = 0u;
+let q = select(1.0, 2.0, 1u);
+}
+
+//! 4 min/max requires two identical numeric scalar/vector arguments
+@compute @workgroup_size(8, 4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+var x = 0u;
+let q = min(1.0, 1u);
+}
+
+//! 4 unknown function or disallowed built-in: frob
+@compute @workgroup_size(8, 4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+var x = 0u;
+let q = frob(1.0);
+}
+
+//! ok
+struct S { n: u32, a: array<u32>, };
+@group(0) @binding(0) var<storage, read_write> u: S;
+@compute @workgroup_size(8, 4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+var x = 0u;
+for (var i = 0; i < 4; i++) { x += u.a[i]; }
+}
+
+//! 7 an array without a length cannot be accessed in a 'continuing' block or the update of a 'for'; do it in the loop body
+struct S { n: u32, a: array<u32>, };
+@group(0) @binding(0) var<storage, read_write> u: S;
+@compute @workgroup_size(8, 4)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+var x = 0u;
+@max_trips(4) loop { x++;
+continuing { x += u.a[x]; } }
+}
+
+//! ok
+struct U { a: vec4<f32>, l: array<vec4<f32>, 2>, };
+@group(0) @binding(0) var<uniform> ub: U;
+@fragment
+fn fs(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+let k = i32(uv.x);
+return ub.a.xy.yxyx + vec4<f32>(ub.a.xxy.z, ub.l[1].zw.y, ub.l[k].wz[k], ub.a.rgb.bg.x);
+}
+
+//! 5 invalid vector swizzle: z
+struct U { a: vec4<f32>, };
+@group(0) @binding(0) var<uniform> ub: U;
+@fragment
+fn fs(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+return vec4<f32>(ub.a.xy.z);
+}
+
+//! 5 a texture or sampler is not a value: use the variable itself
+@group(0) @binding(0) var t: texture_2d<f32>;
+@group(0) @binding(1) var s: sampler;
+@fragment
+fn fs(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+var c = t;
+return textureSample(c, s, uv);
+}
+
+//! 6 collective/derivative op requires uniform control flow (W3C WGSL uniformity)
+@group(0) @binding(0) var t: texture_2d<f32>;
+@group(0) @binding(1) var s: sampler;
+@fragment
+fn fs(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+if uv.x > 0.5 {
+return textureSample(t, s, uv); }
+return vec4<f32>(0.0);
+}
+
+//! 3 built-in function is forbidden in @gui_fragment (no Q16.16 runtime equivalent)
+@gui_fragment
+fn g(u: vec2<f32>, r: vec2<f32>, t: f32) -> vec4<f32> {
+return vec4<f32>(dpdx(u), r); }
+
+//! 4 'discard' is only allowed in @fragment (forbidden in @gui_fragment/@vertex/@compute)
+@gui_fragment
+fn g(u: vec2<f32>, r: vec2<f32>, t: f32) -> vec4<f32> {
+if t > 1.0 {
+discard; }
+return vec4<f32>(0.0); }

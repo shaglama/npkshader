@@ -817,6 +817,100 @@ pub func:verify_select_types = bool(
     pass ((cond.kind == ShaderTypeKind.Vector) && (cond.scalar == ScalarKind.Bool) && (cond.lanes == fv.lanes));
 };
 
+// Types of a `BuiltinCall`: `n` arguments of types `a`, `b`, `c`, `d` (the first `n` count) giving `dst`. Arguments
+// that a built-in takes as one type must be the same type; literals were converted by the typechecker.
+func:verify_builtin_types = bool(
+    BuiltinFunc:bf, int64:n, ShaderType:a, ShaderType:b, ShaderType:c, ShaderType:d, bool:a_is_b, bool:a_is_c, bool:a_is_dst, ShaderType:dst
+) pure never fails {
+    bool:float_a = (raw is_numeric_scalar_or_vec(a)) && (a.scalar == ScalarKind.F32);
+    bool:float_out = (dst.kind == ShaderTypeKind.Scalar) && (dst.scalar == ScalarKind.F32);
+    pick (bf) {
+        (BuiltinFunc.Abs)   { pass ((n == 1i64) && a_is_dst && (raw is_numeric_scalar_or_vec(a))); },
+        (BuiltinFunc.Sign)  { pass ((n == 1i64) && a_is_dst && (raw is_numeric_scalar_or_vec(a)) && (a.scalar != ScalarKind.U32)); },
+        (BuiltinFunc.Min)   { pass ((n == 2i64) && a_is_dst && a_is_b && (raw is_numeric_scalar_or_vec(a))); },
+        (BuiltinFunc.Max)   { pass ((n == 2i64) && a_is_dst && a_is_b && (raw is_numeric_scalar_or_vec(a))); },
+        (BuiltinFunc.Clamp) { pass ((n == 3i64) && a_is_dst && a_is_b && a_is_c && (raw is_numeric_scalar_or_vec(a))); },
+        (BuiltinFunc.Pow)   { pass ((n == 2i64) && a_is_dst && a_is_b && float_a); },
+        (BuiltinFunc.Atan2) { pass ((n == 2i64) && a_is_dst && a_is_b && float_a); },
+        (BuiltinFunc.Step)  { pass ((n == 2i64) && a_is_dst && a_is_b && float_a); },
+        (BuiltinFunc.Reflect)    { pass ((n == 2i64) && a_is_dst && a_is_b && float_a && (a.kind == ShaderTypeKind.Vector)); },
+        (BuiltinFunc.Mix)        { pass ((n == 3i64) && a_is_dst && a_is_b && a_is_c && float_a); },
+        (BuiltinFunc.Smoothstep) { pass ((n == 3i64) && a_is_dst && a_is_b && a_is_c && float_a); },
+        (BuiltinFunc.All)   { pass ((n == 1i64) && (raw is_bool_scalar_or_vec(a)) && (dst.kind == ShaderTypeKind.Scalar) && (dst.scalar == ScalarKind.Bool)); },
+        (BuiltinFunc.Any)   { pass ((n == 1i64) && (raw is_bool_scalar_or_vec(a)) && (dst.kind == ShaderTypeKind.Scalar) && (dst.scalar == ScalarKind.Bool)); },
+        (BuiltinFunc.Length)    { pass ((n == 1i64) && float_a && float_out); },
+        (BuiltinFunc.Distance)  { pass ((n == 2i64) && a_is_b && float_a && float_out); },
+        (BuiltinFunc.Dot)       { pass ((n == 2i64) && a_is_b && float_a && (a.kind == ShaderTypeKind.Vector) && float_out); },
+        (BuiltinFunc.Normalize) { pass ((n == 1i64) && a_is_dst && float_a && (a.kind == ShaderTypeKind.Vector)); },
+        (BuiltinFunc.Cross)     { pass ((n == 2i64) && a_is_dst && a_is_b && float_a && (a.kind == ShaderTypeKind.Vector) && (a.lanes == 3i32)); },
+        (BuiltinFunc.Determinant) { pass ((n == 1i64) && (a.kind == ShaderTypeKind.Matrix) && (a.cols == a.lanes) && float_out); },
+        (BuiltinFunc.Transpose) {
+            pass ((n == 1i64) && (a.kind == ShaderTypeKind.Matrix) && (dst.kind == ShaderTypeKind.Matrix) && (dst.cols == a.lanes) && (dst.lanes == a.cols));
+        },
+        (BuiltinFunc.TextureSample) {
+            pass ((n == 3i64) && (raw is_float_texture(a)) && (b.kind == ShaderTypeKind.Sampler) && (raw is_vec_of(c, ScalarKind.F32, 2i32)) && (raw is_vec_of(dst, ScalarKind.F32, 4i32)));
+        },
+        (BuiltinFunc.TextureSampleLevel) {
+            pass ((n == 4i64) && (raw is_float_texture(a)) && (b.kind == ShaderTypeKind.Sampler) && (raw is_vec_of(c, ScalarKind.F32, 2i32))
+                && (d.kind == ShaderTypeKind.Scalar) && (d.scalar == ScalarKind.F32) && (raw is_vec_of(dst, ScalarKind.F32, 4i32)));
+        },
+        (BuiltinFunc.TextureLoad) {
+            ScalarKind:texel = is (a.tex_sample == TextureSampleKind.SampleI32) : ScalarKind.I32 : (is (a.tex_sample == TextureSampleKind.SampleU32) : ScalarKind.U32 : ScalarKind.F32);
+            pass ((n == 3i64) && (a.kind == ShaderTypeKind.Texture2d) && (raw is_texel_place(b)) && (raw is_int_scalar(c)) && (raw is_vec_of(dst, texel, 4i32)));
+        },
+        (BuiltinFunc.TextureDimensions) {
+            bool:level_ok = (n == 1i64) || ((n == 2i64) && (raw is_int_scalar(b)) && (a.kind == ShaderTypeKind.Texture2d));
+            pass (level_ok && ((a.kind == ShaderTypeKind.Texture2d) || (a.kind == ShaderTypeKind.StorageTexture2d)) && (raw is_vec_of(dst, ScalarKind.U32, 2i32)));
+        },
+        (BuiltinFunc.TextureNumLevels) { pass ((n == 1i64) && (a.kind == ShaderTypeKind.Texture2d) && (dst.kind == ShaderTypeKind.Scalar) && (dst.scalar == ScalarKind.U32)); },
+        (BuiltinFunc.TextureStore) {
+            ScalarKind:texel = is (a.tex_fmt == StorageTexFormat.R32Uint) : ScalarKind.U32 : ScalarKind.F32;
+            pass ((n == 3i64) && (a.kind == ShaderTypeKind.StorageTexture2d) && (raw is_texel_place(b)) && (raw is_vec_of(c, texel, 4i32)) && (dst.kind == ShaderTypeKind.Void));
+        },
+        (BuiltinFunc.WorkgroupBarrier) { pass ((n == 0i64) && (dst.kind == ShaderTypeKind.Void)); },
+        (BuiltinFunc.StorageBarrier)   { pass ((n == 0i64) && (dst.kind == ShaderTypeKind.Void)); },
+        // These have instructions of their own.
+        (BuiltinFunc.Select)      { pass false; }, (BuiltinFunc.ArrayLength) { pass false; }, (BuiltinFunc.AtomicLoad) { pass false; }, (BuiltinFunc.AtomicStore) { pass false; },
+        (BuiltinFunc.AtomicAdd)   { pass false; }, (BuiltinFunc.AtomicSub) { pass false; }, (BuiltinFunc.AtomicMax) { pass false; }, (BuiltinFunc.AtomicMin) { pass false; },
+        (BuiltinFunc.AtomicAnd)   { pass false; }, (BuiltinFunc.AtomicOr) { pass false; }, (BuiltinFunc.AtomicXor) { pass false; }, (BuiltinFunc.AtomicExchange) { pass false; },
+        // Everything else takes an f32 or a vector of them and gives the same: rounding, roots, exponentials, angles, derivatives.
+        (*) { pass ((n == 1i64) && a_is_dst && float_a); }
+    }
+};
+
+func:is_vec_of = bool(ShaderType:t, ScalarKind:sk, int32:lanes) pure never fails {
+    pass ((t.kind == ShaderTypeKind.Vector) && (t.scalar == sk) && (t.lanes == lanes));
+};
+
+func:is_float_texture = bool(ShaderType:t) pure never fails {
+    pass ((t.kind == ShaderTypeKind.Texture2d) && (t.tex_sample == TextureSampleKind.SampleF32));
+};
+
+func:is_texel_place = bool(ShaderType:t) pure never fails {
+    pass ((raw is_vec_of(t, ScalarKind.I32, 2i32)) || (raw is_vec_of(t, ScalarKind.U32, 2i32)));
+};
+
+func:is_atomic_builtin = bool(BuiltinFunc:bf) pure never fails {
+    pick (bf) {
+        (BuiltinFunc.AtomicLoad) { pass true; }, (BuiltinFunc.AtomicStore) { pass true; }, (BuiltinFunc.AtomicAdd) { pass true; }, (BuiltinFunc.AtomicSub) { pass true; },
+        (BuiltinFunc.AtomicMax)  { pass true; }, (BuiltinFunc.AtomicMin) { pass true; }, (BuiltinFunc.AtomicAnd) { pass true; }, (BuiltinFunc.AtomicOr) { pass true; },
+        (BuiltinFunc.AtomicXor)  { pass true; }, (BuiltinFunc.AtomicExchange) { pass true; }, (*) { pass false; }
+    }
+};
+
+// How many of `op0`, `op1`, `op2` an instruction has. The others hold NO_IR_INST: passes and back ends may walk all
+// three without asking what the instruction is.
+pub func:ir_operand_count = int32(IrOp:op, BuiltinFunc:bf) pure never fails {
+    pick (op) {
+        (IrOp.LocalStore)     { pass 1i32; }, (IrOp.GlobalStore) { pass 1i32; }, (IrOp.LocalElemStore) { pass 1i32; }, (IrOp.GlobalElemStore) { pass 1i32; },
+        (IrOp.FieldExtract)   { pass 1i32; }, (IrOp.ElemExtractConst) { pass 1i32; }, (IrOp.Swizzle) { pass 1i32; }, (IrOp.Unary) { pass 1i32; }, (IrOp.Cast) { pass 1i32; },
+        (IrOp.AtomicOp)       { pass is (bf == BuiltinFunc.AtomicLoad) : 0i32 : 1i32; },
+        (IrOp.ElemExtract)    { pass 2i32; }, (IrOp.VectorInsert) { pass 2i32; }, (IrOp.Binary) { pass 2i32; },
+        (IrOp.Select)         { pass 3i32; },
+        (*)                   { pass 0i32; }
+    }
+};
+
 // Checks that `u` is a live, non-void SSA value in `func` that strictly dominates `use_blk`
 // (or precedes `use_ord` when defined in `use_blk`).
 func:check_ssa_use = NIL(
@@ -958,6 +1052,11 @@ func:verify_one_inst = NIL(
     IrInst:ins = ir.insts[iid.id => int64];
     if (!(raw type_id_valid(@ir.types, ins.ty))) { fail EShdIrInvalid; }
     ShaderType:dst_t = ir.types.types[ins.ty.id => int64];
+
+    int32:has = raw ir_operand_count(ins.op, ins.builtin_fn);
+    if (((has < 1i32) && (ins.op0.id != NO_IR_INST.id)) || ((has < 2i32) && (ins.op1.id != NO_IR_INST.id)) || ((has < 3i32) && (ins.op2.id != NO_IR_INST.id))) {
+        fail EShdIrInvalid;
+    }
 
     pick (ins.op) {
         (IrOp.ConstBool) {
@@ -1238,8 +1337,24 @@ func:verify_one_inst = NIL(
                 relay check_ssa_use(ir, f, ir.arg_vals[es +% k], use_rel_blk, use_ord, inst_ord, idom, rpo_len);
                 k = k +% 1i64;
             }
+            if (ec > 4i64) { fail EShdIrInvalid; }
+            ShaderTypeId[4]:at = [NO_TYPE, NO_TYPE, NO_TYPE, NO_TYPE];
+            ShaderType:none = ir.types.types[TY_VOID.id => int64];
+            ShaderType[4]:full = [none, none, none, none];
+            k = 0i64;
+            while (k < ec) decreases (ec - k) {
+                ShaderTypeId:t = ir.insts[ir.arg_vals[es +% k].id => int64].ty;
+                at[k] = t;
+                full[k] = ir.types.types[t.id => int64];
+                k = k +% 1i64;
+            }
+            if (!(raw verify_builtin_types(ins.builtin_fn, ec, full[0i64], full[1i64], full[2i64], full[3i64],
+                at[0i64].id == at[1i64].id, at[0i64].id == at[2i64].id, at[0i64].id == ins.ty.id, dst_t))) {
+                fail EShdIrInvalid;
+            }
         },
         (IrOp.AtomicOp) {
+            if (!(raw is_atomic_builtin(ins.builtin_fn))) { fail EShdIrInvalid; }
             int64:gi = ins.imm_i32 => int64;
             if ((gi < 0i64) || (gi >= ir.globals.count)) { fail EShdIrInvalid; }
             AddressSpace:sp = ir.globals[gi].space;
@@ -1277,6 +1392,134 @@ func:check_succ_and_record = NIL(
     drop list_push(edge_src, src_rel =>! int32);
     drop list_push(edge_dst, dst_rel);
     pass NIL;
+};
+
+// Structured control flow, as SPIR-V has it. A construct is what a header (`if`, `switch`, loop) leads to before its
+// merge block; `inner[b]` is the header of the innermost one around block `b`, or -1. An edge stays in its construct,
+// enters the one its own block is the header of, or leaves: to the merge block of the construct itself, of the
+// innermost `switch` within the innermost loop, or of that loop, or to the loop's continue block. The only edge
+// backwards is the one from a loop's continue block to its header.
+func:verify_structure = List<int32>(
+    NpkShaderIR->:ir, IrFunc:f, fixed int32[]:rpo_order, fixed int32[]:rpo_of, fixed int32[]:idom, fixed int32[]:merge_owner,
+    fixed int32[]:loop_cont_hdr, fixed int32[]:edge_src, fixed int32[]:edge_dst, int32[]:outer_loop
+) {
+    int64:b0 = f.block_start => int64;
+    int64:bn = f.block_count => int64;
+    List<int32>:inner = raw filled_i32(bn, -1i32);
+    int64:ri = 1i64;
+    while (ri < rpo_order.len) decreases (rpo_order.len - ri) {
+        int64:b = rpo_order[ri] => int64;
+        int64:d = idom[b] => int64;
+        bool:d_heads = raw heads_construct(ir.blocks[b0 +% d], loop_cont_hdr[d] >= 0i32);
+        if ((merge_owner[b] >= 0i32) && (rpo_of[merge_owner[b] => int64] >= 0i32)) { int32:o = inner[merge_owner[b] => int64]; inner[b] = o; }
+        else if ((loop_cont_hdr[b] >= 0i32) && (rpo_of[loop_cont_hdr[b] => int64] >= 0i32)) { inner[b] = loop_cont_hdr[b]; }
+        else if (d_heads) { inner[b] = d =>! int32; }
+        else { int32:o = inner[d]; inner[b] = o; }
+        ri = ri +% 1i64;
+    }
+
+    int64:ei = 0i64;
+    while (ei < edge_src.len) decreases (edge_src.len - ei) {
+        int64:p = edge_src[ei] => int64;
+        int64:b = edge_dst[ei] => int64;
+        ei = ei +% 1i64;
+        if (rpo_of[p] < 0i32) { continue; }
+        if (rpo_of[b] <= rpo_of[p]) {
+            if ((loop_cont_hdr[p] >= 0i32) && ((loop_cont_hdr[p] => int64) == b)) { continue; }
+            fail EShdIrInvalid;
+        }
+        int32:home = is (raw heads_construct(ir.blocks[b0 +% p], loop_cont_hdr[p] >= 0i32)) : (p =>! int32) : inner[p];
+        bool:enters = (merge_owner[b] < 0i32) && (loop_cont_hdr[b] < 0i32);
+        if (enters && (inner[b] == home)) {
+            // The arms of a `switch` meet at its merge block and nowhere before.
+            bool:in_switch = (home >= 0i32) && (home != (p =>! int32)) && (ir.blocks[b0 +% (home => int64)].term_kind == IrTermKind.TermSwitch);
+            if (in_switch && (idom[b] == home)) { fail EShdIrInvalid; }
+            continue;
+        }
+        // Out of one construct after another, up to the innermost loop.
+        int32:cur = home;
+        bool:past_switch = false;
+        bool:found = false;
+        int64:hops = bn +% 1i64;
+        while ((cur >= 0i32) && (hops > 0i64)) decreases hops {
+            hops = hops -% 1i64;
+            IrBlock:h = ir.blocks[b0 +% (cur => int64)];
+            bool:to_merge = (((h.merge_blk.id => int64) -% b0) == b);
+            if (h.term_kind == IrTermKind.TermLoop) { found = to_merge || (((h.target1.id => int64) -% b0) == b); break; }
+            if (to_merge && ((cur == home) || ((h.term_kind == IrTermKind.TermSwitch) && (!past_switch)))) { found = true; break; }
+            if (h.term_kind == IrTermKind.TermSwitch) { past_switch = true; }
+            cur = inner[cur => int64];
+        }
+        if (!found) { fail EShdIrInvalid; }
+    }
+
+    // The innermost loop around each block, its header included, and the one around each loop.
+    List<int32>:loop_of = raw filled_i32(bn, -1i32);
+    ri = 0i64;
+    while (ri < rpo_order.len) decreases (rpo_order.len - ri) {
+        int64:b = rpo_order[ri] => int64;
+        ri = ri +% 1i64;
+        int32:l = is (inner[b] >= 0i32) : loop_of[inner[b] => int64] : -1i32;
+        if (ir.blocks[b0 +% b].term_kind == IrTermKind.TermLoop) { outer_loop[b] = l; loop_of[b] = b =>! int32; } else { loop_of[b] = l; }
+    }
+    pass loop_of;
+};
+
+// A value computed in a loop is used in that loop only: after it, the value would be that of whichever trip was the
+// last, a trip Pass S2 may end early and the lanes of a CPU kernel end at different times. What outlives a loop is
+// in a variable.
+func:verify_loop_values = NIL(NpkShaderIR->:ir, IrFunc:f, fixed int32[]:rpo_order, fixed int32[]:loop_of, fixed int32[]:outer_loop) {
+    int64:b0 = f.block_start => int64;
+    int64:ri = 0i64;
+    while (ri < rpo_order.len) decreases (rpo_order.len - ri) {
+        int64:b = rpo_order[ri] => int64;
+        ri = ri +% 1i64;
+        IrBlock:blk = ir.blocks[b0 +% b];
+        IrInstId:cur = blk.inst_head;
+        int64:guard = (blk.inst_count => int64) +% 1i64;
+        while ((cur.id >= 0i32) && (guard > 0i64)) decreases guard {
+            guard = guard -% 1i64;
+            IrInst:i = ir.insts[cur.id => int64];
+            if (!(raw in_loop_of(ir, f, i.op0, b, loop_of, outer_loop)) || !(raw in_loop_of(ir, f, i.op1, b, loop_of, outer_loop)) || !(raw in_loop_of(ir, f, i.op2, b, loop_of, outer_loop))) { fail EShdIrInvalid; }
+            int64:k = 0i64;
+            if ((i.op == IrOp.Construct) || (i.op == IrOp.Call) || (i.op == IrOp.BuiltinCall)) {
+                while (k < (i.extra_count => int64)) decreases ((i.extra_count => int64) - k) {
+                    if (!(raw in_loop_of(ir, f, ir.arg_vals[(i.extra_start => int64) +% k], b, loop_of, outer_loop))) { fail EShdIrInvalid; }
+                    k = k +% 1i64;
+                }
+            } else if ((i.op == IrOp.LocalElemStore) || (i.op == IrOp.GlobalElemLoad) || (i.op == IrOp.GlobalElemStore) || (i.op == IrOp.AtomicOp)) {
+                while (k < (i.extra_count => int64)) decreases ((i.extra_count => int64) - k) {
+                    IrIndexStep:st = ir.index_steps[(i.extra_start => int64) +% k];
+                    if ((!st.is_const) && (!(raw in_loop_of(ir, f, st.dyn_idx, b, loop_of, outer_loop)))) { fail EShdIrInvalid; }
+                    k = k +% 1i64;
+                }
+            }
+            cur = i.next_inst;
+        }
+        if (!(raw in_loop_of(ir, f, blk.term_val, b, loop_of, outer_loop))) { fail EShdIrInvalid; }
+    }
+    pass NIL;
+};
+
+// Whether block `b` is in the innermost loop around the definition of `x`.
+func:in_loop_of = bool(NpkShaderIR->:ir, IrFunc:f, IrInstId:x, int64:b, fixed int32[]:loop_of, fixed int32[]:outer_loop) never fails {
+    if (x.id < 0i32) { pass true; }
+    int64:b0 = f.block_start => int64;
+    int32:l = loop_of[(ir.insts[x.id => int64].parent_block.id => int64) -% b0];
+    if (l < 0i32) { pass true; }
+    int32:at = loop_of[b];
+    int64:hops = loop_of.len +% 1i64;
+    while ((at >= 0i32) && (hops > 0i64)) decreases hops {
+        hops = hops -% 1i64;
+        if (at == l) { pass true; }
+        at = outer_loop[at => int64];
+    }
+    pass false;
+};
+
+// Whether a block's terminator opens a construct; a loop's continue block with a condition does not.
+func:heads_construct = bool(IrBlock:b, bool:is_latch) pure never fails {
+    pass ((b.term_kind == IrTermKind.TermLoop) || (b.term_kind == IrTermKind.TermSwitch) || ((b.term_kind == IrTermKind.TermCondBranch) && (!is_latch)));
 };
 
 // Verifies one function: instruction list integrity, structured CFG & merge blocks,
@@ -1369,7 +1612,14 @@ func:verify_one_func = NIL(
             fail EShdIrInvalid;
         }
 
-        // Validate terminator structure & record successor edges.
+        // Validate terminator structure & record successor edges. Only these three have a value.
+        bool:has_value = (blk.term_kind == IrTermKind.TermCondBranch) || (blk.term_kind == IrTermKind.TermSwitch) || (blk.term_kind == IrTermKind.TermReturn);
+        if ((!has_value) && (blk.term_val.id != NO_IR_INST.id)) { fail EShdIrInvalid; }
+        bool:leaves = has_value && (blk.term_kind != IrTermKind.TermReturn);
+        bool:is_header = (blk.term_kind == IrTermKind.TermLoop);
+        if ((!leaves) && (!is_header) && (blk.term_kind != IrTermKind.TermBranch) && (blk.target0.id != NO_IR_BLOCK.id)) { fail EShdIrInvalid; }
+        if ((blk.term_kind != IrTermKind.TermCondBranch) && (!is_header) && (blk.target1.id != NO_IR_BLOCK.id)) { fail EShdIrInvalid; }
+        if ((!leaves) && (!is_header) && (blk.merge_blk.id != NO_IR_BLOCK.id)) { fail EShdIrInvalid; }
         pick (blk.term_kind) {
             (IrTermKind.TermUnset) { fail EShdIrInvalid; },
             (IrTermKind.TermBranch) {
@@ -1451,6 +1701,13 @@ func:verify_one_func = NIL(
             },
             (IrTermKind.TermUnreachable) { }
         }
+        rb = rb +% 1i64;
+    }
+
+    // A block has one role: the end of a construct, or the continue block of a loop.
+    rb = 0i64;
+    while (rb < bn) decreases (bn - rb) {
+        if ((merge_owner[rb] >= 0i32) && (loop_cont_hdr[rb] >= 0i32)) { fail EShdIrInvalid; }
         rb = rb +% 1i64;
     }
 
@@ -1543,6 +1800,12 @@ func:verify_one_func = NIL(
         dom_iters = dom_iters -% 1i64;
     }
 
+    List<int32>:outer_loop = raw filled_i32(bn, -1i32);
+    List<int32>:loop_of = relay verify_structure(
+        ir, f, rpo_order[0i64...rpo_len], rpo_of[0i64...bn], idom[0i64...bn], merge_owner[0i64...bn], loop_cont_hdr[0i64...bn],
+        edge_src[0i64...ecnt], edge_dst[0i64...ecnt], outer_loop[0i64...bn]
+    );
+
     // 4. Verify structured merge dominance, SSA operand dominance, and exact types on all reachable blocks.
     fixed int32[]:ord_view = inst_ord[0i64...total_insts];
     fixed int32[]:idom_view = idom[0i64...bn];
@@ -1620,6 +1883,7 @@ func:verify_one_func = NIL(
         }
         ri = ri +% 1i64;
     }
+    relay verify_loop_values(ir, f, rpo_order[0i64...rpo_len], loop_of[0i64...bn], outer_loop[0i64...bn]);
     pass NIL;
 };
 
@@ -1689,6 +1953,8 @@ pub func:verify_ir_module = NIL(NpkShaderIR->:ir, ShaderLimits:lim) {
         if ((fi < 0i64) || (fi >= fcnt)) { fail EShdIrInvalid; }
         if (ep.stage == ShaderStage.Compute) {
             if ((ep.wg_x == 0u32) || (ep.wg_y == 0u32) || (ep.wg_z == 0u32)) { fail EShdLimit; }
+            int64:most = lim.max_workgroup_invocations;
+            if (((ep.wg_x => int64) > most) || ((ep.wg_y => int64) > most) || ((ep.wg_z => int64) > most)) { fail EShdLimit; }
             int64:inv = (ep.wg_x => int64) * (ep.wg_y => int64);
             if (inv > lim.max_workgroup_invocations) { fail EShdLimit; }
             inv = inv * (ep.wg_z => int64);
@@ -1783,6 +2049,25 @@ pub func:verify_ir_module = NIL(NpkShaderIR->:ir, ShaderLimits:lim) {
     i = 0i64;
     while (i < icnt) decreases (icnt - i) {
         if (ir.insts[i].alive && (inst_ord[i] < 0i32)) { fail EShdIrInvalid; }
+        i = i +% 1i64;
+    }
+    // 5. The fixed signature of a `@gui_fragment` entry point.
+    i = 0i64;
+    while (i < ecnt) decreases (ecnt - i) {
+        IrEntryPoint:ep = ir.entries[i];
+        int64:fi = ep.func_id.id => int64;
+        if (ep.stage == ShaderStage.GuiFragment) {
+            // `(in_uv: vec2<f32>, rect_px: vec2<f32>, time_s: f32[, params: Struct]) -> vec4<f32>`
+            IrFunc:gf = ir.funcs[fi];
+            int64:gp = gf.param_start => int64;
+            bool:has_params = (gf.param_count == 4i32);
+            if (((gf.param_count != 3i32) && (!has_params)) || (gp < 0i64) || ((gp +% (gf.param_count => int64)) > ir.params.count)) { fail EShdIrInvalid; }
+            if ((ir.params[gp].ty.id != TY_VEC2_F32.id) || (ir.params[gp +% 1i64].ty.id != TY_VEC2_F32.id) || (ir.params[gp +% 2i64].ty.id != TY_F32.id)) { fail EShdIrInvalid; }
+            if ((gf.ret_type.id != TY_VEC4_F32.id) || (has_params != (ep.gui_params_global.id >= 0i32))) { fail EShdIrInvalid; }
+            if (has_params) {
+                if (ir.params[gp +% 3i64].ty.id != ir.globals[ep.gui_params_global.id => int64].ty.id) { fail EShdIrInvalid; }
+            }
+        } else if (ep.gui_params_global.id >= 0i32) { fail EShdIrInvalid; }
         i = i +% 1i64;
     }
     pass NIL;

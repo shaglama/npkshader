@@ -2090,9 +2090,12 @@ func:new_io_var = uint32(
             drop emit_err(diags, DiagCode.EShdType, m.span, "entry-point input or output needs @location or @builtin");
             fail EShdType;
         }
+        if ((m.location < 0i32) || (m.location > 31i32)) {
+            drop emit_err(diags, DiagCode.EShdType, m.span, "@location is a constant integer from 0 to 31");
+            fail EShdType;
+        }
         if (((t.kind != ShaderTypeKind.Scalar) && (t.kind != ShaderTypeKind.Vector)) || (t.scalar == ScalarKind.Bool)
-            || (m.location < 0i32) || (m.location > 65535i32) || (m.blend_src < 0i32) || (m.blend_src > 1i32)
-            || (st == ShaderStage.Compute)) {
+            || (m.blend_src < 0i32) || (m.blend_src > 1i32) || (st == ShaderStage.Compute)) {
             drop emit_err(diags, DiagCode.EShdType, m.span, "@location needs a numeric scalar or vector of a vertex or fragment entry point");
             fail EShdType;
         }

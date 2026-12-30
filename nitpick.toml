@@ -104,6 +104,11 @@ stage = "program"
 path  = "tests/wp16_stdlib_ui"
 
 [[test]]
+name  = "wp17"
+stage = "program"
+path  = "tests/test_darthshader_ast_ir_fuzz.npk"
+
+[[test]]
 name  = "wp33"
 stage = "program"
 path  = "tests/wp33_q16_rt"

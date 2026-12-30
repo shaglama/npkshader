@@ -1,0 +1,1256 @@
+// WP-SHD-17 (AT-SHD-23): writes random NpkSL programs that the compiler must accept.
+//
+// The generator follows the typing rules, so a program that is refused is a bug here or in the compiler. It is a
+// machine with a stack of tasks: a task either writes text, or is replaced by the tasks of one way to write what it
+// stands for (`expression of type T`, `statement`, `block`). The same seed and options give the same text.
+//
+// No recursion, and no floating point: literals are chosen as text.
+mod:npksl_gen;
+
+// --- Random Numbers --------------------------------------------------------
+
+#[derive(Copy)]
+pub struct:Rng = { uint64:state; };
+
+pub func:rng_new = Rng(int64:seed) never fails {
+    pass Rng{ state: ((seed =>! uint64) *% 7046029254386353131u64) ^ 88172645463325252u64 };
+};
+
+pub func:rng_next = uint32(Rng->:r) never fails {
+    // splitmix64
+    r.state = r.state +% 7046029254386353131u64;
+    uint64:z = r.state;
+    z = (z ^ (z >> 30u64)) *% 6364136223846793005u64;
+    z = (z ^ (z >> 27u64)) *% 1181783497276652981u64;
+    pass ((z ^ (z >> 31u64)) & 4294967295u64) =>! uint32;
+};
+
+// A number in 0 .. n - 1.
+pub func:below = int64(Rng->:r, int64:n) never fails {
+    int64:v = (raw rng_next(r)) => int64;
+    pass is (n > 0i64) : (v % n) : 0i64;
+};
+
+pub func:chance = bool(Rng->:r, int64:percent) never fails {
+    int64:v = raw below(r, 100i64);
+    pass (v < percent);
+};
+
+// --- Types of Generated Values ---------------------------------------------
+
+// Scalars and vectors: 4 * scalar + lanes - 1. Matrices of f32: 16 + 3 * (columns - 2) + rows - 2.
+fixed int32:S_BOOL = 0i32;
+fixed int32:S_I32 = 1i32;
+fixed int32:S_U32 = 2i32;
+fixed int32:S_F32 = 3i32;
+fixed int32:T_MAT = 16i32;
+fixed int32:T_NONE = -1i32;
+
+func:vt = int32(int32:scalar, int32:lanes) pure never fails { pass (scalar *% 4i32) +% lanes -% 1i32; };
+func:is_mat = bool(int32:t) pure never fails { pass (t >= T_MAT); };
+func:scalar_of = int32(int32:t) pure never fails { pass is (t >= T_MAT) : S_F32 : (t / 4i32); };
+func:lanes_of = int32(int32:t) pure never fails { pass is (t >= T_MAT) : (((t -% T_MAT) % 3i32) +% 2i32) : ((t % 4i32) +% 1i32); };
+func:cols_of = int32(int32:t) pure never fails { pass is (t >= T_MAT) : (((t -% T_MAT) / 3i32) +% 2i32) : 1i32; };
+func:mt = int32(int32:cols, int32:rows) pure never fails { pass T_MAT +% ((cols -% 2i32) *% 3i32) +% rows -% 2i32; };
+
+// --- Generator State -------------------------------------------------------
+
+#[derive(Copy)]
+enum:NameKind = {
+    Local;       // v<id>
+    Param;       // p<id>
+    Member;      // params.m<id>
+    Uniform;     // ub.m<id>
+    Storage;     // sb.d<id>
+    Shared;      // wg<id>
+    Constant;    // C<seq>_<id>
+    Input;       // a name from `input_name`
+};
+
+#[derive(Copy)]
+struct:GVar = {
+    NameKind:kind;
+    int32:id;
+    int32:ty;
+    int32:len;         // of an array; 0: not one
+    bool:assignable;
+};
+
+#[derive(Copy)]
+struct:GFunc = {
+    int32:ret;
+    int32[3]:params;
+    int32:n_params;
+    int64:trips;
+};
+
+#[derive(Copy)]
+enum:TaskKind = { Text; Expr; Stmt; Stmts; Declare; OpenScope; CloseScope; SetTimes; SetLoop; Check; };
+
+#[derive(Copy)]
+struct:Task = {
+    TaskKind:kind;
+    int64:a;
+    int64:b;
+    int64:c;
+};
+
+#[derive(Copy)]
+pub enum:GenStage = { Gui; Fragment; Vertex; Compute; };
+
+#[derive(Copy)]
+pub struct:GenOptions = {
+    GenStage:stage;
+    // No f32 except to find the pixel and to write the colour: exact on every back end. Such a program keeps a
+    // checksum of its variables and shows it, so that a wrong value anywhere is a wrong pixel.
+    bool:whole_numbers;
+    int32:seq;             // number in every module-scope name, so that programs can share a module
+    int64:size;            // statements and expressions, about
+};
+
+// Where a statement stands.
+fixed int64:NO_LOOP = 0i64;
+fixed int64:IN_LOOP = 1i64;
+fixed int64:IN_CONTINUING = 2i64;
+fixed int64:IN_SWITCH = 3i64;          // outside loops: `break` only
+fixed int64:NO_CONTINUE = 4i64;        // in a loop whose `continuing` uses names of the body
+
+pub struct:ShaderGen = {
+    Rng:rng;
+    GenOptions:opt;
+    List<uint8>:out;
+    List<Task>:tasks;
+    List<Task>:pend;
+    List<GVar>:vars;
+    List<int64>:scopes;
+    List<GFunc>:funcs;
+    int32:next_id;
+    int64:left;            // expressions and statements still wanted
+    int64:trips;           // of the function being written
+    int64:times;           // trips of the loops around the task
+    int64:loop_state;      // one of the numbers below
+    int32:ret;             // type a `return` in the function needs, or T_NONE
+    bool:is_entry;
+    int32:pixel;           // variable with the pixel's place, or 0
+};
+
+func:put = NIL(List<uint8>->:out, string:s) never fails {
+    fixed uint8[]:b = string_bytes(s);
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) { drop list_push(out, b[i]); i = i +% 1i64; }
+    pass NIL;
+};
+
+func:put_num = NIL(List<uint8>->:out, int64:v) never fails {
+    if (v >= 10i64) {
+        int64:base = 10i64;
+        int64:left = 18i64;
+        while ((left > 0i64) && ((v / base) >= 10i64)) decreases left { base = base *% 10i64; left = left -% 1i64; }
+        while (base > 0i64) decreases base {
+            drop list_push(out, (48i64 +% ((v / base) % 10i64)) =>! uint8);
+            base = base / 10i64;
+        }
+        pass NIL;
+    }
+    drop list_push(out, (48i64 +% v) =>! uint8);
+    pass NIL;
+};
+
+// --- Writing Tasks ---------------------------------------------------------
+
+func:add = NIL(ShaderGen->:g, TaskKind:kind, int64:a, int64:b, int64:c) never fails {
+    drop list_push(@g.pend, Task{ kind: kind, a: a, b: b, c: c });
+    pass NIL;
+};
+
+// Text, eight bytes to a task.
+func:say = NIL(ShaderGen->:g, string:s) never fails {
+    fixed uint8[]:b = string_bytes(s);
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        uint64:word = 0u64;
+        uint64:at = 0u64;
+        while ((i < b.len) && (at < 64u64)) decreases (64u64 - at) {
+            word = word | (((b[i] => uint32) => uint64) << (at & 63u64));
+            at = at +% 8u64;
+            i = i +% 1i64;
+        }
+        drop add(g, TaskKind.Text, word =>! int64, 0i64, 0i64);
+    }
+    pass NIL;
+};
+
+func:say_num = NIL(ShaderGen->:g, int64:v) never fails {
+    List<uint8>:t = raw list_init::<uint8>(8i64);
+    drop put_num(@t, v);
+    fixed uint8[]:b = t[0i64...t.count];
+    drop say(g, string_from_bytes(b.ptr, b.len));
+    pass NIL;
+};
+
+func:expr = NIL(ShaderGen->:g, int32:t, int64:depth) never fails {
+    drop add(g, TaskKind.Expr, t => int64, depth, 0i64);
+    pass NIL;
+};
+
+func:scalar_name = string(int32:s) never fails {
+    if (s == S_BOOL) { pass "bool"; }
+    if (s == S_I32)  { pass "i32"; }
+    if (s == S_U32)  { pass "u32"; }
+    pass "f32";
+};
+
+func:say_type = NIL(ShaderGen->:g, int32:t) never fails {
+    if (raw is_mat(t)) {
+        drop say(g, "mat");
+        drop say_num(g, (raw cols_of(t)) => int64);
+        drop say(g, "x");
+        drop say_num(g, (raw lanes_of(t)) => int64);
+        drop say(g, "<f32>");
+        pass NIL;
+    }
+    if ((raw lanes_of(t)) > 1i32) {
+        drop say(g, "vec");
+        drop say_num(g, (raw lanes_of(t)) => int64);
+        drop say(g, "<");
+        drop say(g, raw scalar_name(raw scalar_of(t)));
+        drop say(g, ">");
+        pass NIL;
+    }
+    drop say(g, raw scalar_name(raw scalar_of(t)));
+    pass NIL;
+};
+
+func:input_name = string(int32:id) never fails {
+    if (id == 0i32) { pass "in_uv"; }
+    if (id == 1i32) { pass "rect_px"; }
+    if (id == 2i32) { pass "time_s"; }
+    if (id == 3i32) { pass "uv"; }
+    if (id == 4i32) { pass "tint"; }
+    if (id == 5i32) { pass "part"; }
+    if (id == 6i32) { pass "vid"; }
+    if (id == 7i32) { pass "iid"; }
+    if (id == 8i32) { pass "gid"; }
+    if (id == 9i32) { pass "lid"; }
+    if (id == 10i32) { pass "at_px"; }
+    pass "facing";
+};
+
+func:say_var = NIL(ShaderGen->:g, GVar:v) never fails {
+    pick (v.kind) {
+        (NameKind.Local)    { drop say(g, "v"); drop say_num(g, v.id => int64); },
+        (NameKind.Param)    { drop say(g, "p"); drop say_num(g, v.id => int64); },
+        (NameKind.Member)   { drop say(g, "params.m"); drop say_num(g, v.id => int64); },
+        (NameKind.Uniform)  { drop say(g, "ub.m"); drop say_num(g, v.id => int64); },
+        (NameKind.Storage)  { drop say(g, "sb.d"); drop say_num(g, v.id => int64); },
+        (NameKind.Shared)   { drop say(g, "wg"); drop say_num(g, v.id => int64); },
+        (NameKind.Constant) { drop say(g, "C"); drop say_num(g, g.opt.seq => int64); drop say(g, "_"); drop say_num(g, v.id => int64); },
+        (NameKind.Input)    { drop say(g, raw input_name(v.id)); }
+    }
+    pass NIL;
+};
+
+// --- Choices ---------------------------------------------------------------
+
+func:some_scalar = int32(ShaderGen->:g) never fails {
+    int64:k = raw below(@g.rng, 10i64);
+    if (k == 0i64) { pass S_BOOL; }
+    if (g.opt.whole_numbers) { pass is (k < 6i64) : S_I32 : S_U32; }
+    if (k < 3i64) { pass S_I32; }
+    if (k < 5i64) { pass S_U32; }
+    pass S_F32;
+};
+
+func:some_lanes = int32(ShaderGen->:g) never fails {
+    int64:k = raw below(@g.rng, 8i64);
+    pass is (k < 4i64) : 1i32 : (2i32 +% ((k % 3i64) =>! int32));
+};
+
+func:some_type = int32(ShaderGen->:g) never fails {
+    bool:mat = (!g.opt.whole_numbers) && (raw chance(@g.rng, 6i64));
+    if (mat) { pass T_MAT +% ((raw below(@g.rng, 9i64)) =>! int32); }
+    int32:s = raw some_scalar(g);
+    int32:l = raw some_lanes(g);
+    pass raw vt(s, l);
+};
+
+// A type a uniform, storage or params struct can have.
+func:some_host_type = int32(ShaderGen->:g) never fails {
+    int32:t = raw some_type(g);
+    pass is ((raw scalar_of(t)) == S_BOOL) : (raw vt(S_U32, raw lanes_of(t))) : t;
+};
+
+fixed string:LETTERS = "xyzw";
+fixed string:COLOURS = "rgba";
+
+func:say_letter = NIL(ShaderGen->:g, bool:colours, int64:k) never fails {
+    if (colours) {
+        drop say(g, is (k == 0i64) : "r" : (is (k == 1i64) : "g" : (is (k == 2i64) : "b" : "a")));
+    } else {
+        drop say(g, is (k == 0i64) : "x" : (is (k == 1i64) : "y" : (is (k == 2i64) : "z" : "w")));
+    }
+    pass NIL;
+};
+
+// `.xzy`: `n` components out of `of`.
+func:say_swizzle = NIL(ShaderGen->:g, int32:n, int32:of) never fails {
+    bool:colours = raw chance(@g.rng, 30i64);
+    drop say(g, ".");
+    int32:k = 0i32;
+    while (k < n) decreases (n - k) {
+        drop say_letter(g, colours, raw below(@g.rng, of => int64));
+        k = k +% 1i32;
+    }
+    pass NIL;
+};
+
+func:say_literal = NIL(ShaderGen->:g, int32:s) never fails {
+    int64:k = raw below(@g.rng, 16i64);
+    if (s == S_BOOL) { drop say(g, is (k < 8i64) : "true" : "false"); pass NIL; }
+    if (s == S_I32) {
+        if (k == 0i64)      { drop say(g, "2147483647"); }
+        else if (k == 1i64) { drop say(g, "(-2147483648)"); }
+        else if (k == 2i64) { drop say(g, "0x7f"); }
+        else if (k == 3i64) { drop say_num(g, (raw rng_next(@g.rng)) => int64 & 65535i64); }
+        else if (k < 8i64)  { drop say(g, "(-"); drop say_num(g, raw below(@g.rng, 9i64)); drop say(g, ")"); }
+        else                { drop say_num(g, raw below(@g.rng, 9i64)); drop say(g, is (k < 11i64) : "i" : ""); }
+        pass NIL;
+    }
+    if (s == S_U32) {
+        if (k == 0i64)      { drop say(g, "4294967295u"); }
+        else if (k == 1i64) { drop say(g, "0x80000000u"); }
+        else if (k == 2i64) { drop say_num(g, (raw rng_next(@g.rng)) => int64); drop say(g, "u"); }
+        else                { drop say_num(g, raw below(@g.rng, 40i64)); drop say(g, "u"); }
+        pass NIL;
+    }
+    if (k == 0i64)      { drop say(g, "1e10"); }
+    else if (k == 1i64) { drop say(g, "0.000001"); }
+    else if (k == 2i64) { drop say(g, "3.14159265"); }
+    else if (k == 3i64) { drop say(g, "1.0e-40"); }
+    else if (k < 7i64)  { drop say(g, "(-"); drop say_num(g, raw below(@g.rng, 4i64)); drop say(g, "."); drop say_num(g, raw below(@g.rng, 100i64)); drop say(g, ")"); }
+    else                { drop say_num(g, raw below(@g.rng, 5i64)); drop say(g, "."); drop say_num(g, raw below(@g.rng, 1000i64)); drop say(g, is (k < 9i64) : "f" : ""); }
+    pass NIL;
+};
+
+// The `n`-th variable in scope a value of type `t` can be read from, or -1: itself, more lanes, or an array.
+func:find_source = int64(ShaderGen->:g, int32:t) never fails {
+    int64:n = g.vars.count;
+    if (n == 0i64) { pass -1i64; }
+    int64:start = raw below(@g.rng, n);
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) {
+        int64:at = (start +% k) % n;
+        GVar:v = g.vars[at];
+        if (v.ty == t) { pass at; }
+        if ((!(raw is_mat(t))) && ((raw scalar_of(v.ty)) == (raw scalar_of(t)))) {
+            if (raw is_mat(v.ty)) { if ((raw lanes_of(v.ty)) == (raw lanes_of(t))) { pass at; } }
+            else if ((raw lanes_of(v.ty)) >= (raw lanes_of(t))) { pass at; }
+        }
+        k = k +% 1i64;
+    }
+    pass -1i64;
+};
+
+// `[i]` for an array of `len`, or of something else that size. An index has an expression only while `d` lasts.
+func:say_index = NIL(ShaderGen->:g, int32:len, int64:d) never fails {
+    int64:k = raw below(@g.rng, is (d > 0i64) : 10i64 : 5i64);
+    drop say(g, "[");
+    if (k < 5i64)      { drop say_num(g, raw below(@g.rng, len => int64)); if (k < 2i64) { drop say(g, "u"); } }
+    else               { drop expr(g, raw vt(is (k < 8i64) : S_I32 : S_U32, 1i32), is (d > 2i64) : 1i64 : (d -% 1i64)); }
+    drop say(g, "]");
+    pass NIL;
+};
+
+// Part of the pixel's place as a value of type `t`.
+func:say_pixel = NIL(ShaderGen->:g, int32:t) never fails {
+    int32:s = raw scalar_of(t);
+    int32:n = raw lanes_of(t);
+    if (n > 1i32) { drop say_type(g, t); drop say(g, "("); }
+    int32:k = 0i32;
+    while (k < n) decreases (n - k) {
+        if (k > 0i32) { drop say(g, ", "); }
+        bool:across = raw chance(@g.rng, 50i64);
+        if (s == S_BOOL) { drop say(g, "(v"); drop say_num(g, g.pixel => int64); drop say(g, is (across) : ".x > " : ".y > "); drop say_num(g, raw below(@g.rng, 40i64)); drop say(g, ")"); }
+        else {
+            drop say(g, is (s == S_U32) : "u32(v" : "v"); drop say_num(g, g.pixel => int64); drop say(g, is (across) : ".x" : ".y");
+            if (s == S_U32) { drop say(g, ")"); }
+        }
+        k = k +% 1i32;
+    }
+    if (n > 1i32) { drop say(g, ")"); }
+    pass NIL;
+};
+
+// Adds what was declared in this block, and one variable from outside it, to the checksum.
+func:write_check = NIL(ShaderGen->:g) never fails {
+    if ((g.pixel == 0i32) || (!g.is_entry)) { pass NIL; }
+    int64:n = g.vars.count;
+    int64:from = is (g.scopes.count > 0i64) : g.scopes[g.scopes.count -% 1i64] : 0i64;
+    int64:one = raw below(@g.rng, n);
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) {
+        GVar:v = g.vars[k];
+        bool:wanted = (v.kind == NameKind.Local) && (v.id != g.pixel) && ((k >= from) || (k == one));
+        k = k +% 1i64;
+        if (!wanted) { continue; }
+        int32:c = raw vt(raw scalar_of(v.ty), 1i32);
+        drop say(g, "sum = (sum ^ ");
+        drop say(g, is (c == (raw vt(S_BOOL, 1i32))) : "select(1u, 2u, " : "u32(");
+        drop say_var(g, v);
+        if (v.len > 0i32) { drop say(g, "["); drop say_num(g, raw below(@g.rng, v.len => int64)); drop say(g, "]"); }
+        if ((raw lanes_of(v.ty)) > 1i32) { drop say(g, "."); drop say_letter(g, false, raw below(@g.rng, (raw lanes_of(v.ty)) => int64)); }
+        drop say(g, ")) * 16777619u;\n");
+    }
+    pass NIL;
+};
+
+func:say_leaf = NIL(ShaderGen->:g, int32:t, int64:d) never fails {
+    bool:place = g.is_entry && (g.pixel != 0i32) && (raw chance(@g.rng, 30i64));
+    if (place) { drop say_pixel(g, t); pass NIL; }
+    int64:from = -1i64;
+    bool:look = raw chance(@g.rng, 80i64);
+    if (look) { from = raw find_source(g, t); }
+    if (from >= 0i64) {
+        GVar:v = g.vars[from];
+        drop say_var(g, v);
+        if (v.len > 0i32) { drop say_index(g, v.len, d); }
+        if (v.ty != t) {
+            if (raw is_mat(v.ty)) { drop say_index(g, raw cols_of(v.ty), d); }
+            else {
+                bool:by_index = ((raw lanes_of(t)) == 1i32) && (raw chance(@g.rng, 20i64));
+                if (by_index) { drop say_index(g, raw lanes_of(v.ty), d); } else { drop say_swizzle(g, raw lanes_of(t), raw lanes_of(v.ty)); }
+            }
+        }
+        pass NIL;
+    }
+    int32:s = raw scalar_of(t);
+    if (raw is_mat(t)) {
+        bool:zero = raw chance(@g.rng, 30i64);
+        drop say_type(g, t);
+        if (zero) { drop say(g, "()"); pass NIL; }
+        int32:n = (raw cols_of(t)) *% (raw lanes_of(t));
+        drop say(g, "(");
+        while (n > 0i32) decreases n { drop say_literal(g, s); if (n > 1i32) { drop say(g, ", "); } n = n -% 1i32; }
+        drop say(g, ")");
+        pass NIL;
+    }
+    if ((raw lanes_of(t)) == 1i32) { drop say_literal(g, s); pass NIL; }
+    drop say_type(g, t);
+    drop say(g, "(");
+    bool:splat = raw chance(@g.rng, 40i64);
+    int32:n = is (splat) : 1i32 : (raw lanes_of(t));
+    while (n > 0i32) decreases n { drop say_literal(g, s); if (n > 1i32) { drop say(g, ", "); } n = n -% 1i32; }
+    drop say(g, ")");
+    pass NIL;
+};
+
+// `(a OP b)`
+func:infix = NIL(ShaderGen->:g, int32:ta, string:op, int32:tb, int64:d) never fails {
+    drop say(g, "(");
+    drop expr(g, ta, d);
+    drop say(g, op);
+    drop expr(g, tb, d);
+    drop say(g, ")");
+    pass NIL;
+};
+
+// `f(a, ...)`, every argument of type `t`
+func:call = NIL(ShaderGen->:g, string:f, int32:t, int64:args, int64:d) never fails {
+    drop say(g, f);
+    drop say(g, "(");
+    int64:k = 0i64;
+    while (k < args) decreases (args - k) {
+        if (k > 0i64) { drop say(g, ", "); }
+        drop expr(g, t, d);
+        k = k +% 1i64;
+    }
+    drop say(g, ")");
+    pass NIL;
+};
+
+// A call of an earlier function that gives `t`. False when there is none the loop budget allows.
+func:call_helper = bool(ShaderGen->:g, int32:t, int64:d) never fails {
+    int64:n = g.funcs.count;
+    int64:start = raw below(@g.rng, n);
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) {
+        int64:at = (start +% k) % n;
+        GFunc:f = g.funcs[at];
+        int64:cost = f.trips *% g.times;
+        if ((f.ret == t) && ((g.trips +% cost) <= 900i64)) {
+            g.trips = g.trips +% cost;
+            drop say(g, "h");
+            drop say_num(g, g.opt.seq => int64);
+            drop say(g, "_");
+            drop say_num(g, at);
+            drop say(g, "(");
+            int64:p = 0i64;
+            while (p < (f.n_params => int64)) decreases ((f.n_params => int64) - p) {
+                if (p > 0i64) { drop say(g, ", "); }
+                int32:pt = f.params[p];
+                drop expr(g, pt, d);
+                p = p +% 1i64;
+            }
+            drop say(g, ")");
+            pass true;
+        }
+        k = k +% 1i64;
+    }
+    pass false;
+};
+
+func:float_function = string(int64:k) never fails {
+    if (k == 0i64)  { pass "floor"; }
+    if (k == 1i64)  { pass "ceil"; }
+    if (k == 2i64)  { pass "round"; }
+    if (k == 3i64)  { pass "trunc"; }
+    if (k == 4i64)  { pass "fract"; }
+    if (k == 5i64)  { pass "saturate"; }
+    if (k == 6i64)  { pass "sqrt"; }
+    if (k == 7i64)  { pass "inverseSqrt"; }
+    if (k == 8i64)  { pass "exp"; }
+    if (k == 9i64)  { pass "exp2"; }
+    if (k == 10i64) { pass "log"; }
+    if (k == 11i64) { pass "log2"; }
+    if (k == 12i64) { pass "sin"; }
+    if (k == 13i64) { pass "cos"; }
+    if (k == 14i64) { pass "tan"; }
+    if (k == 15i64) { pass "atan"; }
+    if (k == 16i64) { pass "asin"; }
+    pass "acos";
+};
+
+func:write_f32 = NIL(ShaderGen->:g, int32:t, int64:d) never fails {
+    int32:n = raw lanes_of(t);
+    int64:k = raw below(@g.rng, 22i64);
+    bool:gui = (g.opt.stage == GenStage.Gui);
+    if (k < 8i64) {
+        int64:o = raw below(@g.rng, 5i64);
+        string:op = is (o == 0i64) : " + " : (is (o == 1i64) : " - " : (is (o == 2i64) : " * " : (is (o == 3i64) : " / " : " % ")));
+        int64:mix_in = raw below(@g.rng, 6i64);
+        int32:one = raw vt(S_F32, 1i32);
+        drop infix(g, is ((n > 1i32) && (mix_in == 0i64)) : one : t, op, is ((n > 1i32) && (mix_in == 1i64)) : one : t, d);
+        pass NIL;
+    }
+    if (k == 8i64)  { drop say(g, "(-"); drop expr(g, t, d); drop say(g, ")"); pass NIL; }
+    if (k < 12i64)  { drop call(g, raw float_function(raw below(@g.rng, is (gui) : 16i64 : 18i64)), t, 1i64, d); pass NIL; }
+    if (k == 12i64) { drop call(g, is (raw chance(@g.rng, 50i64)) : "abs" : "sign", t, 1i64, d); pass NIL; }
+    if (k == 13i64) {
+        int64:o = raw below(@g.rng, 5i64);
+        drop call(g, is (o == 0i64) : "min" : (is (o == 1i64) : "max" : (is (o == 2i64) : "step" : (is (o == 3i64) : "pow" : "atan2"))), t, 2i64, d);
+        pass NIL;
+    }
+    if (k == 14i64) {
+        int64:o = raw below(@g.rng, 3i64);
+        drop call(g, is (o == 0i64) : "clamp" : (is (o == 1i64) : "smoothstep" : "mix"), t, 3i64, d);
+        pass NIL;
+    }
+    if (k == 15i64) { drop say_type(g, t); drop say(g, "("); drop expr(g, raw vt((raw below(@g.rng, 3i64)) =>! int32, n), d); drop say(g, ")"); pass NIL; }
+    if (n == 1i32) {
+        int32:v = raw vt(S_F32, 2i32 +% ((raw below(@g.rng, 3i64)) =>! int32));
+        int64:o = raw below(@g.rng, 4i64);
+        if ((o == 3i64) && (!gui)) {
+            int32:side = 2i32 +% ((raw below(@g.rng, 3i64)) =>! int32);
+            drop call(g, "determinant", raw mt(side, side), 1i64, d);
+            pass NIL;
+        }
+        drop call(g, is (o == 0i64) : "length" : (is (o == 1i64) : "distance" : "dot"), v, is (o == 0i64) : 1i64 : 2i64, d);
+        pass NIL;
+    }
+    if (k == 16i64) { drop call(g, "normalize", t, 1i64, d); pass NIL; }
+    if (k == 17i64) {
+        int32:m = raw mt(2i32 +% ((raw below(@g.rng, 3i64)) =>! int32), n);
+        drop infix(g, m, " * ", raw vt(S_F32, raw cols_of(m)), d);
+        pass NIL;
+    }
+    if (k == 18i64) {
+        int32:m = raw mt(n, 2i32 +% ((raw below(@g.rng, 3i64)) =>! int32));
+        drop infix(g, raw vt(S_F32, raw lanes_of(m)), " * ", m, d);
+        pass NIL;
+    }
+    if ((k == 19i64) && (!gui)) {
+        if (n == 3i32) { drop call(g, "cross", t, 2i64, d); } else { drop call(g, "reflect", t, 2i64, d); }
+        pass NIL;
+    }
+    drop expr(g, t, 0i64);
+    pass NIL;
+};
+
+func:write_matrix = NIL(ShaderGen->:g, int32:t, int64:d) never fails {
+    int32:c = raw cols_of(t);
+    int32:r = raw lanes_of(t);
+    int64:k = raw below(@g.rng, 7i64);
+    int32:one = raw vt(S_F32, 1i32);
+    if (k == 0i64) { drop infix(g, t, " + ", t, d); pass NIL; }
+    if (k == 1i64) { drop infix(g, t, " - ", t, d); pass NIL; }
+    if (k == 2i64) { drop infix(g, t, " * ", one, d); pass NIL; }
+    if (k == 3i64) { drop infix(g, one, " * ", t, d); pass NIL; }
+    if (k == 4i64) {
+        int32:inner = 2i32 +% ((raw below(@g.rng, 3i64)) =>! int32);
+        drop infix(g, raw mt(inner, r), " * ", raw mt(c, inner), d);
+        pass NIL;
+    }
+    if ((k == 5i64) && (g.opt.stage != GenStage.Gui)) { drop call(g, "transpose", raw mt(r, c), 1i64, d); pass NIL; }
+    drop say_type(g, t);
+    drop say(g, "(");
+    int32:j = 0i32;
+    while (j < c) decreases (c - j) {
+        if (j > 0i32) { drop say(g, ", "); }
+        drop expr(g, raw vt(S_F32, r), d);
+        j = j +% 1i32;
+    }
+    drop say(g, ")");
+    pass NIL;
+};
+
+func:write_integer = NIL(ShaderGen->:g, int32:t, int64:d) never fails {
+    int32:n = raw lanes_of(t);
+    int32:s = raw scalar_of(t);
+    int64:k = raw below(@g.rng, 16i64);
+    if (k < 10i64) {
+        int64:o = raw below(@g.rng, 10i64);
+        if (o >= 8i64) { drop infix(g, t, is (o == 8i64) : " << " : " >> ", raw vt(S_U32, n), d); pass NIL; }
+        string:op = is (o == 0i64) : " + " : (is (o == 1i64) : " - " : (is (o == 2i64) : " * " : (is (o == 3i64) : " / " : (is (o == 4i64) : " % "
+            : (is (o == 5i64) : " & " : (is (o == 6i64) : " | " : " ^ "))))));
+        int64:mix_in = raw below(@g.rng, 6i64);
+        bool:arith = (n > 1i32) && (o < 5i64);
+        drop infix(g, is (arith && (mix_in == 0i64)) : (raw vt(s, 1i32)) : t, op, is (arith && (mix_in == 1i64)) : (raw vt(s, 1i32)) : t, d);
+        pass NIL;
+    }
+    if (k == 10i64) { drop say(g, is ((s == S_I32) && (raw chance(@g.rng, 50i64))) : "(-" : "(~"); drop expr(g, t, d); drop say(g, ")"); pass NIL; }
+    if (k == 11i64) {
+        int64:o = raw below(@g.rng, 3i64);
+        drop call(g, is (o == 0i64) : "min" : (is (o == 1i64) : "max" : "clamp"), t, is (o == 2i64) : 3i64 : 2i64, d);
+        pass NIL;
+    }
+    if (k == 12i64) { drop call(g, is ((s == S_I32) && (raw chance(@g.rng, 50i64))) : "sign" : "abs", t, 1i64, d); pass NIL; }
+    if (k < 15i64) {
+        int32:from = (raw below(@g.rng, is (g.opt.whole_numbers) : 3i64 : 4i64)) =>! int32;
+        drop say_type(g, t);
+        drop say(g, "(");
+        drop expr(g, raw vt(from, n), d);
+        drop say(g, ")");
+        pass NIL;
+    }
+    drop expr(g, t, 0i64);
+    pass NIL;
+};
+
+func:write_bool = NIL(ShaderGen->:g, int32:t, int64:d) never fails {
+    int32:n = raw lanes_of(t);
+    int64:k = raw below(@g.rng, 12i64);
+    if ((k < 3i64) && (n == 1i32)) { drop infix(g, t, is (k == 0i64) : " && " : " || ", t, d); pass NIL; }
+    if (k == 3i64) { drop say(g, "(!"); drop expr(g, t, d); drop say(g, ")"); pass NIL; }
+    if ((k == 4i64) && (n == 1i32)) {
+        drop call(g, is (raw chance(@g.rng, 50i64)) : "all" : "any", raw vt(S_BOOL, 2i32 +% ((raw below(@g.rng, 3i64)) =>! int32)), 1i64, d);
+        pass NIL;
+    }
+    if (k == 5i64) { drop infix(g, t, is (raw chance(@g.rng, 50i64)) : " == " : " != ", t, d); pass NIL; }
+    int32:s = 1i32 +% ((raw below(@g.rng, is (g.opt.whole_numbers) : 2i64 : 3i64)) =>! int32);
+    int64:o = raw below(@g.rng, 6i64);
+    drop infix(g, raw vt(s, n), is (o == 0i64) : " == " : (is (o == 1i64) : " != " : (is (o == 2i64) : " < " : (is (o == 3i64) : " <= " : (is (o == 4i64) : " > " : " >= ")))),
+        raw vt(s, n), d);
+    pass NIL;
+};
+
+func:write_expr = NIL(ShaderGen->:g, int32:t, int64:depth) never fails {
+    g.left = g.left -% 1i64;
+    bool:stop = raw chance(@g.rng, 22i64);
+    if ((depth <= 0i64) || (g.left <= 0i64) || stop) { drop say_leaf(g, t, depth); pass NIL; }
+    int64:d = depth -% 1i64;
+    int32:n = raw lanes_of(t);
+    int32:s = raw scalar_of(t);
+    int64:k = raw below(@g.rng, 20i64);
+    if (k < 2i64) {
+        if (raw call_helper(g, t, d)) { pass NIL; }
+    }
+    if ((k == 2i64) && (!(raw is_mat(t)))) {
+        drop say(g, "select(");
+        drop expr(g, t, d);
+        drop say(g, ", ");
+        drop expr(g, t, d);
+        drop say(g, ", ");
+        drop expr(g, raw vt(S_BOOL, is (raw chance(@g.rng, 50i64)) : n : 1i32), d);
+        drop say(g, ")");
+        pass NIL;
+    }
+    if ((k == 3i64) && (n > 1i32) && (!(raw is_mat(t)))) {
+        // A constructor from parts
+        drop say_type(g, t);
+        drop say(g, "(");
+        int32:left = n;
+        while (left > 0i32) decreases left {
+            int32:part = 1i32 +% ((raw below(@g.rng, left => int64)) =>! int32);
+            if (part == n) { part = n -% 1i32; }
+            drop expr(g, raw vt(s, part), d);
+            left = left -% part;
+            if (left > 0i32) { drop say(g, ", "); }
+        }
+        drop say(g, ")");
+        pass NIL;
+    }
+    if ((k == 4i64) && (!(raw is_mat(t)))) {
+        // Components of a longer expression
+        int32:of = 2i32 +% ((raw below(@g.rng, 3i64)) =>! int32);
+        drop expr(g, raw vt(s, of), d);
+        drop say_swizzle(g, n, of);
+        pass NIL;
+    }
+    if (raw is_mat(t))  { drop write_matrix(g, t, d); pass NIL; }
+    if (s == S_F32)     { drop write_f32(g, t, d); pass NIL; }
+    if (s == S_BOOL)    { drop write_bool(g, t, d); pass NIL; }
+    drop write_integer(g, t, d);
+    pass NIL;
+};
+
+// --- Statements ------------------------------------------------------------
+
+func:declare = NIL(ShaderGen->:g, int32:id, int32:t, int32:len, bool:assignable) never fails {
+    drop add(g, TaskKind.Declare, id => int64, t => int64, ((len => int64) *% 2i64) +% (is (assignable) : 1i64 : 0i64));
+    pass NIL;
+};
+
+func:block = NIL(ShaderGen->:g, int64:n, int64:depth) never fails {
+    drop say(g, "{\n");
+    drop add(g, TaskKind.OpenScope, 0i64, 0i64, 0i64);
+    drop add(g, TaskKind.Stmts, n, depth, 0i64);
+    drop add(g, TaskKind.CloseScope, 0i64, 0i64, 0i64);
+    drop say(g, "}");
+    pass NIL;
+};
+
+// A block that ends with `last`.
+func:block_ending = NIL(ShaderGen->:g, string:last) never fails {
+    bool:more = raw chance(@g.rng, 40i64);
+    drop say(g, "{ ");
+    drop add(g, TaskKind.OpenScope, 0i64, 0i64, 0i64);
+    if (more) { drop add(g, TaskKind.Stmts, 1i64, 0i64, 0i64); }
+    drop say(g, last);
+    drop add(g, TaskKind.CloseScope, 0i64, 0i64, 0i64);
+    drop say(g, " }\n");
+    pass NIL;
+};
+
+func:new_id = int32(ShaderGen->:g) never fails {
+    g.next_id = g.next_id +% 1i32;
+    pass g.next_id;
+};
+
+func:write_declaration = NIL(ShaderGen->:g) never fails {
+    int32:id = raw new_id(g);
+    int32:t = raw some_type(g);
+    int64:k = raw below(@g.rng, 10i64);
+    if (k < 4i64) {
+        drop say(g, "let v"); drop say_num(g, id => int64);
+        if (k == 0i64) { drop say(g, ": "); drop say_type(g, t); }
+        drop say(g, " = "); drop expr(g, t, 3i64); drop say(g, ";\n");
+        drop declare(g, id, t, 0i32, false);
+        pass NIL;
+    }
+    drop say(g, "var v"); drop say_num(g, id => int64);
+    if (k < 8i64) {
+        if (k < 6i64) { drop say(g, ": "); drop say_type(g, t); }
+        if (k > 4i64) { drop say(g, " = "); drop expr(g, t, 3i64); }
+        drop say(g, ";\n");
+        drop declare(g, id, t, 0i32, true);
+        pass NIL;
+    }
+    int32:len = 1i32 +% ((raw below(@g.rng, 5i64)) =>! int32);
+    drop say(g, ": array<"); drop say_type(g, t); drop say(g, ", "); drop say_num(g, len => int64); drop say(g, ">");
+    if (k == 9i64) {
+        drop say(g, " = array<"); drop say_type(g, t); drop say(g, ", "); drop say_num(g, len => int64); drop say(g, ">(");
+        int32:e = 0i32;
+        while (e < len) decreases (len - e) { if (e > 0i32) { drop say(g, ", "); } drop expr(g, t, 1i64); e = e +% 1i32; }
+        drop say(g, ")");
+    }
+    drop say(g, ";\n");
+    drop declare(g, id, t, len, true);
+    pass NIL;
+};
+
+// `OP=` for a target of type `t`, and the value after it.
+func:say_assign = NIL(ShaderGen->:g, int32:t) never fails {
+    int32:s = raw scalar_of(t);
+    int64:k = raw below(@g.rng, 16i64);
+    if ((k < 8i64) || (s == S_BOOL) || (raw is_mat(t))) { drop say(g, " = "); drop expr(g, t, 3i64); }
+    else if (k == 8i64)  { drop say(g, " += "); drop expr(g, t, 2i64); }
+    else if (k == 9i64)  { drop say(g, " -= "); drop expr(g, t, 2i64); }
+    else if (k == 10i64) { drop say(g, " *= "); drop expr(g, t, 2i64); }
+    else if (k == 11i64) { drop say(g, " /= "); drop expr(g, t, 2i64); }
+    else if (k == 12i64) { drop say(g, " %= "); drop expr(g, t, 2i64); }
+    else if (s == S_F32) { drop say(g, " = "); drop expr(g, t, 2i64); }
+    else if (k == 13i64) { drop say(g, is (raw chance(@g.rng, 50i64)) : " &= " : " |= "); drop expr(g, t, 2i64); }
+    else if (k == 14i64) { drop say(g, " ^= "); drop expr(g, t, 2i64); }
+    else                 { drop say(g, is (raw chance(@g.rng, 50i64)) : " <<= " : " >>= "); drop expr(g, raw vt(S_U32, raw lanes_of(t)), 2i64); }
+    drop say(g, ";\n");
+    pass NIL;
+};
+
+func:write_assignment = NIL(ShaderGen->:g) never fails {
+    int64:n = g.vars.count;
+    int64:start = raw below(@g.rng, n);
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) {
+        GVar:v = g.vars[(start +% k) % n];
+        k = k +% 1i64;
+        if (!v.assignable) { continue; }
+        int32:t = v.ty;
+        int64:how = raw below(@g.rng, 10i64);
+        drop say_var(g, v);
+        if (v.len > 0i32) { drop say_index(g, v.len, 2i64); }
+        if (raw is_mat(t)) {
+            if (how < 5i64) { drop say_index(g, raw cols_of(t), 2i64); t = raw vt(S_F32, raw lanes_of(t)); if (how < 2i64) { drop say_index(g, raw lanes_of(t), 2i64); t = raw vt(S_F32, 1i32); } }
+        } else if ((raw lanes_of(t)) > 1i32) {
+            int32:of = raw lanes_of(t);
+            if (how < 3i64)      { drop say(g, "."); drop say_letter(g, false, raw below(@g.rng, of => int64)); t = raw vt(raw scalar_of(t), 1i32); }
+            else if (how < 5i64) { drop say_index(g, of, 2i64); t = raw vt(raw scalar_of(t), 1i32); }
+        } else if ((how < 3i64) && (((raw scalar_of(t)) == S_I32) || ((raw scalar_of(t)) == S_U32))) {
+            drop say(g, is (how == 0i64) : "--;\n" : "++;\n");
+            pass NIL;
+        }
+        drop say_assign(g, t);
+        pass NIL;
+    }
+    drop write_declaration(g);
+    pass NIL;
+};
+
+// Room for a loop of `n` trips here; takes it.
+func:take_trips = bool(ShaderGen->:g, int64:n) never fails {
+    if ((g.trips +% (g.times *% n)) > 900i64) { pass false; }
+    g.trips = g.trips +% (g.times *% n);
+    pass true;
+};
+
+func:loop_body = NIL(ShaderGen->:g, int64:trips, int64:n, int64:depth) never fails {
+    int64:times = g.times;
+    int64:state = g.loop_state;
+    drop add(g, TaskKind.SetTimes, times *% trips, 0i64, 0i64);
+    drop add(g, TaskKind.SetLoop, IN_LOOP, 0i64, 0i64);
+    drop block(g, n, depth);
+    drop add(g, TaskKind.SetTimes, times, 0i64, 0i64);
+    drop add(g, TaskKind.SetLoop, state, 0i64, 0i64);
+    pass NIL;
+};
+
+func:write_loop = NIL(ShaderGen->:g, int64:depth) never fails {
+    int64:trips = 1i64 +% (raw below(@g.rng, 4i64));
+    if (!(raw take_trips(g, trips))) { drop write_declaration(g); pass NIL; }
+    int64:n = 1i64 +% (raw below(@g.rng, 3i64));
+    int64:k = raw below(@g.rng, 6i64);
+    int32:flag = raw vt(S_BOOL, 1i32);
+    if (k < 3i64) {
+        int32:id = raw new_id(g);
+        bool:unsigned = raw chance(@g.rng, 30i64);
+        string:u = is (unsigned) : "u" : "";
+        int64:first = raw below(@g.rng, 3i64);
+        int64:by = 1i64 +% (raw below(@g.rng, 2i64));
+        drop add(g, TaskKind.OpenScope, 0i64, 0i64, 0i64);
+        drop say(g, "for (var v"); drop say_num(g, id => int64); drop say(g, is (unsigned) : ": u32 = " : " = ");
+        bool:down = (k == 2i64);
+        int64:last = first +% (trips *% by);
+        drop say_num(g, is (down) : last : first); drop say(g, u);
+        drop say(g, "; v"); drop say_num(g, id => int64);
+        drop say(g, is (down) : " > " : (is (k == 0i64) : " < " : " != "));
+        drop say_num(g, is (down) : first : last); drop say(g, u);
+        drop say(g, "; v"); drop say_num(g, id => int64);
+        if (by == 1i64) { drop say(g, is (down) : "--" : "++"); }
+        else { drop say(g, is (down) : " -= 2" : " += 2"); drop say(g, u); }
+        drop say(g, ") ");
+        drop declare(g, id, raw vt(is (unsigned) : S_U32 : S_I32, 1i32), 0i32, false);
+        drop loop_body(g, trips, n, depth -% 1i64);
+        drop add(g, TaskKind.CloseScope, 0i64, 0i64, 0i64);
+        drop say(g, "\n");
+        pass NIL;
+    }
+    drop say(g, "@max_trips("); drop say_num(g, trips);
+    if (k < 5i64) {
+        drop say(g, ") while (");
+        drop expr(g, flag, 2i64);
+        drop say(g, ") ");
+        drop loop_body(g, trips, n, depth -% 1i64);
+        drop say(g, "\n");
+        pass NIL;
+    }
+    int64:times = g.times;
+    int64:state = g.loop_state;
+    drop say(g, ") loop {\n");
+    bool:flat = raw chance(@g.rng, 50i64);
+    if (flat) {
+        drop add(g, TaskKind.SetTimes, times *% trips, 0i64, 0i64);
+        drop add(g, TaskKind.SetLoop, NO_CONTINUE, 0i64, 0i64);
+        drop add(g, TaskKind.OpenScope, 0i64, 0i64, 0i64);
+        drop add(g, TaskKind.Stmts, n, depth -% 1i64, 0i64);
+    } else { drop loop_body(g, trips, n, depth -% 1i64); }
+    drop say(g, "\nif (");
+    drop expr(g, flag, 2i64);
+    drop say(g, ") { break; }\ncontinuing ");
+    bool:tail = raw chance(@g.rng, 60i64);
+    drop say(g, "{\n");
+    drop add(g, TaskKind.SetTimes, times *% trips, 0i64, 0i64);
+    drop add(g, TaskKind.SetLoop, IN_CONTINUING, 0i64, 0i64);
+    drop add(g, TaskKind.OpenScope, 0i64, 0i64, 0i64);
+    drop add(g, TaskKind.Stmts, 1i64, 0i64, 0i64);
+    if (tail) { drop say(g, "break if ("); drop expr(g, flag, 1i64); drop say(g, ");\n"); }
+    drop add(g, TaskKind.CloseScope, 0i64, 0i64, 0i64);
+    if (flat) { drop add(g, TaskKind.CloseScope, 0i64, 0i64, 0i64); }
+    drop add(g, TaskKind.SetTimes, times, 0i64, 0i64);
+    drop add(g, TaskKind.SetLoop, state, 0i64, 0i64);
+    drop say(g, "}\n}\n");
+    pass NIL;
+};
+
+func:write_switch = NIL(ShaderGen->:g, int64:depth) never fails {
+    bool:unsigned = raw chance(@g.rng, 40i64);
+    drop say(g, "switch (");
+    drop expr(g, raw vt(is (unsigned) : S_U32 : S_I32, 1i32), 2i64);
+    drop say(g, ") {\n");
+    int64:state = g.loop_state;
+    if (state == NO_LOOP) { drop add(g, TaskKind.SetLoop, IN_SWITCH, 0i64, 0i64); }
+    int64:cases = 1i64 +% (raw below(@g.rng, 3i64));
+    int64:default_at = raw below(@g.rng, cases +% 1i64);
+    int64:value = raw below(@g.rng, 3i64);
+    int64:k = 0i64;
+    while (k <= cases) decreases (cases +% 1i64 - k) {
+        if (k == default_at) { drop say(g, "default: "); }
+        else {
+            bool:two = raw chance(@g.rng, 30i64);
+            drop say(g, "case "); drop say_num(g, value); drop say(g, is (unsigned) : "u" : "");
+            if (two) { value = value +% 1i64; drop say(g, ", "); drop say_num(g, value); drop say(g, is (unsigned) : "u" : ""); }
+            value = value +% 1i64 +% (raw below(@g.rng, 3i64));
+            drop say(g, ": ");
+        }
+        drop block(g, raw below(@g.rng, 3i64), depth -% 1i64);
+        drop say(g, "\n");
+        k = k +% 1i64;
+    }
+    drop add(g, TaskKind.SetLoop, state, 0i64, 0i64);
+    drop say(g, "}\n");
+    pass NIL;
+};
+
+func:write_if = NIL(ShaderGen->:g, int64:depth) never fails {
+    int32:flag = raw vt(S_BOOL, 1i32);
+    int64:arms = 1i64 +% (raw below(@g.rng, 3i64));
+    int64:k = 0i64;
+    while (k < arms) decreases (arms - k) {
+        if (k > 0i64) { drop say(g, " else "); }
+        if ((k == 0i64) || (k < (arms -% 1i64))) { drop say(g, "if ("); drop expr(g, flag, 2i64); drop say(g, ") "); }
+        drop block(g, 1i64 +% (raw below(@g.rng, 3i64)), depth -% 1i64);
+        k = k +% 1i64;
+    }
+    drop say(g, "\n");
+    pass NIL;
+};
+
+// `if (c) { ... break; }` and the like.
+func:write_exit = bool(ShaderGen->:g) never fails {
+    int64:k = raw below(@g.rng, 4i64);
+    if (g.loop_state == IN_CONTINUING) { pass false; }
+    int32:flag = raw vt(S_BOOL, 1i32);
+    bool:jump = is (g.loop_state == IN_LOOP) : (k < 2i64) : ((g.loop_state != NO_LOOP) && (k == 0i64));
+    if (jump) {
+        drop say(g, "if ("); drop expr(g, flag, 2i64); drop say(g, ") ");
+        drop block_ending(g, is (k == 0i64) : "break;" : "continue;");
+        pass true;
+    }
+    if (g.is_entry && (g.opt.stage == GenStage.Fragment) && (k == 2i64)) {
+        drop say(g, "if ("); drop expr(g, flag, 2i64); drop say(g, ") ");
+        drop block_ending(g, "discard;");
+        pass true;
+    }
+    if (g.ret >= 0i32) {
+        drop say(g, "if ("); drop expr(g, flag, 2i64); drop say(g, ") { return "); drop expr(g, g.ret, 2i64); drop say(g, "; }\n");
+        pass true;
+    }
+    pass false;
+};
+
+func:write_resource = NIL(ShaderGen->:g) never fails {
+    int64:k = raw below(@g.rng, 6i64);
+    if (g.opt.stage == GenStage.Compute) {
+        int32:id = raw new_id(g);
+        if (k == 0i64) { drop say(g, "_ = atomicMax(&at.total, "); drop expr(g, raw vt(S_U32, 1i32), 2i64); drop say(g, ");\n"); pass NIL; }
+        if (k == 1i64) { drop say(g, "atomicStore(&at.bins"); drop say_index(g, 4i32, 2i64); drop say(g, ", "); drop expr(g, raw vt(S_I32, 1i32), 2i64); drop say(g, ");\n"); pass NIL; }
+        drop say(g, "let v"); drop say_num(g, id => int64);
+        if (k == 2i64)      { drop say(g, " = atomicAdd(&at.bins"); drop say_index(g, 4i32, 2i64); drop say(g, ", "); drop expr(g, raw vt(S_I32, 1i32), 1i64); drop say(g, ");\n"); drop declare(g, id, raw vt(S_I32, 1i32), 0i32, false); }
+        else if (k == 3i64) { drop say(g, " = atomicLoad(&at.total);\n"); drop declare(g, id, raw vt(S_U32, 1i32), 0i32, false); }
+        else if (k == 4i64) { drop say(g, " = arrayLength(&sb.more);\n"); drop declare(g, id, raw vt(S_U32, 1i32), 0i32, false); }
+        else                { drop say(g, " = sb.more"); drop say_index(g, 9i32, 2i64); drop say(g, ";\n"); drop declare(g, id, raw vt(S_F32, 3i32), 0i32, false); }
+        pass NIL;
+    }
+    if (g.opt.stage == GenStage.Fragment) {
+        int32:id = raw new_id(g);
+        drop say(g, "let v"); drop say_num(g, id => int64); drop say(g, " = ");
+        if (k < 3i64) { drop say(g, "textureLoad(tex, "); drop expr(g, raw vt(S_I32, 2i32), 1i64); drop say(g, ", "); drop expr(g, raw vt(S_I32, 1i32), 1i64); }
+        else          { drop say(g, "textureSampleLevel(tex, smp, "); drop expr(g, raw vt(S_F32, 2i32), 1i64); drop say(g, ", "); drop expr(g, raw vt(S_F32, 1i32), 1i64); }
+        drop say(g, ");\n");
+        drop declare(g, id, raw vt(S_F32, 4i32), 0i32, false);
+        pass NIL;
+    }
+    drop write_declaration(g);
+    pass NIL;
+};
+
+func:write_stmt = NIL(ShaderGen->:g, int64:depth) never fails {
+    g.left = g.left -% 1i64;
+    if (g.left <= 0i64) { pass NIL; }
+    int64:k = raw below(@g.rng, 20i64);
+    if (k < 6i64)                         { drop write_declaration(g); pass NIL; }
+    if (k < 12i64)                        { drop write_assignment(g); pass NIL; }
+    if ((k < 14i64) && (depth > 0i64))    { drop write_if(g, depth); pass NIL; }
+    if ((k < 16i64) && (depth > 0i64))    { drop write_loop(g, depth); pass NIL; }
+    if ((k == 16i64) && (depth > 0i64))   { drop write_switch(g, depth); pass NIL; }
+    if (k == 17i64)                       { if (raw write_exit(g)) { pass NIL; } }
+    if ((k == 18i64) && g.is_entry && (!g.opt.whole_numbers) && (g.loop_state != IN_CONTINUING)) { drop write_resource(g); pass NIL; }
+    int32:t = raw some_type(g);
+    drop say(g, "_ = "); drop expr(g, t, 2i64); drop say(g, ";\n");
+    pass NIL;
+};
+
+// Works through the tasks until none is left.
+func:run = NIL(ShaderGen->:g) never fails {
+    int64:fuel = 4000000i64;
+    drop flush(g);
+    while ((g.tasks.count > 0i64) && (fuel > 0i64)) decreases fuel {
+        fuel = fuel -% 1i64;
+        Task:t = raw list_pop(@g.tasks);
+        pick (t.kind) {
+            (TaskKind.Text) {
+                uint64:word = t.a =>! uint64;
+                int64:n = 8i64;
+                while ((word != 0u64) && (n > 0i64)) decreases n {
+                    drop list_push(@g.out, (word & 255u64) =>! uint8);
+                    word = word >> 8u64;
+                    n = n -% 1i64;
+                }
+            },
+            (TaskKind.Expr)  { drop write_expr(g, t.a =>! int32, t.b); },
+            (TaskKind.Stmt)  { drop write_stmt(g, t.b); },
+            (TaskKind.Stmts) {
+                int64:k = 0i64;
+                while (k < t.a) decreases (t.a - k) { drop add(g, TaskKind.Stmt, 0i64, t.b, 0i64); k = k +% 1i64; }
+                drop add(g, TaskKind.Check, 0i64, 0i64, 0i64);
+            },
+            (TaskKind.Check) { drop write_check(g); },
+            (TaskKind.Declare) {
+                drop list_push(@g.vars, GVar{
+                    kind: NameKind.Local, id: t.a =>! int32, ty: t.b =>! int32, len: (t.c / 2i64) =>! int32, assignable: ((t.c & 1i64) != 0i64)
+                });
+            },
+            (TaskKind.OpenScope)  { drop list_push(@g.scopes, g.vars.count); },
+            (TaskKind.CloseScope) {
+                int64:keep = raw list_pop(@g.scopes);
+                while (g.vars.count > keep) decreases (g.vars.count - keep) { discard(raw list_pop(@g.vars)); }
+            },
+            (TaskKind.SetTimes) { g.times = t.a; },
+            (TaskKind.SetLoop)  { g.loop_state = t.a; }
+        }
+        drop flush(g);
+    }
+    pass NIL;
+};
+
+func:flush = NIL(ShaderGen->:g) never fails {
+    while (g.pend.count > 0i64) decreases g.pend.count {
+        Task:t = raw list_pop(@g.pend);
+        drop list_push(@g.tasks, t);
+    }
+    pass NIL;
+};
+
+// --- Programs --------------------------------------------------------------
+
+func:add_var = NIL(ShaderGen->:g, NameKind:kind, int32:id, int32:ty, int32:len, bool:assignable) never fails {
+    drop list_push(@g.vars, GVar{ kind: kind, id: id, ty: ty, len: len, assignable: assignable });
+    pass NIL;
+};
+
+func:say_seq_name = NIL(ShaderGen->:g, string:head) never fails {
+    drop say(g, head);
+    drop say_num(g, g.opt.seq => int64);
+    pass NIL;
+};
+
+// `head` struct with random members, which become variables `kind`.
+func:write_struct = NIL(ShaderGen->:g, string:head, NameKind:kind, int64:members, bool:ranges) never fails {
+    drop say(g, "struct "); drop say_seq_name(g, head); drop say(g, " {\n");
+    int64:k = 0i64;
+    while (k < members) decreases (members - k) {
+        int32:id = raw new_id(g);
+        int32:t = raw some_host_type(g);
+        int32:len = is (raw chance(@g.rng, 25i64)) : (1i32 +% ((raw below(@g.rng, 4i64)) =>! int32)) : 0i32;
+        bool:ranged = ranges && (raw chance(@g.rng, 40i64)) && (!(raw is_mat(t)));
+        if (ranged) { drop say(g, "@range(0.0, "); drop say_num(g, 1i64 +% (raw below(@g.rng, 200i64))); drop say(g, ".0) "); }
+        drop say(g, is (kind == NameKind.Storage) : "d" : "m"); drop say_num(g, id => int64); drop say(g, ": ");
+        if (len > 0i32) { drop say(g, "array<"); }
+        drop say_type(g, t);
+        if (len > 0i32) { drop say(g, ", "); drop say_num(g, len => int64); drop say(g, ">"); }
+        drop say(g, ",\n");
+        drop add_var(g, kind, id, t, len, kind == NameKind.Storage);
+        k = k +% 1i64;
+    }
+    if (kind == NameKind.Storage) { drop say(g, "more: array<vec3<f32>>,\n"); }
+    drop say(g, "};\n");
+    pass NIL;
+};
+
+func:start_function = NIL(ShaderGen->:g, int32:ret, bool:is_entry) never fails {
+    g.trips = 0i64;
+    g.times = 1i64;
+    g.loop_state = 0i64;
+    g.ret = ret;
+    g.is_entry = is_entry;
+    drop add(g, TaskKind.OpenScope, 0i64, 0i64, 0i64);
+    pass NIL;
+};
+
+func:write_helper = NIL(ShaderGen->:g, int64:number) never fails {
+    int64:keep = g.vars.count;
+    GFunc:f = GFunc{ ret: raw some_type(g), params: [T_NONE, T_NONE, T_NONE], n_params: (raw below(@g.rng, 4i64)) =>! int32, trips: 0i64 };
+    drop say(g, "fn "); drop say_seq_name(g, "h"); drop say(g, "_"); drop say_num(g, number); drop say(g, "(");
+    int64:p = 0i64;
+    while (p < (f.n_params => int64)) decreases ((f.n_params => int64) - p) {
+        int32:t = raw some_type(g);
+        int32:id = raw new_id(g);
+        f.params[p] = t;
+        if (p > 0i64) { drop say(g, ", "); }
+        drop say(g, "p"); drop say_num(g, id => int64); drop say(g, ": "); drop say_type(g, t);
+        drop add_var(g, NameKind.Param, id, t, 0i32, false);
+        p = p +% 1i64;
+    }
+    drop say(g, ") -> "); drop say_type(g, f.ret); drop say(g, " {\n");
+    drop start_function(g, f.ret, false);
+    drop add(g, TaskKind.Stmts, 1i64 +% (raw below(@g.rng, 4i64)), 2i64, 0i64);
+    drop say(g, "return "); drop expr(g, f.ret, 2i64); drop say(g, ";\n}\n");
+    drop add(g, TaskKind.CloseScope, 0i64, 0i64, 0i64);
+    drop run(g);
+    while (g.vars.count > keep) decreases (g.vars.count - keep) { discard(raw list_pop(@g.vars)); }
+    f.trips = g.trips;
+    drop list_push(@g.funcs, f);
+    pass NIL;
+};
+
+func:input = NIL(ShaderGen->:g, int32:id, int32:ty) never fails {
+    drop add_var(g, NameKind.Input, id, ty, 0i32, false);
+    pass NIL;
+};
+
+func:write_entry = NIL(ShaderGen->:g, bool:has_params) never fails {
+    int64:n = 3i64 +% (raw below(@g.rng, 6i64));
+    int32:colour = raw vt(S_F32, 4i32);
+    if (g.opt.stage == GenStage.Gui) {
+        drop say(g, "@gui_fragment\nfn "); drop say_seq_name(g, "g"); drop say(g, "(in_uv: vec2<f32>, rect_px: vec2<f32>, time_s: f32");
+        if (has_params) { drop say(g, ", params: "); drop say_seq_name(g, "P"); }
+        drop say(g, ") -> vec4<f32> {\n");
+        drop start_function(g, is (g.opt.whole_numbers) : T_NONE : colour, true);
+        if (g.opt.whole_numbers) {
+            g.pixel = raw new_id(g);
+            drop say(g, "let v"); drop say_num(g, g.pixel => int64); drop say(g, " = vec2<i32>(floor(in_uv * rect_px));\nvar sum = 2166136261u;\n");
+            drop declare(g, g.pixel, raw vt(S_I32, 2i32), 0i32, false);
+        } else {
+            drop input(g, 0i32, raw vt(S_F32, 2i32));
+            drop input(g, 1i32, raw vt(S_F32, 2i32));
+            drop input(g, 2i32, raw vt(S_F32, 1i32));
+        }
+        drop add(g, TaskKind.Stmts, n, 3i64, 0i64);
+        if (g.opt.whole_numbers) {
+            drop say(g, "return vec4<f32>(vec4<u32>(sum, sum >> 8u, sum >> 16u, "); drop expr(g, raw vt(S_U32, 1i32), 3i64); drop say(g, ") & vec4<u32>(255u)) / 255.0;\n}\n");
+        } else {
+            drop say(g, "return "); drop expr(g, colour, 3i64); drop say(g, ";\n}\n");
+        }
+    } else if (g.opt.stage == GenStage.Fragment) {
+        drop say(g, "@fragment\nfn "); drop say_seq_name(g, "f");
+        drop say(g, "(@location(0) uv: vec2<f32>, @location(1) tint: vec4<f32>, @location(2) @interpolate(flat) part: u32, @builtin(front_facing) facing: bool, @builtin(position) at_px: vec4<f32>) -> @location(0) vec4<f32> {\n");
+        drop start_function(g, colour, true);
+        drop input(g, 3i32, raw vt(S_F32, 2i32));
+        drop input(g, 4i32, colour);
+        drop input(g, 5i32, raw vt(S_U32, 1i32));
+        drop input(g, 10i32, colour);
+        drop input(g, 11i32, raw vt(S_BOOL, 1i32));
+        int32:a = raw new_id(g);
+        int32:b = raw new_id(g);
+        drop say(g, "let v"); drop say_num(g, a => int64); drop say(g, " = textureSample(tex, smp, uv);\n");
+        drop declare(g, a, colour, 0i32, false);
+        drop say(g, "let v"); drop say_num(g, b => int64); drop say(g, " = fwidth(uv) + dpdx(tint.xy) - dpdyFine(uv);\n");
+        drop declare(g, b, raw vt(S_F32, 2i32), 0i32, false);
+        drop add(g, TaskKind.Stmts, n, 3i64, 0i64);
+        drop say(g, "return "); drop expr(g, colour, 3i64); drop say(g, ";\n}\n");
+    } else if (g.opt.stage == GenStage.Vertex) {
+        drop say(g, "struct "); drop say_seq_name(g, "Out"); drop say(g, " { @builtin(position) at: vec4<f32>, @location(0) uv: vec2<f32>, @location(1) @interpolate(flat) part: u32, };\n@vertex\nfn ");
+        drop say_seq_name(g, "vs"); drop say(g, "(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32, @location(0) uv: vec2<f32>) -> "); drop say_seq_name(g, "Out"); drop say(g, " {\n");
+        drop start_function(g, T_NONE, true);
+        drop input(g, 6i32, raw vt(S_U32, 1i32));
+        drop input(g, 7i32, raw vt(S_U32, 1i32));
+        drop input(g, 3i32, raw vt(S_F32, 2i32));
+        drop add(g, TaskKind.Stmts, n, 3i64, 0i64);
+        drop say(g, "var res: "); drop say_seq_name(g, "Out"); drop say(g, ";\nres.at = "); drop expr(g, colour, 3i64);
+        drop say(g, ";\nres.uv = "); drop expr(g, raw vt(S_F32, 2i32), 2i64);
+        drop say(g, ";\nres.part = "); drop expr(g, raw vt(S_U32, 1i32), 2i64); drop say(g, ";\nreturn res;\n}\n");
+    } else {
+        drop say(g, "@compute @workgroup_size(8, 4)\nfn "); drop say_seq_name(g, "cs"); drop say(g, "(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {\n");
+        drop start_function(g, T_NONE, true);
+        drop input(g, 8i32, raw vt(S_U32, 3i32));
+        drop input(g, 9i32, raw vt(S_U32, 1i32));
+        drop add(g, TaskKind.Stmts, (n / 2i64) +% 1i64, 3i64, 0i64);
+        drop say(g, "workgroupBarrier();\n");
+        drop add(g, TaskKind.Stmts, (n / 2i64) +% 1i64, 3i64, 0i64);
+        drop say(g, "}\n");
+    }
+    drop add(g, TaskKind.CloseScope, 0i64, 0i64, 0i64);
+    drop run(g);
+    pass NIL;
+};
+
+// The program for `seed` and `opt`.
+pub func:generate_shader = string(int64:seed, GenOptions:opt) never fails {
+    ShaderGen:g = ShaderGen{
+        rng: raw rng_new(seed), opt: opt, out: raw list_init::<uint8>(4096i64), tasks: raw list_init::<Task>(256i64), pend: raw list_init::<Task>(64i64),
+        vars: raw list_init::<GVar>(32i64), scopes: raw list_init::<int64>(16i64), funcs: raw list_init::<GFunc>(8i64),
+        next_id: 0i32, left: opt.size, trips: 0i64, times: 1i64, loop_state: 0i64, ret: T_NONE, is_entry: false, pixel: 0i32
+    };
+    int64:constants = raw below(@g.rng, 3i64);
+    while (constants > 0i64) decreases constants {
+        constants = constants -% 1i64;
+        int32:id = raw new_id(@g);
+        int32:s = raw some_scalar(@g);
+        drop say(@g, "const "); drop say_seq_name(@g, "C"); drop say(@g, "_"); drop say_num(@g, id => int64); drop say(@g, ": ");
+        drop say(@g, raw scalar_name(s)); drop say(@g, " = "); drop say_literal(@g, s); drop say(@g, ";\n");
+        drop add_var(@g, NameKind.Constant, id, raw vt(s, 1i32), 0i32, false);
+    }
+    // Helpers see the constants only; what is bound to the entry point comes after them.
+    int64:helpers = raw below(@g.rng, 4i64);
+    int64:h = 0i64;
+    while (h < helpers) decreases (helpers - h) {
+        drop write_helper(@g, h);
+        h = h +% 1i64;
+    }
+    g.left = opt.size;
+    bool:has_params = raw chance(@g.rng, 80i64);
+    pick (opt.stage) {
+        (GenStage.Gui) { if (has_params) { drop write_struct(@g, "P", NameKind.Member, 1i64 +% (raw below(@g.rng, 6i64)), true); } },
+        (GenStage.Fragment) {
+            drop write_struct(@g, "U", NameKind.Uniform, 1i64 +% (raw below(@g.rng, 5i64)), false);
+            drop say(@g, "@group(0) @binding(0) var<uniform> ub: "); drop say_seq_name(@g, "U");
+            drop say(@g, ";\n@group(0) @binding(1) var tex: texture_2d<f32>;\n@group(0) @binding(2) var smp: sampler;\n");
+        },
+        (GenStage.Vertex) {
+            bool:pushed = raw chance(@g.rng, 60i64);
+            // Push constants hold 256 bytes: one member of any type fits.
+            drop write_struct(@g, "U", NameKind.Uniform, is (pushed) : 1i64 : (1i64 +% (raw below(@g.rng, 5i64))), false);
+            drop say(@g, is (pushed) : "@push_constant var ub: " : "@group(0) @binding(0) var<uniform> ub: "); drop say_seq_name(@g, "U"); drop say(@g, ";\n");
+        },
+        (GenStage.Compute) {
+            drop write_struct(@g, "S", NameKind.Storage, 1i64 +% (raw below(@g.rng, 5i64)), false);
+            drop say(@g, "@group(1) @binding(3) var<storage, read_write> sb: "); drop say_seq_name(@g, "S");
+            drop say(@g, ";\nstruct At { total: atomic<u32>, bins: array<atomic<i32>, 4>, };\n@group(0) @binding(0) var<storage, read_write> at: At;\n");
+            int32:id = raw new_id(@g);
+            int32:t = raw some_type(@g);
+            drop say(@g, "var<workgroup> wg"); drop say_num(@g, id => int64); drop say(@g, ": array<"); drop say_type(@g, t); drop say(@g, ", 4>;\n");
+            drop add_var(@g, NameKind.Shared, id, t, 4i32, true);
+        }
+    }
+    drop write_entry(@g, has_params);
+    fixed uint8[]:b = g.out[0i64...g.out.count];
+    pass string_concat(string_from_bytes(b.ptr, b.len), "");
+};

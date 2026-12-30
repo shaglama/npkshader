@@ -249,6 +249,20 @@ func:test_pass_s2_loops_and_guard_injection = int32() {
 
 // --- Test 3: Stage Loop Caps & Inter-Procedural `max_total_trips` Budget ---
 
+// The parameters every `@gui_fragment` function has.
+func:add_gui_inputs = NIL(NpkShaderIR->:ir, IrFuncId:f, ShaderLimits:lim) {
+    fixed ShaderTypeId[3]:TYPES = [TY_VEC2_F32, TY_VEC2_F32, TY_F32];
+    int64:k = 0i64;
+    while (k < 3i64) decreases (3i64 - k) {
+        discard(relay ir_func_add_param(ir, f, IrParam{
+            name_idx: 0i32, ty: TYPES[k], has_location: false, location: 0i32, builtin: BuiltinKind.None, interp: InterpMode.Perspective,
+            has_blend_src: false, blend_src: 0i32, span: NO_SPAN
+        }, lim));
+        k = k +% 1i64;
+    }
+    pass NIL;
+};
+
 func:test_total_trips_budgets = int32() {
     ShaderLimits:lim = SHADER_DEFAULT_LIMITS;
 
@@ -271,6 +285,7 @@ func:test_total_trips_budgets = int32() {
 
         int32:enm = raw ir_intern_name(@ir, "ui_frag");
         IrFuncId:fe = relay ir_add_func(@ir, enm, TY_VEC4_F32, NO_SPAN, lim);
+        relay add_gui_inputs(@ir, fe, lim);
         IrBlockId:ee = relay ir_func_add_block(@ir, fe, lim);
         IrBlockId:eh = relay ir_func_add_block(@ir, fe, lim);
         IrBlockId:eb = relay ir_func_add_block(@ir, fe, lim);
@@ -384,6 +399,30 @@ func:run_uniformity_case = bool(BuiltinFunc:bf, int32:mode, ShaderLimits:lim) {
     IrInstId:uni_cond = relay emit_bin(@ir, b_ent, BinaryOp.Gt, TY_BOOL, p1x, cu0, lim);
     IrInstId:farg = relay emit_cf32(@ir, b_ent, 1065353216u32, lim); // 1.0f
 
+    // `textureSample(tex, smp, vec2<f32>(1.0))`
+    IrInstId[3]:sample_args = [NO_IR_INST, NO_IR_INST, NO_IR_INST];
+    if (bf == BuiltinFunc.TextureSample) {
+        fixed ShaderTypeId[2]:HANDLES = [
+            relay type_intern_texture_2d(@ir.types, TextureSampleKind.SampleF32, lim), relay type_intern_sampler(@ir.types, lim)
+        ];
+        int64:hk = 0i64;
+        while (hk < 2i64) decreases (2i64 - hk) {
+            IrGlobalId:hg = relay ir_add_global(@ir, IrGlobal{
+                name_idx: fn_nm, space: AddressSpace.ResourceHandle, ty: HANDLES[hk], has_binding: true, group: 0u32, binding: hk =>! uint32,
+                is_push_constant: false, span: NO_SPAN
+            }, lim);
+            IrInst:hl = raw ir_blank_inst(IrOp.GlobalLoad, HANDLES[hk], NO_SPAN); hl.imm_i32 = hg.id;
+            IrInstId:hv = relay ir_block_append_inst(@ir, b_ent, hl, lim);
+            sample_args[hk] = hv;
+            hk = hk +% 1i64;
+        }
+        IrInstId[1]:splat = [farg];
+        IrInst:uv_i = raw ir_blank_inst(IrOp.Construct, TY_VEC2_F32, NO_SPAN);
+        uv_i.extra_start = relay ir_append_args(@ir, splat[0i64...1i64], lim); uv_i.extra_count = 1i32;
+        IrInstId:uv_v = relay ir_block_append_inst(@ir, b_ent, uv_i, lim);
+        sample_args[2i64] = uv_v;
+    }
+
     IrBlockId:op_blk = NO_IR_BLOCK;
     if ((mode == 0i32) || (mode == 1i32) || (mode == 2i32) || (mode == 3i32)) {
         IrBlockId:bt = relay ir_func_add_block(@ir, fid, lim);
@@ -426,6 +465,10 @@ func:run_uniformity_case = bool(BuiltinFunc:bf, int32:mode, ShaderLimits:lim) {
 
     if (is_barrier) {
         discard(relay emit_builtin_0(@ir, op_blk, bf, TY_VOID, lim));
+    } else if (bf == BuiltinFunc.TextureSample) {
+        IrInst:ts = raw ir_blank_inst(IrOp.BuiltinCall, TY_VEC4_F32, NO_SPAN);
+        ts.builtin_fn = bf; ts.extra_start = relay ir_append_args(@ir, sample_args[0i64...3i64], lim); ts.extra_count = 3i32;
+        discard(relay ir_block_append_inst(@ir, op_blk, ts, lim));
     } else {
         discard(relay emit_builtin_1(@ir, op_blk, bf, TY_F32, farg, lim));
     }

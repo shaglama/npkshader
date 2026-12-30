@@ -425,6 +425,19 @@ func:selection_stop_mask = List<int32>(
                 if ((lcont >= 0i64) && (lcont < bn)) { sm[lcont] = 1i32; }
             }
         }
+        if ((lhb.term_kind == IrTermKind.TermSwitch) && (lb != hdr_rel)) {
+            // `break` inside a case leads to the merge block of the switch.
+            int64:smrg = (lhb.merge_blk.id => int64) -% b0;
+            bool:inside = false;
+            int64:k = 0i64;
+            while (k <= (lhb.case_count => int64)) decreases ((lhb.case_count => int64) +% 1i64 - k) {
+                IrBlockId:arm = is (k == 0i64) : lhb.target0 : ir.switch_cases[(lhb.case_start => int64) +% k -% 1i64].target;
+                List<int32>:areg = raw mark_region(ir, fi, (arm.id => int64) -% b0, smrg);
+                if ((hdr_rel >= 0i64) && (hdr_rel < bn) && (areg[hdr_rel] != 0i32)) { inside = true; }
+                k = k +% 1i64;
+            }
+            if (inside && (smrg >= 0i64) && (smrg < bn)) { sm[smrg] = 1i32; }
+        }
         lb = lb +% 1i64;
     }
     pass sm;
@@ -678,8 +691,16 @@ func:inject_loop_trip_guard = NIL(
     IrInstId:ge_id = relay ir_block_append_inst(ir, b_guard, ge_i, lim);
     relay ir_set_term_cond(ir, b_guard, ge_id, b_break, b_inc, b_inc, sp);
 
-    // 6. Populate `b_break`: `TermBranch(orig_merge)`.
+    // 6. Populate `b_break`: `TermBranch(orig_merge)`. Where the source leaves the loop by `return` only, nothing
+    //    came here before and the block says so; now the guard does, and reaching `unreachable` is undefined on a
+    //    GPU. The function then returns a zero value.
     relay ir_set_term_branch(ir, b_break, orig_merge, sp);
+    if (ir.blocks[orig_merge.id => int64].term_kind == IrTermKind.TermUnreachable) {
+        ShaderTypeId:rty = ir.funcs[ir.blocks[orig_merge.id => int64].parent_func.id => int64].ret_type;
+        IrInstId:zero = NO_IR_INST;
+        if (rty.id != TY_VOID.id) { zero = relay ir_block_append_inst(ir, orig_merge, raw ir_blank_inst(IrOp.ConstZero, rty, sp), lim); }
+        relay ir_set_term_return(ir, orig_merge, zero, sp);
+    }
 
     // 7. Populate `b_inc`: `_npk_trip = t + 1u; TermBranch(orig_body)`.
     IrInst:c1_i = raw ir_blank_inst(IrOp.ConstU32, TY_U32, sp);
@@ -1224,7 +1245,14 @@ pub func:verify_uniformity = UniformityReport(
                 } else if (blk.term_kind == IrTermKind.TermBranch) {
                     int64:t0 = blk.target0.id => int64;
                     int64:t0_rel = t0 -% b0;
-                    if (b_eff_nu && (t0_rel >= 0i64) && (t0_rel < bn)
+                    if ((cont_to_hdr[rb] >= 0i32) && ((cont_to_hdr[rb] => int64) == t0_rel)) {
+                        // The edge back to the loop header, as below for a latch with a condition: it says nothing
+                        // about how the loop was entered, so the code after the loop is not affected.
+                        if (b_eff_nu && (loop_iter_nu[t0] == 0i32)) {
+                            loop_iter_nu[t0] = 1i32;
+                            changed = true;
+                        }
+                    } else if (b_eff_nu && (t0_rel >= 0i64) && (t0_rel < bn)
                         && (is_merge_blk[t0_rel] == 0i32) && (cf_nu[t0] == 0i32)) {
                         cf_nu[t0] = 1i32;
                         changed = true;

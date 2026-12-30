@@ -1,0 +1,90 @@
+// Constructs whose meaning is easy to get wrong, each next to a plain way to say the same. Every pixel is white.
+struct Same { table: array<vec4<i32>, 3>, bias: vec4<f32>, };
+
+// `break` in a switch leaves the switch; in a loop within it, the loop; `continue` in a switch goes on with the loop.
+fn switch_in_loop(x: i32) -> i32 {
+    var sum = 0;
+    for (var i = 0; i < 6; i++) {
+        switch (x + i) % 5 {
+            case 0: { if i > 3 { break; } sum += 1; }
+            case 1: { sum += 10; if x > 7 { continue; } }
+            case 2, 3: {
+                for (var k = 0; k < 4; k++) { if k > (x & 3) { break; } sum += 100; }
+                break;
+            }
+            default: { }
+        }
+        sum += 1000;
+    }
+    return sum;
+}
+fn switch_in_loop_plain(x: i32) -> i32 {
+    var sum = 0;
+    for (var i = 0; i < 6; i++) {
+        let c = (x + i) % 5;
+        let skip = c == 1 && x > 7;
+        if c == 0 && i <= 3 { sum += 1; }
+        if c == 1 { sum += 10; }
+        if c == 2 || c == 3 { sum += 100 * ((x & 3) + 1); }
+        if !skip { sum += 1000; }
+    }
+    return sum;
+}
+
+// `break` in a switch that is in no loop.
+fn switch_alone(x: i32) -> i32 {
+    var r = x;
+    switch x & 3 { case 1: { if x > 8 { break; } r += 50; } case 2: { r = -r; break; } default: { r *= 2; } }
+    return r;
+}
+fn switch_alone_plain(x: i32) -> i32 {
+    let c = x & 3;
+    if c == 1 { return select(x + 50, x, x > 8); }
+    if c == 2 { return -x; }
+    return x * 2;
+}
+
+// `continuing` runs after every trip but the one that breaks, sees the names of the body, and ends with `break if`.
+fn with_continuing(n: i32) -> i32 {
+    var i = 0;
+    var sum = 0;
+    @max_trips(20) loop {
+        let twice = i * 2;
+        if (i & 1) == 1 { sum += 7; continue; }
+        if i > n { break; }
+        sum += twice;
+        continuing { i++; sum += twice & 3; break if i > 9; }
+    }
+    return sum * 100 + i;
+}
+fn with_continuing_plain(n: i32) -> i32 {
+    var sum = 0;
+    for (var i = 0; i < 10; i++) {
+        if (i & 1) == 1 { sum += 7; } else { if i > n { return sum * 100 + i; } sum += i * 2; }
+        sum += (i * 2) & 3;
+    }
+    return sum * 100 + 10;
+}
+
+// A loop left by `return` only; after `@max_trips` it gives zero.
+fn only_return(n: i32) -> i32 {
+    var i = 0;
+    @max_trips(6) loop { if i * i > n { return i; } i++; }
+}
+fn only_return_plain(n: i32) -> i32 {
+    for (var i = 0; i < 6; i++) { if i * i > n { return i; } }
+    return 0;
+}
+
+@gui_fragment
+fn same_meaning(in_uv: vec2<f32>, rect_px: vec2<f32>, time_s: f32, params: Same) -> vec4<f32> {
+    let p = vec2<i32>(floor(in_uv * rect_px));
+    let a = switch_in_loop(p.x) == switch_in_loop_plain(p.x) && switch_alone(p.x) == switch_alone_plain(p.x);
+    let b = with_continuing(p.y - 4) == with_continuing_plain(p.y - 4) && only_return(p.x) == only_return_plain(p.x);
+    // Comparisons of comparisons, and access after a swizzle, on the parameters as on a copy.
+    let row = p.y % 3;
+    let copy = params.table[row];
+    let c = ((p.x < 9) == (p.y < 9)) == ((p.x < 9 && p.y < 9) || (p.x >= 9 && p.y >= 9));
+    let d = params.table[row].wzy.xy.y == copy.z && params.table[row].zw[p.x & 1] == copy[2 + (p.x & 1)] && params.bias.xxzw.zy.x == params.bias.z;
+    return vec4<f32>(select(vec3<f32>(0.0), vec3<f32>(1.0), vec3<bool>(a, b, c && d)), 1.0);
+}

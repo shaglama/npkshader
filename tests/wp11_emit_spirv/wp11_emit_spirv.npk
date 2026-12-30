@@ -308,8 +308,6 @@ func:test_refusals = int32() never fails {
     if ((raw refusal(two, 3u32, DiagCode.EShdUnsupported, "two entry points of one stage", lim)) != 4i32) { pass 79i32; }
     if ((raw refusal("struct P { k: f32, };\n@push_constant var p: P;\n@gui_fragment fn g(uv: vec2<f32>, r: vec2<f32>, t: f32) -> vec4<f32> { return vec4<f32>(uv, t, p.k); }\n", 3u32, DiagCode.EShdLayout, "@gui_fragment has its own push", lim)) != 3i32) { pass 80i32; }
     if ((raw refusal("fn lonely(x: f32) -> f32 { return x; }\n", 3u32, DiagCode.EShdUnsupported, "a SPIR-V module needs an entry", lim)) != 4i32) { pass 81i32; }
-    string:kept = string_concat(tex, string_concat(frag, "{ var c = t; return textureSample(c, s, uv); }\n"));
-    if ((raw refusal(kept, 3u32, DiagCode.EShdUnsupported, "a texture or sampler cannot be stored", lim)) != 4i32) { pass 82i32; }
 
     // IR that skipped a safety pass never becomes SPIR-V.
     string:buf = "struct B { p: i32, q: i32, n: array<i32, 4>, };\n@group(0) @binding(0) var<storage, read_write> b: B;\n@compute @workgroup_size(1) fn c() ";

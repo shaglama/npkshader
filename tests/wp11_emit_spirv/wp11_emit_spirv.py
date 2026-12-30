@@ -172,8 +172,9 @@ FAULTS = [
 ]
 
 
-def build_o0(program: Path, out: Path) -> Path:
-    """The -O0 half of scripts/build.sh without the proof obligations, which a planted fault does not need."""
+def build_o0(program: Path, out: Path, optimized: bool = False) -> Path:
+    """What scripts/build.sh does without the proof obligations, which a planted fault does not need: OUT/m, and with
+    `optimized` OUT/m.O2 as well."""
     with (ROOT / "nitpick.toml").open("rb") as f:
         chain = tomllib.load(f)["toolchain"]
     env = {**os.environ, "PATH": f"{os.environ.get('LLVM_BIN', '/usr/lib/llvm-20/bin')}:{os.environ['PATH']}:{Path.home()}/.local/bin"}
@@ -184,8 +185,13 @@ def build_o0(program: Path, out: Path) -> Path:
         runtime = Path(npkc).with_name("npkrt.o")
     out.mkdir()
     ll, obj, exe = out / "m.ll", out / "m.o", out / "m"
-    for cmd in ([npkc, "--extra-picky=no-wildx", program, "-o", ll],
-                ["llc", *chain["llc-flags"], ll, "-o", obj], ["ld.lld", *chain["lld-flags"], "-o", exe, obj, runtime]):
+    commands = [[npkc, "--extra-picky=no-wildx", program, "-o", ll],
+                ["llc", *chain["llc-flags"], ll, "-o", obj], ["ld.lld", *chain["lld-flags"], "-o", exe, obj, runtime]]
+    if optimized:
+        o2, o2_obj = out / "m.O2.ll", out / "m.O2.o"
+        commands += [["opt", *chain["opt-flags"], ll, "-o", o2], ["llc", *chain["llc-opt-flags"], o2, "-o", o2_obj],
+                     ["ld.lld", *chain["lld-flags"], "-o", out / "m.O2", o2_obj, runtime]]
+    for cmd in commands:
         r = subprocess.run([str(c) for c in cmd], text=True, capture_output=True, env=env, check=False)
         assert r.returncode == 0, f"{cmd[0]} failed on {program}:\n{r.stdout}\n{r.stderr}"
     return exe

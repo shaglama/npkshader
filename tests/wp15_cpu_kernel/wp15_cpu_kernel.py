@@ -12,7 +12,8 @@ of a `@gui_fragment` shader) and src/backends/cpu_range.npk (its `Q16.16` range 
   - Compares the pixels with tests/golden/cpu_fb/lavapipe_49x27.zip: the same shaders and parameters rendered once
     on Mesa's lavapipe from the SPIR-V this repository emits (`<entry>.<set>.<time>.rgba`, RGBA8, tightly packed).
     Classes A and B and their thresholds are those of blueprint section 2.5; class X is integer output and must be
-    exact. WP-SHD-22 repeats the comparison live. A new case needs its images added to that archive.
+    exact. WP-SHD-22 repeats the comparison live. A new case needs its images added to that archive. k06 needs none:
+    it compares constructs that are easy to get wrong with plain ways to say the same, and must come out white.
   - Range reports equal the `//~` notes in cases/ and RANGES below, line by line, with nothing else reported.
   - Two kernels equal the goldens in tests/golden/cpu_fb. After a deliberate change:
         python3 tests/wp15_cpu_kernel/wp15_cpu_kernel.py --update-golden
@@ -88,6 +89,8 @@ KERNELS: list[tuple[str, str, str, list]] = [
     ("k04_integers", "ints", "X", [[i(a), u(b), u(s), u(page)] for page in range(8) for a, b, s in ((12345, 4000000001, 3), (-2147480000, 17, 37))]),
     ("k05_two_kernels", "plain_rings", "A", [None]),
     ("k05_two_kernels", "tinted_rings", "A", [ORANGE]),
+    # Class W: the shader compares constructs with plain ways to say the same, and is white where they agree.
+    ("k06_same_meaning", "same_meaning", "W", [[*map(i, (5, -6, 7, 80, 9, 1, 2, -3, 4, 11, 12, 13)), .25, -1.5, 3., 2.]]),
     # Class C: values leave the range, or the output depends on more than 16 fraction bits. They only have to complete.
     ("e10_gui_params", "", "C", [[]]),
     ("g05_gui_class_c_out_of_range_hash", "", "C", [[]]),
@@ -288,7 +291,10 @@ def compare(name: str, cls: str, gpu: bytes, cpu_bgra: bytes, width: int = WIDTH
 def check_images(images: dict[str, bytes]) -> int:
     with zipfile.ZipFile(IMAGES) as z:
         gpu = {n.removesuffix(".rgba"): z.read(n) for n in z.namelist()}
-    cls = {e: c for _, e, c, _ in KERNELS if c != "C"}
+    for name, image in images.items():
+        if name.startswith("same_meaning."):
+            assert set(image) == {255}, f"{name}: a construct of k06_same_meaning does not mean what the plain form beside it means"
+    cls = {e: c for _, e, c, _ in KERNELS if c not in "CW"}
     mine = {n: v for n, v in images.items() if n.split(".")[0] in cls and "x" not in n.rsplit(".", 1)[-1]}
     assert set(mine) == set(gpu), f"images to add to or remove from {IMAGES.name}: {sorted(set(mine) ^ set(gpu))}"
     for name in sorted(gpu):
