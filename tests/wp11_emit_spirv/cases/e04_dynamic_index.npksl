@@ -1,0 +1,43 @@
+// Dynamic indices into values: a constant table, a local array read after it changed, arrays of arrays,
+// matrix columns, a function result, a parameter, and a uniform array held in a `let`.
+struct Table { rows: array<vec4<f32>, 8>, mats: array<mat3x3<f32>, 2>, pick_i: u32, pick_j: i32, };
+struct Sink { v: array<vec4<f32>, 16>, };
+@group(0) @binding(0) var<uniform> tbl: Table;
+@group(0) @binding(1) var<storage, read_write> sink: Sink;
+
+fn make(k: f32) -> array<f32, 4> { return array<f32, 4>(k, k + 1.0, k + 2.0, k + 3.0); }
+fn read_at(a: array<f32, 4>, i: u32) -> f32 { return a[i] + a[3]; }
+fn nested(g: array<array<f32, 3>, 2>, i: u32, j: i32) -> f32 { return g[i][j]; }
+
+@compute @workgroup_size(4)
+fn dynamic(@builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = lid.x + tbl.pick_i;
+    let j = tbl.pick_j;
+    let primes = array<u32, 6>(2u, 3u, 5u, 7u, 11u, 13u);
+    var acc = f32(primes[i]) + f32(primes[j]);
+
+    var local = array<f32, 4>(1.0, 2.0, 3.0, 4.0);
+    let before = local;
+    local[i] = 9.0;
+    acc += before[i] - local[i] + local[2];
+    let after = local;
+    local = make(acc);
+    acc += after[j] + read_at(local, i) + make(2.0)[i];
+
+    var grid: array<array<f32, 3>, 2>;
+    grid[i][j] = acc;
+    acc += grid[j][i] + nested(grid, i, j);
+
+    let held = tbl.rows;
+    let whole = tbl;
+    var m = whole.mats[i];
+    m[j] = tbl.mats[1][i];
+    m[1][i] = 0.25;
+    let col = m[i];
+    let frozen = m;
+    m = m * 2.0;
+    acc += frozen[i][j] + col[j];
+    for (var k: i32 = 0; k < 4; k++) {
+        sink.v[u32(k) * 4u + lid.x] = held[k] * whole.rows[i] + vec4<f32>(m * col, acc);
+    }
+}

@@ -4,5 +4,11 @@
       "interval"
     ],
     "unproven": {}
+  },
+  "wp11_emit_spirv": {
+    "domains": [
+      "interval"
+    ],
+    "unproven": {}
   }
 }

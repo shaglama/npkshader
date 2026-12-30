@@ -1,0 +1,3157 @@
+// PORT-SHD-06 (WP-SHD-11, AT-SHD-12): NpkShaderIR -> canonical SPIR-V 1.6 binary emitter.
+//
+//   - `emit_spirv_1_6_words`       : one module holding every entry point of the source.
+//   - `emit_spirv_1_6_entry_words` : one module holding a single entry point. A source with two
+//                                    `@gui_fragment` entries needs it: both are emitted as `main`.
+//   - `emit_gui_vertex_words`      : the vertex module every `@gui_fragment` pipeline is paired with.
+//   - `check_emitted_spirv`        : the emitter self-check of blueprint section 2.6, run on every
+//                                    module before it is returned. It is a subset of what
+//                                    `npkvulkan::validate_spirv_module` (PORT-VK-05) checks.
+//
+// Input contract: the IR passed `verify_ir_module` and Passes S1..S4. The emitter re-runs the
+// verifier, and it refuses (`EShdIrInvalid`) an integer division, shift, float-to-int cast or
+// dynamic index that does not carry the pass's flag, and a loop no pass bounded, rather than
+// emitting an operation whose result SPIR-V leaves undefined.
+//
+// How values are emitted:
+//   - Everything is emitted on demand from the entry points, so types, constants, globals and
+//     functions no entry point reaches do not appear, and ids are dense and deterministic.
+//   - Types used inside blocks (offsets, strides, `bool` as `u32`) are separate declarations from
+//     the undecorated ones; values cross between the two with `OpCopyLogical`, or member by member
+//     when a `bool` is involved.
+//   - A helper function that takes textures or samplers is emitted once per distinct set of
+//     resources it is called with, with the resources bound to their variables, so no texture or
+//     sampler is ever a function argument.
+//   - An index into an array or matrix *value* reads through a pointer: straight from the variable
+//     the value was loaded from when nothing can have changed it, otherwise from a temporary.
+//   - `discard` demotes and then continues at the end of the enclosing `if`/`switch` arm.
+//
+// Device features a module can need beyond Vulkan 1.0 (all mandatory in Vulkan 1.3, but the
+// application has to enable them): `maintenance4` (compute, `LocalSizeId`),
+// `shaderDemoteToHelperInvocation` (`discard`), `shaderZeroInitializeWorkgroupMemory`
+// (`var<workgroup>`), and `scalarBlockLayout` under `BundleLayout.Scalar`.
+//
+// Zero C/C++ dependencies, zero floating-point ops, zero recursion, zero wildx.
+mod:emit_spirv_1_6;
+
+pub use "../contracts/ast_types.npk".*;
+pub use "../contracts/shader_ir.npk".*;
+pub use "../sema_safety/layout_solver.npk".*;
+
+// --- SPIR-V 1.6 Constants --------------------------------------------------
+
+pub fixed uint32:SPIRV_MAGIC       = 119734787u32;   // 0x07230203
+pub fixed uint32:SPIRV_VERSION_1_6 = 67072u32;       // 0x00010600
+pub fixed int64:SPIRV_HEADER_WORDS = 5i64;
+pub fixed int64:SPIRV_MAX_INST_WORDS = 65535i64;     // the word count is the high half of a word
+
+// Opcodes the emitter produces (SPIR-V 1.6 Unified1 section 3.52).
+fixed uint32:OP_EXT_INST_IMPORT = 11u32;
+fixed uint32:OP_EXT_INST = 12u32;
+fixed uint32:OP_MEMORY_MODEL = 14u32;
+fixed uint32:OP_ENTRY_POINT = 15u32;
+fixed uint32:OP_EXECUTION_MODE = 16u32;
+fixed uint32:OP_CAPABILITY = 17u32;
+fixed uint32:OP_TYPE_VOID = 19u32;
+fixed uint32:OP_TYPE_BOOL = 20u32;
+fixed uint32:OP_TYPE_INT = 21u32;
+fixed uint32:OP_TYPE_FLOAT = 22u32;
+fixed uint32:OP_TYPE_VECTOR = 23u32;
+fixed uint32:OP_TYPE_MATRIX = 24u32;
+fixed uint32:OP_TYPE_IMAGE = 25u32;
+fixed uint32:OP_TYPE_SAMPLER = 26u32;
+fixed uint32:OP_TYPE_SAMPLED_IMAGE = 27u32;
+fixed uint32:OP_TYPE_ARRAY = 28u32;
+fixed uint32:OP_TYPE_RUNTIME_ARRAY = 29u32;
+fixed uint32:OP_TYPE_STRUCT = 30u32;
+fixed uint32:OP_TYPE_POINTER = 32u32;
+fixed uint32:OP_TYPE_FUNCTION = 33u32;
+fixed uint32:OP_CONSTANT_TRUE = 41u32;
+fixed uint32:OP_CONSTANT_FALSE = 42u32;
+fixed uint32:OP_CONSTANT = 43u32;
+fixed uint32:OP_CONSTANT_COMPOSITE = 44u32;
+fixed uint32:OP_CONSTANT_NULL = 46u32;
+fixed uint32:OP_FUNCTION = 54u32;
+fixed uint32:OP_FUNCTION_PARAMETER = 55u32;
+fixed uint32:OP_FUNCTION_END = 56u32;
+fixed uint32:OP_FUNCTION_CALL = 57u32;
+fixed uint32:OP_VARIABLE = 59u32;
+fixed uint32:OP_LOAD = 61u32;
+fixed uint32:OP_STORE = 62u32;
+fixed uint32:OP_ACCESS_CHAIN = 65u32;
+fixed uint32:OP_ARRAY_LENGTH = 68u32;
+fixed uint32:OP_DECORATE = 71u32;
+fixed uint32:OP_MEMBER_DECORATE = 72u32;
+fixed uint32:OP_VECTOR_EXTRACT_DYNAMIC = 77u32;
+fixed uint32:OP_VECTOR_SHUFFLE = 79u32;
+fixed uint32:OP_COMPOSITE_CONSTRUCT = 80u32;
+fixed uint32:OP_COMPOSITE_EXTRACT = 81u32;
+fixed uint32:OP_COMPOSITE_INSERT = 82u32;
+fixed uint32:OP_TRANSPOSE = 84u32;
+fixed uint32:OP_SAMPLED_IMAGE = 86u32;
+fixed uint32:OP_IMAGE_SAMPLE_IMPLICIT_LOD = 87u32;
+fixed uint32:OP_IMAGE_SAMPLE_EXPLICIT_LOD = 88u32;
+fixed uint32:OP_IMAGE_FETCH = 95u32;
+fixed uint32:OP_IMAGE_WRITE = 99u32;
+fixed uint32:OP_IMAGE_QUERY_SIZE_LOD = 103u32;
+fixed uint32:OP_IMAGE_QUERY_SIZE = 104u32;
+fixed uint32:OP_IMAGE_QUERY_LEVELS = 106u32;
+fixed uint32:OP_CONVERT_F_TO_U = 109u32;
+fixed uint32:OP_CONVERT_F_TO_S = 110u32;
+fixed uint32:OP_CONVERT_S_TO_F = 111u32;
+fixed uint32:OP_CONVERT_U_TO_F = 112u32;
+fixed uint32:OP_BITCAST = 124u32;
+fixed uint32:OP_S_NEGATE = 126u32;
+fixed uint32:OP_F_NEGATE = 127u32;
+fixed uint32:OP_I_ADD = 128u32;
+fixed uint32:OP_F_ADD = 129u32;
+fixed uint32:OP_I_SUB = 130u32;
+fixed uint32:OP_F_SUB = 131u32;
+fixed uint32:OP_I_MUL = 132u32;
+fixed uint32:OP_F_MUL = 133u32;
+fixed uint32:OP_U_DIV = 134u32;
+fixed uint32:OP_S_DIV = 135u32;
+fixed uint32:OP_F_DIV = 136u32;
+fixed uint32:OP_U_MOD = 137u32;
+fixed uint32:OP_S_REM = 138u32;
+fixed uint32:OP_F_REM = 140u32;
+fixed uint32:OP_VECTOR_TIMES_SCALAR = 142u32;
+fixed uint32:OP_MATRIX_TIMES_SCALAR = 143u32;
+fixed uint32:OP_VECTOR_TIMES_MATRIX = 144u32;
+fixed uint32:OP_MATRIX_TIMES_VECTOR = 145u32;
+fixed uint32:OP_MATRIX_TIMES_MATRIX = 146u32;
+fixed uint32:OP_DOT = 148u32;
+fixed uint32:OP_ANY = 154u32;
+fixed uint32:OP_ALL = 155u32;
+fixed uint32:OP_IS_NAN = 156u32;
+fixed uint32:OP_LOGICAL_EQUAL = 164u32;
+fixed uint32:OP_LOGICAL_NOT_EQUAL = 165u32;
+fixed uint32:OP_LOGICAL_OR = 166u32;
+fixed uint32:OP_LOGICAL_AND = 167u32;
+fixed uint32:OP_LOGICAL_NOT = 168u32;
+fixed uint32:OP_SELECT = 169u32;
+fixed uint32:OP_I_EQUAL = 170u32;
+fixed uint32:OP_I_NOT_EQUAL = 171u32;
+fixed uint32:OP_U_GREATER_THAN = 172u32;
+fixed uint32:OP_S_GREATER_THAN = 173u32;
+fixed uint32:OP_U_GREATER_THAN_EQUAL = 174u32;
+fixed uint32:OP_S_GREATER_THAN_EQUAL = 175u32;
+fixed uint32:OP_U_LESS_THAN = 176u32;
+fixed uint32:OP_S_LESS_THAN = 177u32;
+fixed uint32:OP_U_LESS_THAN_EQUAL = 178u32;
+fixed uint32:OP_S_LESS_THAN_EQUAL = 179u32;
+fixed uint32:OP_F_ORD_EQUAL = 180u32;
+fixed uint32:OP_F_UNORD_NOT_EQUAL = 183u32;
+fixed uint32:OP_F_ORD_LESS_THAN = 184u32;
+fixed uint32:OP_F_ORD_GREATER_THAN = 186u32;
+fixed uint32:OP_F_ORD_LESS_THAN_EQUAL = 188u32;
+fixed uint32:OP_F_ORD_GREATER_THAN_EQUAL = 190u32;
+fixed uint32:OP_SHIFT_RIGHT_LOGICAL = 194u32;
+fixed uint32:OP_SHIFT_RIGHT_ARITHMETIC = 195u32;
+fixed uint32:OP_SHIFT_LEFT_LOGICAL = 196u32;
+fixed uint32:OP_BITWISE_OR = 197u32;
+fixed uint32:OP_BITWISE_XOR = 198u32;
+fixed uint32:OP_BITWISE_AND = 199u32;
+fixed uint32:OP_NOT = 200u32;
+fixed uint32:OP_DPDX = 207u32;
+fixed uint32:OP_DPDY = 208u32;
+fixed uint32:OP_FWIDTH = 209u32;
+fixed uint32:OP_DPDX_FINE = 210u32;
+fixed uint32:OP_DPDY_FINE = 211u32;
+fixed uint32:OP_FWIDTH_FINE = 212u32;
+fixed uint32:OP_DPDX_COARSE = 213u32;
+fixed uint32:OP_DPDY_COARSE = 214u32;
+fixed uint32:OP_FWIDTH_COARSE = 215u32;
+fixed uint32:OP_CONTROL_BARRIER = 224u32;
+fixed uint32:OP_ATOMIC_LOAD = 227u32;
+fixed uint32:OP_ATOMIC_STORE = 228u32;
+fixed uint32:OP_ATOMIC_EXCHANGE = 229u32;
+fixed uint32:OP_ATOMIC_I_ADD = 234u32;
+fixed uint32:OP_ATOMIC_I_SUB = 235u32;
+fixed uint32:OP_ATOMIC_S_MIN = 236u32;
+fixed uint32:OP_ATOMIC_U_MIN = 237u32;
+fixed uint32:OP_ATOMIC_S_MAX = 238u32;
+fixed uint32:OP_ATOMIC_U_MAX = 239u32;
+fixed uint32:OP_ATOMIC_AND = 240u32;
+fixed uint32:OP_ATOMIC_OR = 241u32;
+fixed uint32:OP_ATOMIC_XOR = 242u32;
+fixed uint32:OP_LOOP_MERGE = 246u32;
+fixed uint32:OP_SELECTION_MERGE = 247u32;
+fixed uint32:OP_LABEL = 248u32;
+fixed uint32:OP_BRANCH = 249u32;
+fixed uint32:OP_BRANCH_CONDITIONAL = 250u32;
+fixed uint32:OP_SWITCH = 251u32;
+fixed uint32:OP_RETURN = 253u32;
+fixed uint32:OP_RETURN_VALUE = 254u32;
+fixed uint32:OP_UNREACHABLE = 255u32;
+fixed uint32:OP_EXECUTION_MODE_ID = 331u32;
+fixed uint32:OP_COPY_LOGICAL = 400u32;
+fixed uint32:OP_DEMOTE = 5380u32;
+
+// Capabilities, storage classes, decorations, execution modes.
+fixed uint32:CAP_SHADER = 1u32;
+fixed uint32:CAP_IMAGE_QUERY = 50u32;
+fixed uint32:CAP_DERIVATIVE_CONTROL = 51u32;
+fixed uint32:CAP_DEMOTE = 5379u32;
+
+fixed uint32:SC_UNIFORM_CONSTANT = 0u32;
+fixed uint32:SC_INPUT = 1u32;
+fixed uint32:SC_UNIFORM = 2u32;
+fixed uint32:SC_OUTPUT = 3u32;
+fixed uint32:SC_WORKGROUP = 4u32;
+fixed uint32:SC_FUNCTION = 7u32;
+fixed uint32:SC_PUSH_CONSTANT = 9u32;
+fixed uint32:SC_STORAGE_BUFFER = 12u32;
+
+fixed uint32:DEC_BLOCK = 2u32;
+fixed uint32:DEC_COL_MAJOR = 5u32;
+fixed uint32:DEC_ARRAY_STRIDE = 6u32;
+fixed uint32:DEC_MATRIX_STRIDE = 7u32;
+fixed uint32:DEC_BUILTIN = 11u32;
+fixed uint32:DEC_FLAT = 14u32;
+fixed uint32:DEC_NON_WRITABLE = 24u32;
+fixed uint32:DEC_NON_READABLE = 25u32;
+fixed uint32:DEC_LOCATION = 30u32;
+fixed uint32:DEC_INDEX = 32u32;
+fixed uint32:DEC_BINDING = 33u32;
+fixed uint32:DEC_DESCRIPTOR_SET = 34u32;
+fixed uint32:DEC_OFFSET = 35u32;
+
+fixed uint32:MODE_ORIGIN_UPPER_LEFT = 7u32;
+fixed uint32:MODE_DEPTH_REPLACING = 12u32;
+fixed uint32:MODE_LOCAL_SIZE_ID = 38u32;
+
+fixed uint32:SCOPE_DEVICE = 1u32;
+fixed uint32:SCOPE_WORKGROUP = 2u32;
+fixed uint32:SEM_ACQ_REL_UNIFORM = 72u32;       // AcquireRelease | UniformMemory
+fixed uint32:SEM_ACQ_REL_WORKGROUP = 264u32;    // AcquireRelease | WorkgroupMemory
+fixed uint32:IMAGE_OPERAND_LOD = 2u32;
+
+// GLSL.std.450 instruction numbers. `min`/`max` use the `N` forms, whose result for a NaN operand
+// is defined (the other operand).
+fixed uint32:GL_ROUND_EVEN = 2u32;
+fixed uint32:GL_TRUNC = 3u32;
+fixed uint32:GL_F_ABS = 4u32;
+fixed uint32:GL_S_ABS = 5u32;
+fixed uint32:GL_F_SIGN = 6u32;
+fixed uint32:GL_S_SIGN = 7u32;
+fixed uint32:GL_FLOOR = 8u32;
+fixed uint32:GL_CEIL = 9u32;
+fixed uint32:GL_FRACT = 10u32;
+fixed uint32:GL_SIN = 13u32;
+fixed uint32:GL_COS = 14u32;
+fixed uint32:GL_TAN = 15u32;
+fixed uint32:GL_ASIN = 16u32;
+fixed uint32:GL_ACOS = 17u32;
+fixed uint32:GL_ATAN = 18u32;
+fixed uint32:GL_ATAN2 = 25u32;
+fixed uint32:GL_POW = 26u32;
+fixed uint32:GL_EXP = 27u32;
+fixed uint32:GL_LOG = 28u32;
+fixed uint32:GL_EXP2 = 29u32;
+fixed uint32:GL_LOG2 = 30u32;
+fixed uint32:GL_SQRT = 31u32;
+fixed uint32:GL_INVERSE_SQRT = 32u32;
+fixed uint32:GL_DETERMINANT = 33u32;
+fixed uint32:GL_U_MIN = 38u32;
+fixed uint32:GL_S_MIN = 39u32;
+fixed uint32:GL_U_MAX = 41u32;
+fixed uint32:GL_S_MAX = 42u32;
+fixed uint32:GL_F_MIX = 46u32;
+fixed uint32:GL_STEP = 48u32;
+fixed uint32:GL_SMOOTH_STEP = 49u32;
+fixed uint32:GL_LENGTH = 66u32;
+fixed uint32:GL_DISTANCE = 67u32;
+fixed uint32:GL_CROSS = 68u32;
+fixed uint32:GL_NORMALIZE = 69u32;
+fixed uint32:GL_REFLECT = 71u32;
+fixed uint32:GL_N_MIN = 79u32;
+fixed uint32:GL_N_MAX = 80u32;
+fixed uint32:GL_N_CLAMP = 81u32;
+
+fixed uint32:F32_BITS_ONE = 1065353216u32;      // 0x3F800000
+fixed uint32:F32_BITS_TWO = 1073741824u32;      // 0x40000000
+fixed uint32:F32_BITS_MINUS_ONE = 3212836864u32; // 0xBF800000
+
+// ===========================================================================
+// Instruction Shapes & Emitter Self-Check (section 2.6)
+// ===========================================================================
+
+// What follows an instruction's fixed operands.
+#[derive(Copy)]
+pub enum:SpirvTail = {
+    None;
+    Ids;
+    Literals;
+    SwitchPairs;       // (literal, label id)*
+    Name;              // NUL-terminated, zero-padded UTF-8
+    NameThenIds;       // OpEntryPoint: name, then the interface ids
+};
+
+// Logical-layout section of instructions legal both at module scope and in a function (OpVariable).
+pub fixed int32:SECTION_TYPES = 9i32;
+pub fixed int32:SECTION_TYPES_OR_BODY = 0i32;
+pub fixed int32:SECTION_BODIES = 11i32;
+
+// Operand layout of one opcode: [type id] [result id] lead_ids x id, mid_lits x literal, tail.
+#[derive(Copy)]
+pub struct:SpirvOpShape = {
+    bool:known;
+    int32:section;
+    bool:has_type;
+    bool:has_result;
+    int64:lead_ids;
+    int64:mid_lits;
+    SpirvTail:tail;
+    int64:tail_min;    // in words
+    int64:tail_max;    // in words; -1 = bounded only by the word count
+};
+
+func:op_shape = SpirvOpShape(
+    int32:section, bool:has_type, bool:has_result, int64:lead_ids, int64:mid_lits,
+    SpirvTail:tail, int64:tail_min, int64:tail_max
+) pure never fails {
+    pass SpirvOpShape{
+        known: true, section: section, has_type: has_type, has_result: has_result,
+        lead_ids: lead_ids, mid_lits: mid_lits, tail: tail, tail_min: tail_min, tail_max: tail_max
+    };
+};
+
+func:value_shape = SpirvOpShape(int64:ids) pure never fails {
+    pass raw op_shape(SECTION_BODIES, true, true, ids, 0i64, SpirvTail.None, 0i64, 0i64);
+};
+
+func:effect_shape = SpirvOpShape(int64:ids, int64:lits) pure never fails {
+    pass raw op_shape(SECTION_BODIES, false, false, ids, lits, SpirvTail.None, 0i64, 0i64);
+};
+
+func:type_shape = SpirvOpShape(int64:ids, int64:lits) pure never fails {
+    pass raw op_shape(SECTION_TYPES, false, true, ids, lits, SpirvTail.None, 0i64, 0i64);
+};
+
+// The closed set of opcodes the emitter may produce. Anything else in its output is a bug.
+pub func:spirv_op_shape = SpirvOpShape(uint32:op) pure never fails {
+    // Module preamble
+    if (op == OP_CAPABILITY)      { pass raw op_shape(1i32, false, false, 0i64, 1i64, SpirvTail.None, 0i64, 0i64); }
+    if (op == OP_EXT_INST_IMPORT) { pass raw op_shape(3i32, false, true, 0i64, 0i64, SpirvTail.Name, 1i64, -1i64); }
+    if (op == OP_MEMORY_MODEL)    { pass raw op_shape(4i32, false, false, 0i64, 2i64, SpirvTail.None, 0i64, 0i64); }
+    if (op == OP_ENTRY_POINT) {
+        // Execution model literal, function id, name, interface: the literal comes before the id,
+        // so `check_emitted_spirv` reads this one instruction's fixed operands itself.
+        pass raw op_shape(5i32, false, false, 0i64, 2i64, SpirvTail.NameThenIds, 1i64, -1i64);
+    }
+    if (op == OP_EXECUTION_MODE)    { pass raw op_shape(6i32, false, false, 1i64, 1i64, SpirvTail.None, 0i64, 0i64); }
+    if (op == OP_EXECUTION_MODE_ID) { pass raw op_shape(6i32, false, false, 1i64, 1i64, SpirvTail.Ids, 3i64, 3i64); }
+    if (op == OP_DECORATE)          { pass raw op_shape(8i32, false, false, 1i64, 1i64, SpirvTail.Literals, 0i64, 1i64); }
+    if (op == OP_MEMBER_DECORATE)   { pass raw op_shape(8i32, false, false, 1i64, 2i64, SpirvTail.Literals, 0i64, 1i64); }
+
+    // Types, constants and variables
+    if ((op == OP_TYPE_VOID) || (op == OP_TYPE_BOOL) || (op == OP_TYPE_SAMPLER)) { pass raw type_shape(0i64, 0i64); }
+    if (op == OP_TYPE_INT)     { pass raw type_shape(0i64, 2i64); }
+    if (op == OP_TYPE_FLOAT)   { pass raw type_shape(0i64, 1i64); }
+    if ((op == OP_TYPE_VECTOR) || (op == OP_TYPE_MATRIX)) { pass raw type_shape(1i64, 1i64); }
+    if (op == OP_TYPE_IMAGE)   { pass raw type_shape(1i64, 6i64); }
+    if ((op == OP_TYPE_SAMPLED_IMAGE) || (op == OP_TYPE_RUNTIME_ARRAY)) { pass raw type_shape(1i64, 0i64); }
+    if (op == OP_TYPE_ARRAY)   { pass raw type_shape(2i64, 0i64); }
+    if (op == OP_TYPE_STRUCT)  { pass raw op_shape(SECTION_TYPES, false, true, 0i64, 0i64, SpirvTail.Ids, 1i64, 128i64); }
+    if (op == OP_TYPE_POINTER) { pass raw op_shape(SECTION_TYPES, false, true, 0i64, 1i64, SpirvTail.Ids, 1i64, 1i64); }
+    if (op == OP_TYPE_FUNCTION) { pass raw op_shape(SECTION_TYPES, false, true, 1i64, 0i64, SpirvTail.Ids, 0i64, -1i64); }
+    if ((op == OP_CONSTANT_TRUE) || (op == OP_CONSTANT_FALSE) || (op == OP_CONSTANT_NULL)) {
+        pass raw op_shape(SECTION_TYPES, true, true, 0i64, 0i64, SpirvTail.None, 0i64, 0i64);
+    }
+    if (op == OP_CONSTANT) { pass raw op_shape(SECTION_TYPES, true, true, 0i64, 1i64, SpirvTail.None, 0i64, 0i64); }
+    if (op == OP_CONSTANT_COMPOSITE) { pass raw op_shape(SECTION_TYPES, true, true, 0i64, 0i64, SpirvTail.Ids, 1i64, -1i64); }
+    if (op == OP_VARIABLE) { pass raw op_shape(SECTION_TYPES_OR_BODY, true, true, 0i64, 1i64, SpirvTail.Ids, 0i64, 1i64); }
+
+    // Function structure and control flow
+    if (op == OP_FUNCTION) { pass raw op_shape(SECTION_BODIES, true, true, 0i64, 1i64, SpirvTail.Ids, 1i64, 1i64); }
+    if (op == OP_FUNCTION_PARAMETER) { pass raw value_shape(0i64); }
+    if (op == OP_FUNCTION_CALL) { pass raw op_shape(SECTION_BODIES, true, true, 1i64, 0i64, SpirvTail.Ids, 0i64, -1i64); }
+    if (op == OP_LABEL) { pass raw op_shape(SECTION_BODIES, false, true, 0i64, 0i64, SpirvTail.None, 0i64, 0i64); }
+    if ((op == OP_FUNCTION_END) || (op == OP_RETURN) || (op == OP_UNREACHABLE) || (op == OP_DEMOTE)) {
+        pass raw effect_shape(0i64, 0i64);
+    }
+    if ((op == OP_BRANCH) || (op == OP_RETURN_VALUE)) { pass raw effect_shape(1i64, 0i64); }
+    if (op == OP_SELECTION_MERGE)    { pass raw effect_shape(1i64, 1i64); }
+    if (op == OP_LOOP_MERGE)         { pass raw effect_shape(2i64, 1i64); }
+    if (op == OP_BRANCH_CONDITIONAL) { pass raw effect_shape(3i64, 0i64); }
+    if (op == OP_SWITCH) { pass raw op_shape(SECTION_BODIES, false, false, 2i64, 0i64, SpirvTail.SwitchPairs, 0i64, -1i64); }
+
+    // Memory, composites and calls into GLSL.std.450
+    if ((op == OP_LOAD) || (op == OP_COPY_LOGICAL) || (op == OP_TRANSPOSE)) { pass raw value_shape(1i64); }
+    if (op == OP_STORE) { pass raw effect_shape(2i64, 0i64); }
+    if (op == OP_ACCESS_CHAIN) { pass raw op_shape(SECTION_BODIES, true, true, 1i64, 0i64, SpirvTail.Ids, 1i64, -1i64); }
+    if (op == OP_ARRAY_LENGTH) { pass raw op_shape(SECTION_BODIES, true, true, 1i64, 1i64, SpirvTail.None, 0i64, 0i64); }
+    if (op == OP_VECTOR_EXTRACT_DYNAMIC) { pass raw value_shape(2i64); }
+    if (op == OP_VECTOR_SHUFFLE) { pass raw op_shape(SECTION_BODIES, true, true, 2i64, 2i64, SpirvTail.Literals, 0i64, 2i64); }
+    if (op == OP_COMPOSITE_CONSTRUCT) { pass raw op_shape(SECTION_BODIES, true, true, 0i64, 0i64, SpirvTail.Ids, 1i64, -1i64); }
+    if (op == OP_COMPOSITE_EXTRACT) { pass raw op_shape(SECTION_BODIES, true, true, 1i64, 1i64, SpirvTail.None, 0i64, 0i64); }
+    if (op == OP_COMPOSITE_INSERT)  { pass raw op_shape(SECTION_BODIES, true, true, 2i64, 1i64, SpirvTail.None, 0i64, 0i64); }
+    if (op == OP_EXT_INST) { pass raw op_shape(SECTION_BODIES, true, true, 1i64, 1i64, SpirvTail.Ids, 1i64, 3i64); }
+
+    // Images
+    if ((op == OP_SAMPLED_IMAGE) || (op == OP_IMAGE_SAMPLE_IMPLICIT_LOD) || (op == OP_IMAGE_QUERY_SIZE_LOD)) {
+        pass raw value_shape(2i64);
+    }
+    if ((op == OP_IMAGE_SAMPLE_EXPLICIT_LOD) || (op == OP_IMAGE_FETCH)) {
+        pass raw op_shape(SECTION_BODIES, true, true, 2i64, 1i64, SpirvTail.Ids, 1i64, 1i64);
+    }
+    if (op == OP_IMAGE_WRITE) { pass raw effect_shape(3i64, 0i64); }
+    if ((op == OP_IMAGE_QUERY_SIZE) || (op == OP_IMAGE_QUERY_LEVELS)) { pass raw value_shape(1i64); }
+
+    // Barriers and atomics
+    if (op == OP_CONTROL_BARRIER) { pass raw effect_shape(3i64, 0i64); }
+    if (op == OP_ATOMIC_LOAD)     { pass raw value_shape(3i64); }
+    if (op == OP_ATOMIC_STORE)    { pass raw effect_shape(4i64, 0i64); }
+    if ((op == OP_ATOMIC_EXCHANGE) || ((op >= OP_ATOMIC_I_ADD) && (op <= OP_ATOMIC_XOR))) { pass raw value_shape(4i64); }
+
+    // Arithmetic, logic, comparison and derivatives
+    if (((op >= OP_CONVERT_F_TO_U) && (op <= OP_CONVERT_U_TO_F)) || (op == OP_BITCAST)
+        || (op == OP_S_NEGATE) || (op == OP_F_NEGATE) || (op == OP_ANY) || (op == OP_ALL)
+        || (op == OP_IS_NAN) || (op == OP_LOGICAL_NOT) || (op == OP_NOT)
+        || ((op >= OP_DPDX) && (op <= OP_FWIDTH_COARSE))) {
+        pass raw value_shape(1i64);
+    }
+    if (((op >= OP_I_ADD) && (op <= OP_S_REM)) || (op == OP_F_REM)
+        || ((op >= OP_VECTOR_TIMES_SCALAR) && (op <= OP_MATRIX_TIMES_MATRIX)) || (op == OP_DOT)
+        || ((op >= OP_LOGICAL_EQUAL) && (op <= OP_LOGICAL_AND))
+        || ((op >= OP_I_EQUAL) && (op <= OP_F_ORD_EQUAL)) || (op == OP_F_UNORD_NOT_EQUAL)
+        || (op == OP_F_ORD_LESS_THAN) || (op == OP_F_ORD_GREATER_THAN)
+        || (op == OP_F_ORD_LESS_THAN_EQUAL) || (op == OP_F_ORD_GREATER_THAN_EQUAL)
+        || ((op >= OP_SHIFT_RIGHT_LOGICAL) && (op <= OP_BITWISE_AND))) {
+        pass raw value_shape(2i64);
+    }
+    if (op == OP_SELECT) { pass raw value_shape(3i64); }
+
+    pass SpirvOpShape{
+        known: false, section: 0i32, has_type: false, has_result: false,
+        lead_ids: 0i64, mid_lits: 0i64, tail: SpirvTail.None, tail_min: 0i64, tail_max: 0i64
+    };
+};
+
+// Whether an instruction of `word_count` words can have this shape.
+pub func:spirv_word_count_ok = bool(SpirvOpShape:sh, int64:word_count) pure never fails {
+    if ((!sh.known) || (word_count < 1i64) || (word_count > SPIRV_MAX_INST_WORDS)) { pass false; }
+    if ((sh.lead_ids < 0i64) || (sh.lead_ids > 8i64) || (sh.mid_lits < 0i64) || (sh.mid_lits > 8i64)) { pass false; }
+    int64:fixed_words = 1i64 +% (is (sh.has_type) : 1i64 : 0i64) +% (is (sh.has_result) : 1i64 : 0i64)
+        +% sh.lead_ids +% sh.mid_lits;
+    int64:tail_words = word_count -% fixed_words;
+    if (tail_words < sh.tail_min) { pass false; }
+    if ((sh.tail_max >= 0i64) && (tail_words > sh.tail_max)) { pass false; }
+    if ((sh.tail == SpirvTail.SwitchPairs) && ((tail_words % 2i64) != 0i64)) { pass false; }
+    pass true;
+};
+
+pub func:spirv_op_word = uint32(uint32:op, int64:word_count) pure never fails {
+    int64:wc = is (word_count < 0i64) : 0i64 : (is (word_count > SPIRV_MAX_INST_WORDS) : SPIRV_MAX_INST_WORDS : word_count);
+    pass (((wc =>! uint32) << 16u32) | (op & 65535u32));
+};
+
+#[derive(Copy)]
+pub struct:SpirvCheckReport = {
+    int64:words;
+    int64:id_bound;
+    int64:instructions;
+    int64:functions;
+    int64:entry_points;
+};
+
+fixed uint8:ID_DEFINED = 1u8;
+fixed uint8:ID_USED = 2u8;
+
+// The emitter self-check. Fails `EShdModuleTooLarge` over the caps of section 2.4 and `EShdIrInvalid`
+// for a word count that does not match the operands, an opcode the emitter does not produce, an id
+// that is zero, at or above the bound, defined twice or never defined, or a section out of order.
+pub func:check_emitted_spirv = SpirvCheckReport(fixed uint32[]:words, ShaderLimits:lim) {
+    int64:n = words.len;
+    if (n < SPIRV_HEADER_WORDS) { fail EShdIrInvalid; }
+    if (n > lim.max_spirv_words) { fail EShdModuleTooLarge; }
+    if ((words[0i64] != SPIRV_MAGIC) || (words[1i64] != SPIRV_VERSION_1_6)
+        || (words[2i64] != 0u32) || (words[4i64] != 0u32)) {
+        fail EShdIrInvalid;
+    }
+    int64:bound = words[3i64] => int64;
+    if (bound > lim.max_spirv_ids) { fail EShdModuleTooLarge; }
+    if (bound < 2i64) { fail EShdIrInvalid; }
+
+    List<uint8>:ids = raw list_init::<uint8>(bound);
+    while (ids.count < bound) decreases (bound - ids.count) { drop list_push(@ids, 0u8); }
+
+    SpirvCheckReport:rep = SpirvCheckReport{
+        words: n, id_bound: bound, instructions: 0i64, functions: 0i64, entry_points: 0i64
+    };
+    int32:section = 1i32;
+    int64:memory_models = 0i64;
+    int64:pc = SPIRV_HEADER_WORDS;
+    while (pc < n) decreases (n - pc) {
+        uint32:w0 = words[pc];
+        int64:wc = (w0 >> 16u32) => int64;
+        uint32:op = w0 & 65535u32;
+        if ((wc < 1i64) || (wc > (n -% pc))) { fail EShdIrInvalid; }
+        SpirvOpShape:sh = raw spirv_op_shape(op);
+        if (!(raw spirv_word_count_ok(sh, wc))) { fail EShdIrInvalid; }
+
+        // Sections only ever move forward; OpVariable is legal in the types section and in a body.
+        int32:want = sh.section;
+        if (want == SECTION_TYPES_OR_BODY) { want = is (section == SECTION_BODIES) : SECTION_BODIES : SECTION_TYPES; }
+        if (want < section) { fail EShdIrInvalid; }
+        section = want;
+
+        int64:stop = pc +% wc;
+        int64:p = pc +% 1i64;
+        if (sh.has_type) {
+            int64:ty_id = words[p] => int64;
+            if ((ty_id <= 0i64) || (ty_id >= bound)) { fail EShdIrInvalid; }
+            ids[ty_id] = ids[ty_id] | ID_USED;
+            p = p +% 1i64;
+        }
+        if (sh.has_result) {
+            int64:res = words[p] => int64;
+            if ((res <= 0i64) || (res >= bound)) { fail EShdIrInvalid; }
+            if ((ids[res] & ID_DEFINED) != 0u8) { fail EShdIrInvalid; }
+            ids[res] = ids[res] | ID_DEFINED;
+            p = p +% 1i64;
+        }
+        if (op == OP_ENTRY_POINT) {
+            int64:fn_id = words[p +% 1i64] => int64;
+            if ((fn_id <= 0i64) || (fn_id >= bound)) { fail EShdIrInvalid; }
+            ids[fn_id] = ids[fn_id] | ID_USED;
+            rep.entry_points = rep.entry_points +% 1i64;
+        }
+        int64:lead_stop = p +% sh.lead_ids;
+        while ((p < lead_stop) && (p < stop)) decreases (stop - p) {
+            int64:v = words[p] => int64;
+            if ((v <= 0i64) || (v >= bound)) { fail EShdIrInvalid; }
+            ids[v] = ids[v] | ID_USED;
+            p = p +% 1i64;
+        }
+        p = p +% sh.mid_lits;
+
+        if ((sh.tail == SpirvTail.Name) || (sh.tail == SpirvTail.NameThenIds)) {
+            // The name ends in the first word whose top byte is zero, and nothing follows its NUL.
+            bool:closed = false;
+            while ((p < stop) && (!closed)) decreases (stop - p) {
+                uint32:w = words[p];
+                p = p +% 1i64;
+                if ((w & 255u32) == 0u32) {
+                    if (w != 0u32) { fail EShdIrInvalid; }
+                    closed = true;
+                } else if ((w & 65280u32) == 0u32) {
+                    if ((w >> 8u32) != 0u32) { fail EShdIrInvalid; }
+                    closed = true;
+                } else if ((w & 16711680u32) == 0u32) {
+                    if ((w >> 16u32) != 0u32) { fail EShdIrInvalid; }
+                    closed = true;
+                } else if ((w >> 24u32) == 0u32) {
+                    closed = true;
+                }
+            }
+            if (!closed) { fail EShdIrInvalid; }
+            if ((sh.tail == SpirvTail.Name) && (p != stop)) { fail EShdIrInvalid; }
+        }
+        if ((sh.tail == SpirvTail.Ids) || (sh.tail == SpirvTail.NameThenIds)) {
+            while (p < stop) decreases (stop - p) {
+                int64:v = words[p] => int64;
+                if ((v <= 0i64) || (v >= bound)) { fail EShdIrInvalid; }
+                ids[v] = ids[v] | ID_USED;
+                p = p +% 1i64;
+            }
+        }
+        if (sh.tail == SpirvTail.SwitchPairs) {
+            while ((p +% 1i64) < stop) decreases (stop - p) {
+                int64:v = words[p +% 1i64] => int64;
+                if ((v <= 0i64) || (v >= bound)) { fail EShdIrInvalid; }
+                ids[v] = ids[v] | ID_USED;
+                p = p +% 2i64;
+            }
+        }
+
+        if (op == OP_MEMORY_MODEL) { memory_models = memory_models +% 1i64; }
+        if (op == OP_FUNCTION)     { rep.functions = rep.functions +% 1i64; }
+        rep.instructions = rep.instructions +% 1i64;
+        pc = stop;
+    }
+    if (memory_models != 1i64) { fail EShdIrInvalid; }
+
+    int64:i = 1i64;
+    while (i < bound) decreases (bound - i) {
+        if (ids[i] == ID_USED) { fail EShdIrInvalid; }   // used, never defined
+        i = i +% 1i64;
+    }
+    pass rep;
+};
+
+// ===========================================================================
+// Opcode Selection (pure, exhaustive over the IR's enums)
+// ===========================================================================
+
+func:by_scalar = uint32(ScalarKind:sk, uint32:f_op, uint32:s_op, uint32:u_op) pure never fails {
+    pick (sk) {
+        (ScalarKind.F32)  { pass f_op; },
+        (ScalarKind.I32)  { pass s_op; },
+        (ScalarKind.U32)  { pass u_op; },
+        (ScalarKind.Bool) { pass 0u32; }
+    }
+};
+
+// Component-wise opcode of a binary operator over scalars or same-shape vectors of `sk`
+// (0 = no such operation). WGSL `%` truncates toward zero, and `!=` is true for a NaN.
+pub func:spirv_binary_op = uint32(BinaryOp:bop, ScalarKind:sk) pure never fails {
+    pick (bop) {
+        (BinaryOp.Add)    { pass raw by_scalar(sk, OP_F_ADD, OP_I_ADD, OP_I_ADD); },
+        (BinaryOp.Sub)    { pass raw by_scalar(sk, OP_F_SUB, OP_I_SUB, OP_I_SUB); },
+        (BinaryOp.Mul)    { pass raw by_scalar(sk, OP_F_MUL, OP_I_MUL, OP_I_MUL); },
+        (BinaryOp.Div)    { pass raw by_scalar(sk, OP_F_DIV, OP_S_DIV, OP_U_DIV); },
+        (BinaryOp.Mod)    { pass raw by_scalar(sk, OP_F_REM, OP_S_REM, OP_U_MOD); },
+        (BinaryOp.BitAnd) { pass raw by_scalar(sk, 0u32, OP_BITWISE_AND, OP_BITWISE_AND); },
+        (BinaryOp.BitOr)  { pass raw by_scalar(sk, 0u32, OP_BITWISE_OR, OP_BITWISE_OR); },
+        (BinaryOp.BitXor) { pass raw by_scalar(sk, 0u32, OP_BITWISE_XOR, OP_BITWISE_XOR); },
+        (BinaryOp.Shl)    { pass raw by_scalar(sk, 0u32, OP_SHIFT_LEFT_LOGICAL, OP_SHIFT_LEFT_LOGICAL); },
+        (BinaryOp.Shr)    { pass raw by_scalar(sk, 0u32, OP_SHIFT_RIGHT_ARITHMETIC, OP_SHIFT_RIGHT_LOGICAL); },
+        (BinaryOp.Eq) {
+            if (sk == ScalarKind.Bool) { pass OP_LOGICAL_EQUAL; }
+            pass raw by_scalar(sk, OP_F_ORD_EQUAL, OP_I_EQUAL, OP_I_EQUAL);
+        },
+        (BinaryOp.Ne) {
+            if (sk == ScalarKind.Bool) { pass OP_LOGICAL_NOT_EQUAL; }
+            pass raw by_scalar(sk, OP_F_UNORD_NOT_EQUAL, OP_I_NOT_EQUAL, OP_I_NOT_EQUAL);
+        },
+        (BinaryOp.Lt) { pass raw by_scalar(sk, OP_F_ORD_LESS_THAN, OP_S_LESS_THAN, OP_U_LESS_THAN); },
+        (BinaryOp.Le) { pass raw by_scalar(sk, OP_F_ORD_LESS_THAN_EQUAL, OP_S_LESS_THAN_EQUAL, OP_U_LESS_THAN_EQUAL); },
+        (BinaryOp.Gt) { pass raw by_scalar(sk, OP_F_ORD_GREATER_THAN, OP_S_GREATER_THAN, OP_U_GREATER_THAN); },
+        (BinaryOp.Ge) { pass raw by_scalar(sk, OP_F_ORD_GREATER_THAN_EQUAL, OP_S_GREATER_THAN_EQUAL, OP_U_GREATER_THAN_EQUAL); },
+        (BinaryOp.LogAnd) { pass is (sk == ScalarKind.Bool) : OP_LOGICAL_AND : 0u32; },
+        (BinaryOp.LogOr)  { pass is (sk == ScalarKind.Bool) : OP_LOGICAL_OR : 0u32; }
+    }
+};
+
+pub func:spirv_unary_op = uint32(UnaryOp:uop, ScalarKind:sk) pure never fails {
+    pick (uop) {
+        (UnaryOp.Neg)    { pass raw by_scalar(sk, OP_F_NEGATE, OP_S_NEGATE, 0u32); },
+        (UnaryOp.Not)    { pass is (sk == ScalarKind.Bool) : OP_LOGICAL_NOT : 0u32; },
+        (UnaryOp.BitNot) { pass raw by_scalar(sk, 0u32, OP_NOT, OP_NOT); }
+    }
+};
+
+// Opcode of a conversion between two different numeric scalar kinds (0 when `bool` is involved or
+// the kinds are equal: those are a select, a comparison with zero, or nothing).
+pub func:spirv_numeric_cast_op = uint32(ScalarKind:from, ScalarKind:to) pure never fails {
+    if ((from == ScalarKind.Bool) || (to == ScalarKind.Bool) || (from == to)) { pass 0u32; }
+    if (from == ScalarKind.F32) { pass is (to == ScalarKind.I32) : OP_CONVERT_F_TO_S : OP_CONVERT_F_TO_U; }
+    if (to == ScalarKind.F32)   { pass is (from == ScalarKind.I32) : OP_CONVERT_S_TO_F : OP_CONVERT_U_TO_F; }
+    pass OP_BITCAST;
+};
+
+// GLSL.std.450 number of the built-ins that are exactly one extended instruction on their
+// arguments in order (0 for every other built-in).
+pub func:spirv_glsl_inst = uint32(BuiltinFunc:bf, ScalarKind:sk) pure never fails {
+    pick (bf) {
+        (BuiltinFunc.Abs)         { pass raw by_scalar(sk, GL_F_ABS, GL_S_ABS, 0u32); },
+        (BuiltinFunc.Sign)        { pass raw by_scalar(sk, GL_F_SIGN, GL_S_SIGN, 0u32); },
+        (BuiltinFunc.Min)         { pass raw by_scalar(sk, GL_N_MIN, GL_S_MIN, GL_U_MIN); },
+        (BuiltinFunc.Max)         { pass raw by_scalar(sk, GL_N_MAX, GL_S_MAX, GL_U_MAX); },
+        (BuiltinFunc.Floor)       { pass GL_FLOOR; },
+        (BuiltinFunc.Ceil)        { pass GL_CEIL; },
+        (BuiltinFunc.Round)       { pass GL_ROUND_EVEN; },     // WGSL rounds ties to even
+        (BuiltinFunc.Trunc)       { pass GL_TRUNC; },
+        (BuiltinFunc.Fract)       { pass GL_FRACT; },
+        (BuiltinFunc.Mix)         { pass GL_F_MIX; },
+        (BuiltinFunc.Step)        { pass GL_STEP; },
+        (BuiltinFunc.Smoothstep)  { pass GL_SMOOTH_STEP; },
+        (BuiltinFunc.Sqrt)        { pass GL_SQRT; },
+        (BuiltinFunc.InverseSqrt) { pass GL_INVERSE_SQRT; },
+        (BuiltinFunc.Pow)         { pass GL_POW; },
+        (BuiltinFunc.Exp)         { pass GL_EXP; },
+        (BuiltinFunc.Exp2)        { pass GL_EXP2; },
+        (BuiltinFunc.Log)         { pass GL_LOG; },
+        (BuiltinFunc.Log2)        { pass GL_LOG2; },
+        (BuiltinFunc.Sin)         { pass GL_SIN; },
+        (BuiltinFunc.Cos)         { pass GL_COS; },
+        (BuiltinFunc.Tan)         { pass GL_TAN; },
+        (BuiltinFunc.Asin)        { pass GL_ASIN; },
+        (BuiltinFunc.Acos)        { pass GL_ACOS; },
+        (BuiltinFunc.Atan)        { pass GL_ATAN; },
+        (BuiltinFunc.Atan2)       { pass GL_ATAN2; },
+        (BuiltinFunc.Length)      { pass GL_LENGTH; },
+        (BuiltinFunc.Distance)    { pass GL_DISTANCE; },
+        (BuiltinFunc.Normalize)   { pass GL_NORMALIZE; },
+        (BuiltinFunc.Cross)       { pass GL_CROSS; },
+        (BuiltinFunc.Reflect)     { pass GL_REFLECT; },
+        (BuiltinFunc.Determinant) { pass GL_DETERMINANT; },
+        (*)                       { pass 0u32; }
+    }
+};
+
+func:derivative_op = uint32(BuiltinFunc:bf) pure never fails {
+    pick (bf) {
+        (BuiltinFunc.Dpdx)         { pass OP_DPDX; },
+        (BuiltinFunc.Dpdy)         { pass OP_DPDY; },
+        (BuiltinFunc.Fwidth)       { pass OP_FWIDTH; },
+        (BuiltinFunc.DpdxFine)     { pass OP_DPDX_FINE; },
+        (BuiltinFunc.DpdyFine)     { pass OP_DPDY_FINE; },
+        (BuiltinFunc.FwidthFine)   { pass OP_FWIDTH_FINE; },
+        (BuiltinFunc.DpdxCoarse)   { pass OP_DPDX_COARSE; },
+        (BuiltinFunc.DpdyCoarse)   { pass OP_DPDY_COARSE; },
+        (BuiltinFunc.FwidthCoarse) { pass OP_FWIDTH_COARSE; },
+        (*)                        { pass 0u32; }
+    }
+};
+
+func:atomic_rmw_op = uint32(BuiltinFunc:bf, ScalarKind:sk) pure never fails {
+    pick (bf) {
+        (BuiltinFunc.AtomicAdd)      { pass OP_ATOMIC_I_ADD; },
+        (BuiltinFunc.AtomicSub)      { pass OP_ATOMIC_I_SUB; },
+        (BuiltinFunc.AtomicMax)      { pass is (sk == ScalarKind.I32) : OP_ATOMIC_S_MAX : OP_ATOMIC_U_MAX; },
+        (BuiltinFunc.AtomicMin)      { pass is (sk == ScalarKind.I32) : OP_ATOMIC_S_MIN : OP_ATOMIC_U_MIN; },
+        (BuiltinFunc.AtomicAnd)      { pass OP_ATOMIC_AND; },
+        (BuiltinFunc.AtomicOr)       { pass OP_ATOMIC_OR; },
+        (BuiltinFunc.AtomicXor)      { pass OP_ATOMIC_XOR; },
+        (BuiltinFunc.AtomicExchange) { pass OP_ATOMIC_EXCHANGE; },
+        (*)                          { pass 0u32; }
+    }
+};
+
+// Entry-point built-in values: SPIR-V `BuiltIn` number and exact type, per stage and direction.
+#[derive(Copy)]
+pub struct:SpirvBuiltinVar = {
+    bool:ok;
+    uint32:number;
+    ShaderTypeId:ty;
+};
+
+func:builtin_var = SpirvBuiltinVar(bool:ok, uint32:number, ShaderTypeId:ty) pure never fails {
+    pass SpirvBuiltinVar{ ok: ok, number: number, ty: ty };
+};
+
+pub func:spirv_builtin_var = SpirvBuiltinVar(BuiltinKind:bk, ShaderStage:st, bool:is_input) pure never fails {
+    bool:vert = (st == ShaderStage.Vertex);
+    bool:frag = (st == ShaderStage.Fragment);
+    bool:comp = (st == ShaderStage.Compute);
+    pick (bk) {
+        (BuiltinKind.Position) {
+            if (is_input) { pass raw builtin_var(frag, 15u32, TY_VEC4_F32); }                // FragCoord
+            pass raw builtin_var(vert, 0u32, TY_VEC4_F32);
+        },
+        (BuiltinKind.VertexIndex)          { pass raw builtin_var(vert && is_input, 42u32, TY_U32); },
+        (BuiltinKind.InstanceIndex)        { pass raw builtin_var(vert && is_input, 43u32, TY_U32); },
+        (BuiltinKind.FrontFacing)          { pass raw builtin_var(frag && is_input, 17u32, TY_BOOL); },
+        (BuiltinKind.FragDepth)            { pass raw builtin_var(frag && (!is_input), 22u32, TY_F32); },
+        (BuiltinKind.GlobalInvocationId)   { pass raw builtin_var(comp && is_input, 28u32, TY_VEC3_U32); },
+        (BuiltinKind.LocalInvocationId)    { pass raw builtin_var(comp && is_input, 27u32, TY_VEC3_U32); },
+        (BuiltinKind.LocalInvocationIndex) { pass raw builtin_var(comp && is_input, 29u32, TY_U32); },
+        (BuiltinKind.WorkgroupId)          { pass raw builtin_var(comp && is_input, 26u32, TY_VEC3_U32); },
+        (BuiltinKind.NumWorkgroups)        { pass raw builtin_var(comp && is_input, 24u32, TY_VEC3_U32); },
+        (BuiltinKind.None)                 { pass raw builtin_var(false, 0u32, NO_TYPE); }
+    }
+};
+
+func:storage_class_of = uint32(AddressSpace:sp) pure never fails {
+    pick (sp) {
+        (AddressSpace.Function)         { pass SC_FUNCTION; },
+        (AddressSpace.Uniform)          { pass SC_UNIFORM; },
+        (AddressSpace.StorageRead)      { pass SC_STORAGE_BUFFER; },
+        (AddressSpace.StorageReadWrite) { pass SC_STORAGE_BUFFER; },
+        (AddressSpace.PushConstant)     { pass SC_PUSH_CONSTANT; },
+        (AddressSpace.Workgroup)        { pass SC_WORKGROUP; },
+        (AddressSpace.ResourceHandle)   { pass SC_UNIFORM_CONSTANT; }
+    }
+};
+
+func:is_block_space = bool(AddressSpace:sp) pure never fails {
+    pass ((sp == AddressSpace.Uniform) || (sp == AddressSpace.StorageRead)
+        || (sp == AddressSpace.StorageReadWrite) || (sp == AddressSpace.PushConstant));
+};
+
+func:is_handle_kind = bool(ShaderTypeKind:k) pure never fails {
+    pass ((k == ShaderTypeKind.Texture2d) || (k == ShaderTypeKind.StorageTexture2d) || (k == ShaderTypeKind.Sampler));
+};
+
+// Types whose elements are reached by member or index, other than vectors.
+func:is_aggregate_kind = bool(ShaderTypeKind:k) pure never fails {
+    pass ((k == ShaderTypeKind.Struct) || (k == ShaderTypeKind.FixedArray) || (k == ShaderTypeKind.Matrix));
+};
+
+// ===========================================================================
+// Emitter State
+// ===========================================================================
+
+// Every IR type has up to seven SPIR-V declarations: undecorated, laid out under one of the three
+// block layouts, and (structs only) the same three as the outermost `Block` struct of a variable.
+fixed int64:TV_COUNT = 7i64;
+fixed int64:TV_LOGICAL = 0i64;
+fixed int64:TV_SCALAR = 1i64;
+fixed int64:TV_STD430 = 2i64;
+fixed int64:TV_STD140 = 3i64;
+fixed int64:TV_ROOT = 3i64;      // added to a layout variant
+
+func:layout_variant = int64(LayoutMode:m) pure never fails {
+    if (m == LayoutMode.ScalarVk14) { pass TV_SCALAR; }
+    if (m == LayoutMode.Std140)     { pass TV_STD140; }
+    pass TV_STD430;
+};
+
+func:variant_layout = LayoutMode(int64:v) pure never fails {
+    if (v == TV_SCALAR) { pass LayoutMode.ScalarVk14; }
+    if (v == TV_STD140) { pass LayoutMode.Std140; }
+    pass LayoutMode.Std430Wgsl;
+};
+
+fixed int32:SEC_ENTRY = 0i32;
+fixed int32:SEC_MODES = 1i32;
+fixed int32:SEC_ANNOT = 2i32;
+fixed int32:SEC_TYPES = 3i32;
+fixed int32:SEC_BODY = 4i32;
+
+// What the emitter knows about one IR instruction inside the function being emitted.
+#[derive(Copy)]
+struct:ValueInfo = {
+    uint32:id;            // SPIR-V id of the value (0 = not emitted)
+    bool:is_const;        // `id` is a module-scope constant
+    bool:needs_value;     // some use needs the value itself
+    bool:needs_temp;      // a dynamic index reads it: keep a copy in a Function variable
+    uint32:temp_var;
+    bool:by_pointer;      // an extraction read through `root`'s variable
+    bool:from_temp;       // ... through `root`'s temporary rather than its source variable
+    IrInstId:root;        // value this one is a part of (itself for a load), or none
+    int32:epoch;          // number of stores to the loaded local seen before the load
+};
+
+// One emitted SPIR-V function: an entry point, or a helper with its texture/sampler parameters
+// bound to module-scope variables.
+#[derive(Copy)]
+struct:FnInstance = {
+    int32:func_idx;
+    int32:entry_idx;      // into ir.entries, or -1 for a helper
+    uint32:id;
+    int32:next_same;      // next instance of the same IR function
+    int64:binds_start;    // one global index per parameter in `binds` (-1 = ordinary parameter)
+    int64:globals_start;  // range in `used_globals`
+    int64:globals_count;
+    int64:calls_start;    // range in `calls` (instance indices)
+    int64:calls_count;
+    IrInstId:fragment_only;
+    IrInstId:compute_only;
+    int64:io_start;       // entry points: range in `io_vars`
+    int64:io_count;
+    bool:gui_push;        // the entry point reads the `@gui_fragment` push-constant block
+    bool:writes_depth;
+};
+
+struct:SpvEmitter = {
+    int64:max_ids;
+    int64:max_words;
+    int64:next_id;
+    int64:word_count;
+    bool:too_large;
+    BundleLayout:bundle;
+
+    List<uint32>:s_entry;
+    List<uint32>:s_modes;
+    List<uint32>:s_annot;
+    List<uint32>:s_types;
+    List<uint32>:s_body;
+    uint32:glsl_set;
+    bool:uses_image_query;
+    bool:uses_derivative_control;
+    bool:uses_demote;
+
+    // Open-addressing table of the types and constants already declared.
+    List<int32>:slots;
+    List<uint32>:key_hash;
+    List<int64>:key_off;
+    List<uint32>:key_id;
+
+    List<uint32>:type_ids;            // [type * TV_COUNT + variant]
+    List<bool>:type_has_bool;
+    List<TypeLayout>:lay_scalar;
+    List<TypeLayout>:lay_std430;
+    List<TypeLayout>:lay_std140;
+
+    List<uint32>:global_ids;
+    uint32:gui_push_var;
+
+    List<ValueInfo>:vals;
+    List<int32>:local_epoch;
+    List<uint32>:local_ids;
+    List<uint32>:block_ids;
+
+    List<FnInstance>:fns;
+    List<int32>:first_instance;       // per IR function, or -1
+    List<int32>:binds;
+    List<int32>:used_globals;
+    List<int32>:calls;
+    List<uint32>:io_vars;
+
+    // Of the function being emitted
+    int64:cur_fn;
+    List<uint32>:param_ids;           // ordinary parameters: OpFunctionParameter ids
+    List<int64>:param_io;             // entry points: first input variable of each parameter
+    List<uint32>:in_vars;
+    List<uint32>:out_vars;
+    List<int32>:io_slots;             // location/index pairs taken, to refuse duplicates
+};
+
+func:zero_words = List<uint32>(int64:n) never fails {
+    List<uint32>:out = raw list_init::<uint32>(is (n > 0i64) : n : 1i64);
+    while (out.count < n) decreases (n - out.count) { drop list_push(@out, 0u32); }
+    pass out;
+};
+
+func:filled_words = List<int32>(int64:n, int32:v) never fails {
+    List<int32>:out = raw list_init::<int32>(is (n > 0i64) : n : 1i64);
+    while (out.count < n) decreases (n - out.count) { drop list_push(@out, v); }
+    pass out;
+};
+
+func:blank_value = ValueInfo() pure never fails {
+    pass ValueInfo{
+        id: 0u32, is_const: false, needs_value: false, needs_temp: false, temp_var: 0u32,
+        by_pointer: false, from_temp: false, root: NO_IR_INST, epoch: 0i32
+    };
+};
+
+func:emit_err = NIL(DiagList->:diags, DiagCode:code, SourceSpan:span, string:msg) never fails {
+    drop diag_push(diags, DiagSeverity.Error, code, span, msg);
+    pass NIL;
+};
+
+// --- Ids, Instructions & Interning -----------------------------------------
+
+// Ids stay below `max_ids`, so the bound itself is at most the cap.
+func:new_id = uint32(SpvEmitter->:em) never fails {
+    if (em.next_id >= em.max_ids) { em.too_large = true; pass 1u32; }
+    int64:id = em.next_id;
+    em.next_id = id +% 1i64;
+    pass (id =>! uint32);
+};
+
+func:sec_push = NIL(SpvEmitter->:em, int32:sec, uint32:w) never fails {
+    if (sec == SEC_BODY)       { drop list_push(@em.s_body, w); }
+    else if (sec == SEC_TYPES) { drop list_push(@em.s_types, w); }
+    else if (sec == SEC_ANNOT) { drop list_push(@em.s_annot, w); }
+    else if (sec == SEC_ENTRY) { drop list_push(@em.s_entry, w); }
+    else                       { drop list_push(@em.s_modes, w); }
+    pass NIL;
+};
+
+// Appends one instruction: the opcode word, `head_n` (0..2) of `h0`, `h1`, then `rest`. Over the word
+// caps it sets `too_large` and writes nothing, so a hostile module cannot grow the buffers; the
+// emission loops test the flag and stop.
+func:put = NIL(
+    SpvEmitter->:em, int32:sec, uint32:op, int64:head_n, uint32:h0, uint32:h1, fixed uint32[]:rest
+) never fails {
+    int64:wc = 1i64 +% head_n +% rest.len;
+    if ((wc > SPIRV_MAX_INST_WORDS) || ((em.word_count +% wc) > em.max_words)) {
+        em.too_large = true;
+        pass NIL;
+    }
+    em.word_count = em.word_count +% wc;
+    drop sec_push(em, sec, raw spirv_op_word(op, wc));
+    if (head_n >= 1i64) { drop sec_push(em, sec, h0); }
+    if (head_n >= 2i64) { drop sec_push(em, sec, h1); }
+    int64:n = rest.len;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        drop sec_push(em, sec, rest[i]);
+        i = i +% 1i64;
+    }
+    pass NIL;
+};
+
+// Function-body instruction with a result, `n` (0..4) operands.
+func:val_op = uint32(
+    SpvEmitter->:em, uint32:op, uint32:ty, int64:n, uint32:a, uint32:b, uint32:c, uint32:d
+) never fails {
+    uint32:id = raw new_id(em);
+    uint32[4]:w = [a, b, c, d];
+    drop put(em, SEC_BODY, op, 2i64, ty, id, w[0i64...n]);
+    pass id;
+};
+
+func:val_ops = uint32(SpvEmitter->:em, uint32:op, uint32:ty, fixed uint32[]:operands) never fails {
+    uint32:id = raw new_id(em);
+    drop put(em, SEC_BODY, op, 2i64, ty, id, operands);
+    pass id;
+};
+
+// Function-body instruction without a result, `n` (0..4) operands.
+func:eff_op = NIL(SpvEmitter->:em, uint32:op, int64:n, uint32:a, uint32:b, uint32:c, uint32:d) never fails {
+    uint32[4]:w = [a, b, c, d];
+    drop put(em, SEC_BODY, op, 0i64, 0u32, 0u32, w[0i64...n]);
+    pass NIL;
+};
+
+func:decorate = NIL(SpvEmitter->:em, uint32:target, uint32:dec, bool:has_arg, uint32:arg) never fails {
+    uint32[1]:w = [arg];
+    drop put(em, SEC_ANNOT, OP_DECORATE, 2i64, target, dec, w[0i64...(is (has_arg) : 1i64 : 0i64)]);
+    pass NIL;
+};
+
+func:hash_key = uint32(uint32:op, fixed uint32[]:key) never fails {
+    uint32:h = 2166136261u32 ^ op;
+    int64:n = key.len;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        h = (h ^ key[i]) *% 16777619u32;
+        h = h ^ (h >> 15u32);
+        i = i +% 1i64;
+    }
+    pass h;
+};
+
+// Whether the declaration at `off` in the types section is `op` over `key`, ignoring its result id.
+func:same_key = bool(SpvEmitter->:em, int64:off, uint32:op, bool:typed, fixed uint32[]:key) never fails {
+    int64:n = key.len;
+    if (em.s_types[off] != (raw spirv_op_word(op, n +% 2i64))) { pass false; }
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        // A constant's type comes before its result id, everything else after it.
+        int64:at = is (typed && (i == 0i64)) : 1i64 : (i +% 2i64);
+        if (em.s_types[off +% at] != key[i]) { pass false; }
+        i = i +% 1i64;
+    }
+    pass true;
+};
+
+// Declares a type or constant once. `key` is every operand except the result id; for a constant
+// (`typed`) the first one is its type.
+func:intern = uint32(SpvEmitter->:em, uint32:op, bool:typed, fixed uint32[]:key) never fails {
+    uint32:h = raw hash_key(op, key);
+    int64:cap = em.slots.count;
+    int64:pos = (h => int64) & (cap -% 1i64);
+    int64:probes = cap;
+    while (probes > 0i64) decreases probes {
+        probes = probes -% 1i64;
+        int64:e = em.slots[pos] => int64;
+        if (e == 0i64) { break; }
+        if ((em.key_hash[e -% 1i64] == h) && (raw same_key(em, em.key_off[e -% 1i64], op, typed, key))) {
+            pass em.key_id[e -% 1i64];
+        }
+        pos = (pos +% 1i64) & (cap -% 1i64);
+    }
+
+    uint32:id = raw new_id(em);
+    int64:off = em.s_types.count;
+    if (typed) { drop put(em, SEC_TYPES, op, 2i64, key[0i64], id, key[1i64...key.len]); }
+    else       { drop put(em, SEC_TYPES, op, 1i64, id, 0u32, key); }
+    if (em.too_large) { pass id; }
+
+    drop list_push(@em.key_hash, h);
+    drop list_push(@em.key_off, off);
+    drop list_push(@em.key_id, id);
+    em.slots[pos] = em.key_id.count =>! int32;
+
+    // Keep the table at most half full.
+    if ((em.key_id.count * 2i64) > cap) {
+        int64:ncap = cap * 2i64;
+        List<int32>:grown = raw filled_words(ncap, 0i32);
+        int64:k = 0i64;
+        while (k < em.key_id.count) decreases (em.key_id.count - k) {
+            int64:q = (em.key_hash[k] => int64) & (ncap -% 1i64);
+            int64:left = ncap;
+            while ((left > 0i64) && (grown[q] != 0i32)) decreases left {
+                left = left -% 1i64;
+                q = (q +% 1i64) & (ncap -% 1i64);
+            }
+            grown[q] = (k +% 1i64) =>! int32;
+            k = k +% 1i64;
+        }
+        em.slots = move(grown);
+    }
+    pass id;
+};
+
+// --- Scalar Types, Pointers & Constants ------------------------------------
+
+func:ty_void = uint32(SpvEmitter->:em) never fails {
+    uint32[1]:k = [0u32];
+    pass raw intern(em, OP_TYPE_VOID, false, k[0i64...0i64]);
+};
+
+func:ty_scalar = uint32(SpvEmitter->:em, ScalarKind:sk) never fails {
+    uint32[2]:k = [32u32, 0u32];
+    pick (sk) {
+        (ScalarKind.Bool) { pass raw intern(em, OP_TYPE_BOOL, false, k[0i64...0i64]); },
+        (ScalarKind.I32)  { k[1i64] = 1u32; pass raw intern(em, OP_TYPE_INT, false, k[0i64...2i64]); },
+        (ScalarKind.U32)  { pass raw intern(em, OP_TYPE_INT, false, k[0i64...2i64]); },
+        (ScalarKind.F32)  { pass raw intern(em, OP_TYPE_FLOAT, false, k[0i64...1i64]); }
+    }
+};
+
+// `lanes == 1` is the scalar itself.
+func:ty_vector = uint32(SpvEmitter->:em, ScalarKind:sk, int32:lanes) never fails {
+    uint32:sc = raw ty_scalar(em, sk);
+    if (lanes <= 1i32) { pass sc; }
+    uint32[2]:k = [sc, lanes =>! uint32];
+    pass raw intern(em, OP_TYPE_VECTOR, false, k[0i64...2i64]);
+};
+
+func:ty_pointer = uint32(SpvEmitter->:em, uint32:storage_class, uint32:pointee) never fails {
+    uint32[2]:k = [storage_class, pointee];
+    pass raw intern(em, OP_TYPE_POINTER, false, k[0i64...2i64]);
+};
+
+func:const_bits = uint32(SpvEmitter->:em, ScalarKind:sk, uint32:bits) never fails {
+    uint32:ty = raw ty_scalar(em, sk);
+    uint32[2]:k = [ty, bits];
+    if (sk == ScalarKind.Bool) {
+        pass raw intern(em, is (bits != 0u32) : OP_CONSTANT_TRUE : OP_CONSTANT_FALSE, true, k[0i64...1i64]);
+    }
+    pass raw intern(em, OP_CONSTANT, true, k[0i64...2i64]);
+};
+
+func:const_u32 = uint32(SpvEmitter->:em, uint32:v) never fails {
+    pass raw const_bits(em, ScalarKind.U32, v);
+};
+
+func:const_null = uint32(SpvEmitter->:em, uint32:ty) never fails {
+    uint32[1]:k = [ty];
+    pass raw intern(em, OP_CONSTANT_NULL, true, k[0i64...1i64]);
+};
+
+// The constant `bits` in every lane of a scalar or vector.
+func:const_splat = uint32(SpvEmitter->:em, ScalarKind:sk, int32:lanes, uint32:bits) never fails {
+    uint32:c = raw const_bits(em, sk, bits);
+    if (lanes <= 1i32) { pass c; }
+    uint32:ty = raw ty_vector(em, sk, lanes);
+    uint32[5]:k = [ty, c, c, c, c];
+    pass raw intern(em, OP_CONSTANT_COMPOSITE, true, k[0i64...((lanes => int64) +% 1i64)]);
+};
+
+// Creates a Function-storage or module-scope variable. Only `Workgroup` variables take an
+// initializer: WGSL zero-initializes them, and a zeroed one needs no barrier-guarded prologue.
+func:new_variable = uint32(SpvEmitter->:em, int32:sec, uint32:storage_class, uint32:pointee) never fails {
+    uint32:pty = raw ty_pointer(em, storage_class, pointee);
+    uint32[2]:w = [storage_class, 0u32];
+    int64:n = 1i64;
+    if (storage_class == SC_WORKGROUP) { w[1i64] = raw const_null(em, pointee); n = 2i64; }
+    uint32:id = raw new_id(em);
+    drop put(em, sec, OP_VARIABLE, 2i64, pty, id, w[0i64...n]);
+    pass id;
+};
+
+// --- Types -----------------------------------------------------------------
+
+func:type_layout = TypeLayout(SpvEmitter->:em, int64:variant, int64:ty_i) never fails {
+    if (variant == TV_SCALAR) { pass em.lay_scalar[ty_i]; }
+    if (variant == TV_STD140) { pass em.lay_std140[ty_i]; }
+    pass em.lay_std430[ty_i];
+};
+
+func:decorate_member = NIL(
+    SpvEmitter->:em, uint32:struct_id, int64:member, uint32:dec, bool:has_arg, uint32:arg
+) never fails {
+    uint32[2]:w = [dec, arg];
+    drop put(em, SEC_ANNOT, OP_MEMBER_DECORATE, 2i64, struct_id, member =>! uint32, w[0i64...(is (has_arg) : 2i64 : 1i64)]);
+    pass NIL;
+};
+
+func:declare_struct = uint32(
+    SpvEmitter->:em, NpkShaderIR->:ir, ModuleLayoutPlan->:plan, int64:ty_i, int64:variant, fixed uint32[]:members
+) {
+    uint32:id = raw new_id(em);
+    drop put(em, SEC_TYPES, OP_TYPE_STRUCT, 1i64, id, 0u32, members);
+    if (variant == TV_LOGICAL) { pass id; }
+
+    bool:is_root = (variant > TV_ROOT);
+    int64:lv = is (is_root) : (variant -% TV_ROOT) : variant;
+    int32:pi = raw find_struct_layout_plan(plan, ShaderTypeId{ id: ty_i =>! int32 }, raw variant_layout(lv));
+    if (pi < 0i32) { fail EShdLayout; }
+    StructLayoutPlan:sp = plan.structs[pi => int64];
+    if ((sp.field_count => int64) != members.len) { fail EShdLayout; }
+    int64:fc = sp.field_count => int64;
+    int64:k = 0i64;
+    while (k < fc) decreases (fc - k) {
+        FieldLayout:fl = plan.fields[(sp.field_start => int64) +% k];
+        drop decorate_member(em, id, k, DEC_OFFSET, true, fl.offset_bytes =>! uint32);
+        // A matrix, or an array of them at any depth, carries its stride on the struct member.
+        int64:mt = fl.ty.id => int64;
+        int64:hops = ir.types.types.count;
+        while (((ir.types.types[mt].kind == ShaderTypeKind.FixedArray) || (ir.types.types[mt].kind == ShaderTypeKind.RuntimeArray))
+            && (hops > 0i64)) decreases hops {
+            hops = hops -% 1i64;
+            mt = ir.types.types[mt].elem_type.id => int64;
+        }
+        if (ir.types.types[mt].kind == ShaderTypeKind.Matrix) {
+            TypeLayout:ml = raw type_layout(em, lv, mt);
+            drop decorate_member(em, id, k, DEC_COL_MAJOR, false, 0u32);
+            drop decorate_member(em, id, k, DEC_MATRIX_STRIDE, true, ml.matrix_stride =>! uint32);
+        }
+        k = k +% 1i64;
+    }
+    if (is_root) { drop decorate(em, id, DEC_BLOCK, false, 0u32); }
+    pass id;
+};
+
+// SPIR-V id of an IR type in one variant. The arena lists every type after its element types, so a
+// work stack that resolves missing elements first always finishes.
+func:spv_type = uint32(
+    SpvEmitter->:em, NpkShaderIR->:ir, ModuleLayoutPlan->:plan, ShaderTypeId:ty, int64:variant
+) {
+    int64:root_key = (ty.id => int64) *% TV_COUNT +% variant;
+    if ((root_key < 0i64) || (root_key >= em.type_ids.count)) { fail EShdIrInvalid; }
+    if (em.type_ids[root_key] != 0u32) { pass em.type_ids[root_key]; }
+
+    List<int64>:work = raw list_init::<int64>(8i64);
+    drop list_push(@work, root_key);
+    int64:fuel = em.type_ids.count * 2i64 +% 2i64;
+    while ((work.count > 0i64) && (fuel > 0i64)) decreases fuel {
+        fuel = fuel -% 1i64;
+        int64:key = work[work.count -% 1i64];
+        int64:ti = key / TV_COUNT;
+        int64:v = key % TV_COUNT;
+        int64:cv = is (v > TV_ROOT) : (v -% TV_ROOT) : v;     // elements of a block are never blocks
+        ShaderType:t = ir.types.types[ti];
+        // `bool` has no bit pattern in SPIR-V, so in a block it is a `u32` (section 3).
+        ScalarKind:sk = is ((v != TV_LOGICAL) && (t.scalar == ScalarKind.Bool)) : ScalarKind.U32 : t.scalar;
+        int64:missing = -1i64;
+        uint32:made = 0u32;
+
+        pick (t.kind) {
+            (ShaderTypeKind.Void)   { made = raw ty_void(em); },
+            (ShaderTypeKind.Scalar) { made = raw ty_scalar(em, sk); },
+            (ShaderTypeKind.Atomic) { made = raw ty_scalar(em, t.scalar); },
+            (ShaderTypeKind.Vector) { made = raw ty_vector(em, sk, t.lanes); },
+            (ShaderTypeKind.Matrix) {
+                uint32:col = raw ty_vector(em, ScalarKind.F32, t.lanes);
+                uint32[2]:k = [col, t.cols =>! uint32];
+                made = raw intern(em, OP_TYPE_MATRIX, false, k[0i64...2i64]);
+            },
+            (ShaderTypeKind.FixedArray) {
+                int64:ek = (t.elem_type.id => int64) *% TV_COUNT +% cv;
+                if (em.type_ids[ek] == 0u32) { missing = ek; }
+                else {
+                    uint32:len_id = raw const_u32(em, t.arr_len =>! uint32);
+                    uint32[2]:w = [em.type_ids[ek], len_id];
+                    made = raw new_id(em);
+                    drop put(em, SEC_TYPES, OP_TYPE_ARRAY, 1i64, made, 0u32, w[0i64...2i64]);
+                    if (cv != TV_LOGICAL) {
+                        drop decorate(em, made, DEC_ARRAY_STRIDE, true, (raw type_layout(em, cv, ti)).array_stride =>! uint32);
+                    }
+                }
+            },
+            (ShaderTypeKind.RuntimeArray) {
+                if (cv == TV_LOGICAL) { fail EShdIrInvalid; }
+                int64:ek = (t.elem_type.id => int64) *% TV_COUNT +% cv;
+                if (em.type_ids[ek] == 0u32) { missing = ek; }
+                else {
+                    uint32[1]:w = [em.type_ids[ek]];
+                    made = raw new_id(em);
+                    drop put(em, SEC_TYPES, OP_TYPE_RUNTIME_ARRAY, 1i64, made, 0u32, w[0i64...1i64]);
+                    drop decorate(em, made, DEC_ARRAY_STRIDE, true, (raw type_layout(em, cv, ti)).array_stride =>! uint32);
+                }
+            },
+            (ShaderTypeKind.Struct) {
+                StructTypeMeta:sm = ir.types.structs[t.struct_idx => int64];
+                List<uint32>:members = raw list_init::<uint32>(8i64);
+                int64:fc = sm.field_count => int64;
+                int64:k = 0i64;
+                while ((k < fc) && (missing < 0i64)) decreases (fc - k) {
+                    int64:fk = (ir.types.fields[(sm.field_start => int64) +% k].ty.id => int64) *% TV_COUNT +% cv;
+                    if (em.type_ids[fk] == 0u32) { missing = fk; }
+                    else { drop list_push(@members, em.type_ids[fk]); }
+                    k = k +% 1i64;
+                }
+                if (missing < 0i64) {
+                    made = relay declare_struct(em, ir, plan, ti, v, members[0i64...members.count]);
+                }
+            },
+            (ShaderTypeKind.Texture2d) {
+                ScalarKind:tk = ScalarKind.F32;
+                if (t.tex_sample == TextureSampleKind.SampleI32) { tk = ScalarKind.I32; }
+                if (t.tex_sample == TextureSampleKind.SampleU32) { tk = ScalarKind.U32; }
+                uint32:sc = raw ty_scalar(em, tk);
+                uint32[7]:k = [sc, 1u32, 0u32, 0u32, 0u32, 1u32, 0u32];   // 2D, sampled, format unknown
+                made = raw intern(em, OP_TYPE_IMAGE, false, k[0i64...7i64]);
+            },
+            (ShaderTypeKind.StorageTexture2d) {
+                uint32:fmt = 4u32;                                                            // Rgba8
+                if (t.tex_fmt == StorageTexFormat.Rgba16Float) { fmt = 2u32; }
+                if (t.tex_fmt == StorageTexFormat.R32Float)    { fmt = 3u32; }
+                if (t.tex_fmt == StorageTexFormat.R32Uint)     { fmt = 33u32; }
+                uint32:sc = raw ty_scalar(em, is (t.tex_fmt == StorageTexFormat.R32Uint) : ScalarKind.U32 : ScalarKind.F32);
+                uint32[7]:k = [sc, 1u32, 0u32, 0u32, 0u32, 2u32, fmt];
+                made = raw intern(em, OP_TYPE_IMAGE, false, k[0i64...7i64]);
+            },
+            (ShaderTypeKind.Sampler) {
+                uint32[1]:k = [0u32];
+                made = raw intern(em, OP_TYPE_SAMPLER, false, k[0i64...0i64]);
+            }
+        }
+
+        if (missing >= 0i64) {
+            drop list_push(@work, missing);
+        } else {
+            em.type_ids[key] = made;
+            discard(raw list_pop(@work));
+        }
+    }
+    if (em.type_ids[root_key] == 0u32) { fail EShdIrInvalid; }
+    pass em.type_ids[root_key];
+};
+
+// --- Module-Scope Variables ------------------------------------------------
+
+func:global_variant = int64(SpvEmitter->:em, AddressSpace:sp) never fails {
+    if (!(raw is_block_space(sp))) { pass TV_LOGICAL; }
+    pass raw layout_variant(raw layout_mode_for_space(em.bundle, sp));
+};
+
+// Declares the variable on first use and records that the current function uses it.
+func:use_global = uint32(
+    SpvEmitter->:em, NpkShaderIR->:ir, ModuleLayoutPlan->:plan, int64:gi, DiagList->:diags
+) {
+    if ((gi < 0i64) || (gi >= ir.globals.count)) { fail EShdIrInvalid; }
+    drop list_push(@em.used_globals, gi =>! int32);
+    if (em.global_ids[gi] != 0u32) { pass em.global_ids[gi]; }
+
+    IrGlobal:g = ir.globals[gi];
+    bool:is_block = raw is_block_space(g.space);
+    bool:is_bound = (is_block && (g.space != AddressSpace.PushConstant)) || (g.space == AddressSpace.ResourceHandle);
+    if (is_bound && (!g.has_binding)) {
+        drop emit_err(diags, DiagCode.EShdLayout, g.span, "resource variable needs @group and @binding");
+        fail EShdLayout;
+    }
+    int64:variant = raw global_variant(em, g.space);
+    if (is_block) { variant = variant +% TV_ROOT; }
+    uint32:ty = relay spv_type(em, ir, plan, g.ty, variant);
+    uint32:id = raw new_variable(em, SEC_TYPES, raw storage_class_of(g.space), ty);
+    if (is_bound) {
+        drop decorate(em, id, DEC_DESCRIPTOR_SET, true, g.group);
+        drop decorate(em, id, DEC_BINDING, true, g.binding);
+    }
+    if (g.space == AddressSpace.StorageRead) { drop decorate(em, id, DEC_NON_WRITABLE, false, 0u32); }
+    if (ir.types.types[g.ty.id => int64].kind == ShaderTypeKind.StorageTexture2d) {
+        drop decorate(em, id, DEC_NON_READABLE, false, 0u32);    // NpkSL storage textures are write-only
+    }
+    em.global_ids[gi] = id;
+    pass id;
+};
+
+// The `rect_px` / `time_s` push-constant block of section 2.4 (offsets 0 and 8).
+func:use_gui_push = uint32(SpvEmitter->:em) never fails {
+    em.fns[em.cur_fn].gui_push = true;
+    if (em.gui_push_var != 0u32) { pass em.gui_push_var; }
+    uint32:v2 = raw ty_vector(em, ScalarKind.F32, 2i32);
+    uint32:f = raw ty_scalar(em, ScalarKind.F32);
+    uint32:st = raw new_id(em);
+    uint32[2]:w = [v2, f];
+    drop put(em, SEC_TYPES, OP_TYPE_STRUCT, 1i64, st, 0u32, w[0i64...2i64]);
+    drop decorate_member(em, st, 0i64, DEC_OFFSET, true, 0u32);
+    drop decorate_member(em, st, 1i64, DEC_OFFSET, true, 8u32);
+    drop decorate(em, st, DEC_BLOCK, false, 0u32);
+    em.gui_push_var = raw new_variable(em, SEC_TYPES, SC_PUSH_CONSTANT, st);
+    pass em.gui_push_var;
+};
+
+// --- Block Layout <-> Logical Values ---------------------------------------
+
+// Converts a value that needs no per-member work: `bool`s to and from `u32`, and whole aggregates
+// without a `bool`, which differ in decorations only.
+func:convert_simple = uint32(
+    SpvEmitter->:em, NpkShaderIR->:ir, ModuleLayoutPlan->:plan,
+    uint32:v, ShaderTypeId:ty, int64:variant, bool:to_logical
+) {
+    ShaderType:t = ir.types.types[ty.id => int64];
+    if ((t.kind == ShaderTypeKind.Struct) || (t.kind == ShaderTypeKind.FixedArray)) {
+        uint32:dst = relay spv_type(em, ir, plan, ty, is (to_logical) : TV_LOGICAL : variant);
+        pass raw val_op(em, OP_COPY_LOGICAL, dst, 1i64, v, 0u32, 0u32, 0u32);
+    }
+    if (((t.kind == ShaderTypeKind.Scalar) || (t.kind == ShaderTypeKind.Vector)) && (t.scalar == ScalarKind.Bool)) {
+        uint32:u_ty = raw ty_vector(em, ScalarKind.U32, t.lanes);
+        uint32:zero = raw const_null(em, u_ty);
+        if (to_logical) {
+            uint32:b_ty = raw ty_vector(em, ScalarKind.Bool, t.lanes);
+            pass raw val_op(em, OP_I_NOT_EQUAL, b_ty, 2i64, v, zero, 0u32, 0u32);
+        }
+        uint32:one = raw const_splat(em, ScalarKind.U32, t.lanes, 1u32);
+        pass raw val_op(em, OP_SELECT, u_ty, 3i64, v, one, zero, 0u32);
+    }
+    pass v;
+};
+
+#[derive(Copy)]
+struct:ConvertFrame = {
+    ShaderTypeId:ty;
+    uint32:v;
+    int64:next;
+    int64:count;
+};
+
+func:element_type = ShaderTypeId(NpkShaderIR->:ir, ShaderTypeId:ty, int64:k) never fails {
+    ShaderType:t = ir.types.types[ty.id => int64];
+    if (t.kind == ShaderTypeKind.Struct) {
+        pass ir.types.fields[(ir.types.structs[t.struct_idx => int64].field_start => int64) +% k].ty;
+    }
+    pass t.elem_type;
+};
+
+func:element_count = int64(NpkShaderIR->:ir, ShaderTypeId:ty) never fails {
+    ShaderType:t = ir.types.types[ty.id => int64];
+    if (t.kind == ShaderTypeKind.Struct) { pass (ir.types.structs[t.struct_idx => int64].field_count => int64); }
+    pass (t.arr_len => int64);
+};
+
+func:needs_member_convert = bool(SpvEmitter->:em, NpkShaderIR->:ir, ShaderTypeId:ty) never fails {
+    ShaderTypeKind:k = ir.types.types[ty.id => int64].kind;
+    pass (((k == ShaderTypeKind.Struct) || (k == ShaderTypeKind.FixedArray)) && em.type_has_bool[ty.id => int64]);
+};
+
+// Converts a value between its block declaration (`variant`) and its logical one.
+func:convert_value = uint32(
+    SpvEmitter->:em, NpkShaderIR->:ir, ModuleLayoutPlan->:plan,
+    uint32:v, ShaderTypeId:ty, int64:variant, bool:to_logical
+) {
+    if (variant == TV_LOGICAL) { pass v; }
+    if (!(raw needs_member_convert(em, ir, ty))) {
+        pass relay convert_simple(em, ir, plan, v, ty, variant, to_logical);
+    }
+
+    // Only the outermost struct can be the `Block` declaration; its members never are.
+    int64:inner = is (variant > TV_ROOT) : (variant -% TV_ROOT) : variant;
+    List<ConvertFrame>:frames = raw list_init::<ConvertFrame>(8i64);
+    List<uint32>:done = raw list_init::<uint32>(16i64);
+    drop list_push(@frames, ConvertFrame{ ty: ty, v: v, next: 0i64, count: raw element_count(ir, ty) });
+    // Every step writes an instruction, so `too_large` ends the loop long before the fuel does. The
+    // value returned then no longer matters: the module is not going to be emitted.
+    int64:fuel = em.max_words;
+    while ((frames.count > 0i64) && (fuel > 0i64)) decreases fuel {
+        fuel = fuel -% 1i64;
+        if (em.too_large) { pass v; }
+        int64:top = frames.count -% 1i64;
+        ConvertFrame:fr = frames[top];
+        if (fr.next >= fr.count) {
+            int64:base = done.count -% fr.count;
+            int64:to = is (to_logical) : TV_LOGICAL : (is (top == 0i64) : variant : inner);
+            uint32:dst = relay spv_type(em, ir, plan, fr.ty, to);
+            uint32:whole = raw val_ops(em, OP_COMPOSITE_CONSTRUCT, dst, done[base...done.count]);
+            drop list_truncate(@done, base);
+            drop list_push(@done, whole);
+            discard(raw list_pop(@frames));
+            continue;
+        }
+        frames[top].next = fr.next +% 1i64;
+        ShaderTypeId:et = raw element_type(ir, fr.ty, fr.next);
+        uint32:src = relay spv_type(em, ir, plan, et, is (to_logical) : inner : TV_LOGICAL);
+        uint32:ev = raw val_op(em, OP_COMPOSITE_EXTRACT, src, 2i64, fr.v, fr.next =>! uint32, 0u32, 0u32);
+        if (raw needs_member_convert(em, ir, et)) {
+            drop list_push(@frames, ConvertFrame{ ty: et, v: ev, next: 0i64, count: raw element_count(ir, et) });
+        } else {
+            uint32:cv = relay convert_simple(em, ir, plan, ev, et, inner, to_logical);
+            drop list_push(@done, cv);
+        }
+    }
+    if ((frames.count != 0i64) || (done.count != 1i64)) { fail EShdIrInvalid; }
+    pass done[0i64];
+};
+
+// --- Structured Block Order ------------------------------------------------
+
+struct:BlockPlan = {
+    List<int32>:order;        // blocks to emit, relative to the function's first
+    List<int32>:reachable;    // 1 = control can reach the block
+    List<int32>:latch_of;     // loop header whose continue target this is, or -1
+    List<int32>:demote_to;    // where a `discard` block continues, or -1 to return
+    bool:entry_is_target;     // something branches to the first block
+};
+
+func:successor_count = int64(IrBlock:b) never fails {
+    pick (b.term_kind) {
+        (IrTermKind.TermBranch)     { pass 1i64; },
+        (IrTermKind.TermLoop)       { pass 1i64; },
+        (IrTermKind.TermCondBranch) { pass 2i64; },
+        (IrTermKind.TermSwitch)     { pass (1i64 +% (b.case_count => int64)); },
+        (*)                         { pass 0i64; }
+    }
+};
+
+func:successor = IrBlockId(NpkShaderIR->:ir, IrBlock:b, int64:k) never fails {
+    if (k == 0i64) { pass b.target0; }
+    if (b.term_kind == IrTermKind.TermCondBranch) { pass b.target1; }
+    pass ir.switch_cases[(b.case_start => int64) +% k -% 1i64].target;
+};
+
+// Emission order: reverse postorder of the control-flow graph with an edge from each header to its
+// merge block and continue target, the merge visited first. That puts every block after the blocks
+// that dominate it, a loop's continue target after its body, and a merge block after its construct,
+// and it keeps the merge and continue blocks SPIR-V needs even where control cannot reach them.
+func:plan_blocks = BlockPlan(NpkShaderIR->:ir, IrFunc:f) {
+    int64:b0 = f.block_start => int64;
+    int64:bn = f.block_count => int64;
+    BlockPlan:bp = BlockPlan{
+        order: raw list_init::<int32>(bn),
+        reachable: raw filled_words(bn, 0i32),
+        latch_of: raw filled_words(bn, -1i32),
+        demote_to: raw filled_words(bn, -1i32),
+        entry_is_target: false
+    };
+
+    // 1. Blocks control can reach.
+    List<int32>:work = raw list_init::<int32>(bn);
+    bp.reachable[0i64] = 1i32;
+    drop list_push(@work, 0i32);
+    int64:head = 0i64;
+    while ((head < work.count) && (head < bn)) decreases (bn - head) {
+        IrBlock:b = ir.blocks[b0 +% (work[head] => int64)];
+        int64:sn = raw successor_count(b);
+        int64:k = 0i64;
+        while (k < sn) decreases (sn - k) {
+            int64:t = ((raw successor(ir, b, k)).id => int64) -% b0;
+            if ((t < 0i64) || (t >= bn)) { fail EShdIrInvalid; }
+            if (t == 0i64) { bp.entry_is_target = true; }
+            if (bp.reachable[t] == 0i32) {
+                bp.reachable[t] = 1i32;
+                drop list_push(@work, t =>! int32);
+            }
+            k = k +% 1i64;
+        }
+        if (b.term_kind == IrTermKind.TermLoop) {
+            bp.latch_of[(b.target1.id => int64) -% b0] = work[head];
+        }
+        head = head +% 1i64;
+    }
+
+    // 2. Postorder with the structural edges. Successors come out in reverse of the order they are
+    //    visited in, so the merge goes first and the `then` arm last.
+    List<int32>:seen = raw filled_words(bn, 0i32);
+    List<int32>:stk = raw list_init::<int32>(16i64);
+    List<int64>:cursor = raw list_init::<int64>(16i64);
+    List<int32>:post = raw list_init::<int32>(bn);
+    drop list_push(@stk, 0i32);
+    drop list_push(@cursor, 0i64);
+    seen[0i64] = 1i32;
+    int64:fuel = (bn +% ir.switch_cases.count) *% 4i64 +% 4i64;
+    while ((stk.count > 0i64) && (fuel > 0i64)) decreases fuel {
+        fuel = fuel -% 1i64;
+        int64:top = stk.count -% 1i64;
+        int64:u = stk[top] => int64;
+        IrBlock:b = ir.blocks[b0 +% u];
+        int64:sn = raw successor_count(b);
+        int64:extra = 0i64;
+        if (b.term_kind == IrTermKind.TermLoop) { extra = 2i64; }
+        if (b.term_kind == IrTermKind.TermSwitch) { extra = 1i64; }
+        if ((b.term_kind == IrTermKind.TermCondBranch) && (bp.latch_of[u] < 0i32)) { extra = 1i64; }
+        if (bp.reachable[u] == 0i32) { sn = 0i64; extra = 0i64; }
+
+        int64:c = cursor[top];
+        if (c >= (sn +% extra)) {
+            drop list_push(@post, u =>! int32);
+            discard(raw list_pop(@stk));
+            discard(raw list_pop(@cursor));
+            continue;
+        }
+        cursor[top] = c +% 1i64;
+        IrBlockId:nxt = b.merge_blk;
+        if (c >= extra)     { nxt = raw successor(ir, b, sn -% 1i64 -% (c -% extra)); }
+        else if (c == 1i64) { nxt = b.target1; }                     // a loop's continue target
+        int64:t = (nxt.id => int64) -% b0;
+        if ((t < 0i64) || (t >= bn)) { fail EShdIrInvalid; }
+        if (seen[t] == 0i32) {
+            seen[t] = 1i32;
+            drop list_push(@stk, t =>! int32);
+            drop list_push(@cursor, 0i64);
+        }
+    }
+    if (stk.count != 0i64) { fail EShdIrInvalid; }
+    int64:pi = post.count -% 1i64;
+    while (pi >= 0i64) decreases (pi + 1i64) {
+        drop list_push(@bp.order, post[pi]);
+        pi = pi -% 1i64;
+    }
+
+    // 3. The merge block of the innermost `if`/`switch` around each block, within its loop. A
+    //    demoted invocation goes on running there, as WGSL's `discard` says it does.
+    List<int32>:around = raw filled_words(bn, -2i32);                // -2 = not known yet, -1 = none
+    around[0i64] = -1i32;
+    int64:oi = 0i64;
+    while (oi < bp.order.count) decreases (bp.order.count - oi) {
+        int64:u = bp.order[oi] => int64;
+        oi = oi +% 1i64;
+        if (bp.reachable[u] == 0i32) { continue; }
+        IrBlock:b = ir.blocks[b0 +% u];
+        int32:here = is (around[u] == -2i32) : -1i32 : around[u];
+        int32:inside = here;
+        if (b.term_kind == IrTermKind.TermLoop) {
+            int64:m = (b.merge_blk.id => int64) -% b0;
+            if (around[m] == -2i32) { around[m] = here; }
+            around[(b.target1.id => int64) -% b0] = -1i32;
+            inside = -1i32;
+        } else if ((b.term_kind == IrTermKind.TermSwitch)
+            || ((b.term_kind == IrTermKind.TermCondBranch) && (bp.latch_of[u] < 0i32))) {
+            int64:m = (b.merge_blk.id => int64) -% b0;
+            if (around[m] == -2i32) { around[m] = here; }
+            inside = m =>! int32;
+        } else if ((b.term_kind == IrTermKind.TermDiscard) && (here >= 0i32)) {
+            int64:m = here => int64;
+            if ((bp.reachable[m] != 0i32) && (ir.blocks[b0 +% m].term_kind != IrTermKind.TermUnreachable)) {
+                bp.demote_to[u] = here;
+            }
+        }
+        int64:sn = raw successor_count(b);
+        int64:k = 0i64;
+        while (k < sn) decreases (sn - k) {
+            int64:t = ((raw successor(ir, b, k)).id => int64) -% b0;
+            if (around[t] == -2i32) { around[t] = inside; }
+            k = k +% 1i64;
+        }
+    }
+    pass bp;
+};
+
+// --- Which Values Are Needed, and From Where -------------------------------
+
+func:need_value = NIL(SpvEmitter->:em, IrInstId:x) never fails {
+    if (x.id >= 0i32) { em.vals[x.id => int64].needs_value = true; }
+    pass NIL;
+};
+
+// Whether reading part of `x` through a pointer still gives the value `x` had when it was loaded.
+func:pointer_still_valid = bool(SpvEmitter->:em, NpkShaderIR->:ir, IrInstId:x, IrBlockId:at) never fails {
+    ValueInfo:xv = em.vals[x.id => int64];
+    if (xv.root.id < 0i32) { pass false; }
+    if (xv.from_temp) { pass true; }
+    IrInst:ri = ir.insts[xv.root.id => int64];
+    if (ri.op != IrOp.LocalLoad) { pass true; }          // uniform and push-constant memory never changes
+    pass ((ri.parent_block.id == at.id)
+        && (em.vals[xv.root.id => int64].epoch == em.local_epoch[ri.imm_i32 => int64]));
+};
+
+// Marks, for every instruction of the function, whether its value is needed, and routes member and
+// element reads of whole-aggregate loads to the memory they came from. `gui_params` is the parameter
+// index a `@gui_fragment` entry reads from its uniform block, or -1.
+func:analyze_values = NIL(
+    SpvEmitter->:em, NpkShaderIR->:ir, IrFunc:f, BlockPlan->:bp, int32:gui_params
+) {
+    int64:b0 = f.block_start => int64;
+    int64:oi = 0i64;
+    while (oi < bp.order.count) decreases (bp.order.count - oi) {
+        IrInstId:cur = ir.blocks[b0 +% (bp.order[oi] => int64)].inst_head;
+        int64:guard = ir.insts.count +% 1i64;
+        while ((cur.id >= 0i32) && (guard > 0i64)) decreases guard {
+            guard = guard -% 1i64;
+            em.vals[cur.id => int64] = raw blank_value();
+            cur = ir.insts[cur.id => int64].next_inst;
+        }
+        oi = oi +% 1i64;
+    }
+
+    oi = 0i64;
+    while (oi < bp.order.count) decreases (bp.order.count - oi) {
+        int64:rel = bp.order[oi] => int64;
+        oi = oi +% 1i64;
+        if (bp.reachable[rel] == 0i32) { continue; }
+        IrBlock:blk = ir.blocks[b0 +% rel];
+        IrBlockId:bid = IrBlockId{ id: (b0 +% rel) =>! int32 };
+        IrInstId:cur = blk.inst_head;
+        int64:guard = ir.insts.count +% 1i64;
+        while ((cur.id >= 0i32) && (guard > 0i64)) decreases guard {
+            guard = guard -% 1i64;
+            int64:ii = cur.id => int64;
+            IrInst:ins = ir.insts[ii];
+            bool:aggregate = raw is_aggregate_kind(ir.types.types[ins.ty.id => int64].kind);
+
+            if ((ins.op == IrOp.LocalLoad) && aggregate) {
+                em.vals[ii].root = cur;
+                em.vals[ii].epoch = em.local_epoch[ins.imm_i32 => int64];
+            } else if ((ins.op == IrOp.GlobalLoad) && aggregate) {
+                AddressSpace:sp = ir.globals[ins.imm_i32 => int64].space;
+                if ((sp == AddressSpace.Uniform) || (sp == AddressSpace.PushConstant)) { em.vals[ii].root = cur; }
+            } else if ((ins.op == IrOp.Param) && (ins.imm_i32 == gui_params)) {
+                em.vals[ii].root = cur;
+            } else if ((ins.op == IrOp.LocalStore) || (ins.op == IrOp.LocalElemStore)) {
+                em.local_epoch[ins.imm_i32 => int64] = em.local_epoch[ins.imm_i32 => int64] +% 1i32;
+            }
+
+            bool:extraction = (ins.op == IrOp.FieldExtract) || (ins.op == IrOp.ElemExtract) || (ins.op == IrOp.ElemExtractConst);
+            if (extraction && (raw is_aggregate_kind(ir.types.types[ir.insts[ins.op0.id => int64].ty.id => int64].kind))) {
+                int64:bi = ins.op0.id => int64;
+                if (raw pointer_still_valid(em, ir, ins.op0, bid)) {
+                    em.vals[ii].by_pointer = true;
+                    em.vals[ii].from_temp = em.vals[bi].from_temp;
+                    em.vals[ii].root = em.vals[bi].root;
+                } else {
+                    em.vals[bi].needs_value = true;
+                    if (ins.op == IrOp.ElemExtract) {
+                        // SPIR-V indexes a value with constants only: read it back from a temporary.
+                        em.vals[bi].needs_temp = true;
+                        em.vals[ii].by_pointer = true;
+                        em.vals[ii].from_temp = true;
+                        em.vals[ii].root = ins.op0;
+                    }
+                }
+            } else {
+                drop need_value(em, ins.op0);
+            }
+            drop need_value(em, ins.op1);
+            drop need_value(em, ins.op2);
+
+            if ((ins.op == IrOp.Construct) || (ins.op == IrOp.Call) || (ins.op == IrOp.BuiltinCall)) {
+                int64:k = 0i64;
+                while (k < (ins.extra_count => int64)) decreases ((ins.extra_count => int64) - k) {
+                    drop need_value(em, ir.arg_vals[(ins.extra_start => int64) +% k]);
+                    k = k +% 1i64;
+                }
+            } else if ((ins.op == IrOp.LocalElemStore) || (ins.op == IrOp.GlobalElemLoad)
+                || (ins.op == IrOp.GlobalElemStore) || (ins.op == IrOp.AtomicOp)) {
+                int64:k = 0i64;
+                while (k < (ins.extra_count => int64)) decreases ((ins.extra_count => int64) - k) {
+                    IrIndexStep:st = ir.index_steps[(ins.extra_start => int64) +% k];
+                    if (!st.is_const) { drop need_value(em, st.dyn_idx); }
+                    k = k +% 1i64;
+                }
+            }
+            cur = ins.next_inst;
+        }
+        drop need_value(em, blk.term_val);
+    }
+    pass NIL;
+};
+
+// --- Memory Access ---------------------------------------------------------
+
+#[derive(Copy)]
+struct:MemBase = {
+    uint32:ptr;
+    uint32:storage_class;
+    int64:variant;
+};
+
+func:local_base = MemBase(SpvEmitter->:em, int32:loc) never fails {
+    pass MemBase{ ptr: em.local_ids[loc => int64], storage_class: SC_FUNCTION, variant: TV_LOGICAL };
+};
+
+func:global_base = MemBase(
+    SpvEmitter->:em, NpkShaderIR->:ir, ModuleLayoutPlan->:plan, int32:gi, DiagList->:diags
+) {
+    uint32:var_id = relay use_global(em, ir, plan, gi => int64, diags);
+    AddressSpace:sp = ir.globals[gi => int64].space;
+    pass MemBase{ ptr: var_id, storage_class: raw storage_class_of(sp), variant: raw global_variant(em, sp) };
+};
+
+// `OpAccessChain` from `base` along `indices` to a member of type `leaf` (`base` itself if none).
+func:chain_to = uint32(
+    SpvEmitter->:em, NpkShaderIR->:ir, ModuleLayoutPlan->:plan, MemBase:base,
+    ShaderTypeId:leaf, fixed uint32[]:indices
+) {
+    if (indices.len == 0i64) { pass base.ptr; }
+    uint32:lt = relay spv_type(em, ir, plan, leaf, base.variant);
+    uint32:pt = raw ty_pointer(em, base.storage_class, lt);
+    List<uint32>:ops = raw list_init::<uint32>(8i64);
+    drop list_push(@ops, base.ptr);
+    int64:i = 0i64;
+    while (i < indices.len) decreases (indices.len - i) {
+        drop list_push(@ops, indices[i]);
+        i = i +% 1i64;
+    }
+    pass raw val_ops(em, OP_ACCESS_CHAIN, pt, ops[0i64...ops.count]);
+};
+
+// Variant of what an access reaches: with no indices it is the variable's own `Block` struct.
+func:reached_variant = int64(MemBase:base, int64:index_count) never fails {
+    pass is ((index_count == 0i64) && (base.variant != TV_LOGICAL)) : (base.variant +% TV_ROOT) : base.variant;
+};
+
+func:load_from = uint32(
+    SpvEmitter->:em, NpkShaderIR->:ir, ModuleLayoutPlan->:plan, uint32:ptr, ShaderTypeId:ty, int64:variant
+) {
+    uint32:st = relay spv_type(em, ir, plan, ty, variant);
+    uint32:v = raw val_op(em, OP_LOAD, st, 1i64, ptr, 0u32, 0u32, 0u32);
+    pass relay convert_value(em, ir, plan, v, ty, variant, true);
+};
+
+func:store_to = NIL(
+    SpvEmitter->:em, NpkShaderIR->:ir, ModuleLayoutPlan->:plan, uint32:ptr, uint32:v, ShaderTypeId:ty, int64:variant
+) {
+    uint32:cv = relay convert_value(em, ir, plan, v, ty, variant, false);
+    drop eff_op(em, OP_STORE, 2i64, ptr, cv, 0u32, 0u32);
+    pass NIL;
+};
+
+func:value_id = uint32(SpvEmitter->:em, IrInstId:x) never fails {
+    if ((x.id < 0i32) || ((x.id => int64) >= em.vals.count)) { pass 0u32; }
+    pass em.vals[x.id => int64].id;
+};
+
+// Resolves an instruction's index steps from a variable of type `root_ty` to a pointer to the leaf,
+// refusing a dynamic step Pass S1 has not clamped.
+func:chain_steps = uint32(
+    SpvEmitter->:em, NpkShaderIR->:ir, ModuleLayoutPlan->:plan, MemBase:base,
+    IrInst:ins, ShaderTypeId:leaf, DiagList->:diags
+) {
+    List<uint32>:idx = raw list_init::<uint32>(4i64);
+    int64:n = ins.extra_count => int64;
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) {
+        IrIndexStep:st = ir.index_steps[(ins.extra_start => int64) +% k];
+        if (st.is_const) {
+            drop list_push(@idx, raw const_u32(em, st.const_idx =>! uint32));
+        } else {
+            if ((ins.flags & IR_FLAG_BOUNDS_CLAMPED) == 0u32) {
+                drop emit_err(diags, DiagCode.EShdIrInvalid, ins.span, "dynamic index reached the SPIR-V emitter without Pass S1");
+                fail EShdIrInvalid;
+            }
+            drop list_push(@idx, raw value_id(em, st.dyn_idx));
+        }
+        k = k +% 1i64;
+    }
+    pass relay chain_to(em, ir, plan, base, leaf, idx[0i64...idx.count]);
+};
+
+// Type an instruction's index steps lead to from `root_ty` (already verified by `verify_ir_module`).
+func:step_leaf_type = ShaderTypeId(NpkShaderIR->:ir, IrInst:ins, ShaderTypeId:root_ty) {
+    ShaderTypeId:cur = root_ty;
+    int64:n = ins.extra_count => int64;
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) {
+        ShaderType:t = ir.types.types[cur.id => int64];
+        if (t.kind == ShaderTypeKind.Struct) {
+            cur = raw element_type(ir, cur, ir.index_steps[(ins.extra_start => int64) +% k].const_idx => int64);
+        } else if (t.kind == ShaderTypeKind.Matrix) {
+            cur = relay type_vec_id(ScalarKind.F32, t.lanes);
+        } else if (t.kind == ShaderTypeKind.Vector) {
+            cur = raw type_scalar_id(t.scalar);
+        } else {
+            cur = t.elem_type;
+        }
+        k = k +% 1i64;
+    }
+    pass cur;
+};
+
+// Reads an extraction marked `by_pointer` from its root's variable or temporary.
+func:load_part = uint32(
+    SpvEmitter->:em, NpkShaderIR->:ir, ModuleLayoutPlan->:plan, IrInstId:x, DiagList->:diags
+) {
+    ValueInfo:xv = em.vals[x.id => int64];
+    IrInst:ri = ir.insts[xv.root.id => int64];
+    MemBase:base = MemBase{ ptr: em.vals[xv.root.id => int64].temp_var, storage_class: SC_FUNCTION, variant: TV_LOGICAL };
+    if (!xv.from_temp) {
+        if (ri.op == IrOp.LocalLoad)       { base = raw local_base(em, ri.imm_i32); }
+        else if (ri.op == IrOp.GlobalLoad) { base = relay global_base(em, ir, plan, ri.imm_i32, diags); }
+        else {
+            base = relay global_base(em, ir, plan, ir.entries[em.fns[em.cur_fn].entry_idx => int64].gui_params_global.id, diags);
+        }
+    }
+
+    // Indices from the leaf up to the root, then reversed.
+    List<uint32>:up = raw list_init::<uint32>(4i64);
+    IrInstId:cur = x;
+    int64:hops = ir.insts.count;
+    while ((cur.id != xv.root.id) && (cur.id >= 0i32) && (hops > 0i64)) decreases hops {
+        hops = hops -% 1i64;
+        IrInst:ci = ir.insts[cur.id => int64];
+        if (ci.op == IrOp.ElemExtract) { drop list_push(@up, raw value_id(em, ci.op1)); }
+        else                           { drop list_push(@up, raw const_u32(em, ci.imm_i32 =>! uint32)); }
+        cur = ci.op0;
+    }
+    List<uint32>:idx = raw list_init::<uint32>(up.count);
+    int64:k = up.count -% 1i64;
+    while (k >= 0i64) decreases (k + 1i64) {
+        drop list_push(@idx, up[k]);
+        k = k -% 1i64;
+    }
+    ShaderTypeId:ty = ir.insts[x.id => int64].ty;
+    uint32:ptr = relay chain_to(em, ir, plan, base, ty, idx[0i64...idx.count]);
+    pass relay load_from(em, ir, plan, ptr, ty, base.variant);
+};
+
+// --- Built-In Functions ----------------------------------------------------
+
+func:glsl_op = uint32(
+    SpvEmitter->:em, uint32:inst, uint32:ty, int64:n, uint32:a, uint32:b, uint32:c
+) never fails {
+    uint32[5]:w = [em.glsl_set, inst, a, b, c];
+    pass raw val_ops(em, OP_EXT_INST, ty, w[0i64...(2i64 +% n)]);
+};
+
+// The module-scope variable a texture or sampler value names: loaded directly, or bound to a
+// parameter of the function instance being emitted.
+func:resolve_handle = int32(SpvEmitter->:em, NpkShaderIR->:ir, IrInstId:x, DiagList->:diags) {
+    IrInst:ins = ir.insts[x.id => int64];
+    if (ins.op == IrOp.GlobalLoad) { pass ins.imm_i32; }
+    if (ins.op == IrOp.Param) {
+        FnInstance:fx = em.fns[em.cur_fn];
+        int32:gi = em.binds[fx.binds_start +% (ins.imm_i32 => int64)];
+        if (gi >= 0i32) { pass gi; }
+    }
+    drop emit_err(diags, DiagCode.EShdUnsupported, ins.span, "a texture or sampler must be named directly, not stored in a variable");
+    fail EShdUnsupported;
+};
+
+func:load_handle = uint32(
+    SpvEmitter->:em, NpkShaderIR->:ir, ModuleLayoutPlan->:plan, IrInstId:x, DiagList->:diags
+) {
+    int32:gi = relay resolve_handle(em, ir, x, diags);
+    uint32:var_id = relay use_global(em, ir, plan, gi => int64, diags);
+    uint32:ty = relay spv_type(em, ir, plan, ir.globals[gi => int64].ty, TV_LOGICAL);
+    if (ir.types.types[ir.globals[gi => int64].ty.id => int64].kind == ShaderTypeKind.StorageTexture2d) {
+        em.fns[em.cur_fn].compute_only = x;
+    }
+    pass raw val_op(em, OP_LOAD, ty, 1i64, var_id, 0u32, 0u32, 0u32);
+};
+
+func:emit_builtin = uint32(
+    SpvEmitter->:em, NpkShaderIR->:ir, ModuleLayoutPlan->:plan, IrInstId:x, uint32:ty, DiagList->:diags
+) {
+    IrInst:ins = ir.insts[x.id => int64];
+    BuiltinFunc:bf = ins.builtin_fn;
+    int64:es = ins.extra_start => int64;
+    int64:ec = ins.extra_count => int64;
+    IrInstId:a0 = is (ec > 0i64) : ir.arg_vals[es] : NO_IR_INST;
+    IrInstId:a1 = is (ec > 1i64) : ir.arg_vals[es +% 1i64] : NO_IR_INST;
+    IrInstId:a2 = is (ec > 2i64) : ir.arg_vals[es +% 2i64] : NO_IR_INST;
+    uint32:v0 = raw value_id(em, a0);
+    uint32:v1 = raw value_id(em, a1);
+    uint32:v2 = raw value_id(em, a2);
+
+    if (bf == BuiltinFunc.WorkgroupBarrier) {
+        em.fns[em.cur_fn].compute_only = x;
+        uint32:sc = raw const_u32(em, SCOPE_WORKGROUP);
+        drop eff_op(em, OP_CONTROL_BARRIER, 3i64, sc, sc, raw const_u32(em, SEM_ACQ_REL_WORKGROUP), 0u32);
+        pass 0u32;
+    }
+    if (bf == BuiltinFunc.StorageBarrier) {
+        em.fns[em.cur_fn].compute_only = x;
+        uint32:sc = raw const_u32(em, SCOPE_WORKGROUP);
+        drop eff_op(em, OP_CONTROL_BARRIER, 3i64, sc, sc, raw const_u32(em, SEM_ACQ_REL_UNIFORM), 0u32);
+        pass 0u32;
+    }
+
+    if ((bf == BuiltinFunc.TextureSample) || (bf == BuiltinFunc.TextureSampleLevel)) {
+        uint32:img = relay load_handle(em, ir, plan, a0, diags);
+        uint32:smp = relay load_handle(em, ir, plan, a1, diags);
+        int32:tex_g = relay resolve_handle(em, ir, a0, diags);
+        uint32[1]:k = [relay spv_type(em, ir, plan, ir.globals[tex_g => int64].ty, TV_LOGICAL)];
+        uint32:si_ty = raw intern(em, OP_TYPE_SAMPLED_IMAGE, false, k[0i64...1i64]);
+        uint32:si = raw val_op(em, OP_SAMPLED_IMAGE, si_ty, 2i64, img, smp, 0u32, 0u32);
+        if (bf == BuiltinFunc.TextureSample) {
+            em.fns[em.cur_fn].fragment_only = x;       // derivatives exist in fragment shaders only
+            pass raw val_op(em, OP_IMAGE_SAMPLE_IMPLICIT_LOD, ty, 2i64, si, v2, 0u32, 0u32);
+        }
+        uint32:lod = raw value_id(em, ir.arg_vals[es +% 3i64]);
+        pass raw val_op(em, OP_IMAGE_SAMPLE_EXPLICIT_LOD, ty, 4i64, si, v2, IMAGE_OPERAND_LOD, lod);
+    }
+    if ((bf == BuiltinFunc.TextureLoad) || (bf == BuiltinFunc.TextureStore)) {
+        if ((ins.flags & IR_FLAG_BOUNDS_CLAMPED) == 0u32) {
+            drop emit_err(diags, DiagCode.EShdIrInvalid, ins.span, "texel access reached the SPIR-V emitter without Pass S1");
+            fail EShdIrInvalid;
+        }
+        uint32:img = relay load_handle(em, ir, plan, a0, diags);
+        if (bf == BuiltinFunc.TextureStore) {
+            drop eff_op(em, OP_IMAGE_WRITE, 3i64, img, v1, v2, 0u32);
+            pass 0u32;
+        }
+        pass raw val_op(em, OP_IMAGE_FETCH, ty, 4i64, img, v1, IMAGE_OPERAND_LOD, v2);
+    }
+    if (bf == BuiltinFunc.TextureDimensions) {
+        em.uses_image_query = true;
+        uint32:img = relay load_handle(em, ir, plan, a0, diags);
+        if (ir.types.types[ir.insts[a0.id => int64].ty.id => int64].kind == ShaderTypeKind.StorageTexture2d) {
+            pass raw val_op(em, OP_IMAGE_QUERY_SIZE, ty, 1i64, img, 0u32, 0u32, 0u32);
+        }
+        uint32:lod = is (ec > 1i64) : v1 : (raw const_u32(em, 0u32));
+        pass raw val_op(em, OP_IMAGE_QUERY_SIZE_LOD, ty, 2i64, img, lod, 0u32, 0u32);
+    }
+    if (bf == BuiltinFunc.TextureNumLevels) {
+        em.uses_image_query = true;
+        uint32:img = relay load_handle(em, ir, plan, a0, diags);
+        pass raw val_op(em, OP_IMAGE_QUERY_LEVELS, ty, 1i64, img, 0u32, 0u32, 0u32);
+    }
+
+    uint32:dop = raw derivative_op(bf);
+    if (dop != 0u32) {
+        em.fns[em.cur_fn].fragment_only = x;
+        if (dop >= OP_DPDX_FINE) { em.uses_derivative_control = true; }
+        pass raw val_op(em, dop, ty, 1i64, v0, 0u32, 0u32, 0u32);
+    }
+
+    if (a0.id < 0i32) { fail EShdIrInvalid; }
+    ShaderType:at = ir.types.types[ir.insts[a0.id => int64].ty.id => int64];
+    if ((bf == BuiltinFunc.All) || (bf == BuiltinFunc.Any)) {
+        if (at.kind == ShaderTypeKind.Scalar) { pass v0; }
+        pass raw val_op(em, is (bf == BuiltinFunc.All) : OP_ALL : OP_ANY, ty, 1i64, v0, 0u32, 0u32, 0u32);
+    }
+    if (bf == BuiltinFunc.Dot)       { pass raw val_op(em, OP_DOT, ty, 2i64, v0, v1, 0u32, 0u32); }
+    if (bf == BuiltinFunc.Transpose) { pass raw val_op(em, OP_TRANSPOSE, ty, 1i64, v0, 0u32, 0u32, 0u32); }
+    if ((bf == BuiltinFunc.Abs) && (at.scalar == ScalarKind.U32)) { pass v0; }
+    if (bf == BuiltinFunc.Clamp) {
+        // The extended `Clamp` instructions are undefined for `low > high`; `min(max(x, low), high)` is
+        // what WGSL defines for integers and allows for floats.
+        uint32:raised = raw glsl_op(em, raw spirv_glsl_inst(BuiltinFunc.Max, at.scalar), ty, 2i64, v0, v1, 0u32);
+        pass raw glsl_op(em, raw spirv_glsl_inst(BuiltinFunc.Min, at.scalar), ty, 2i64, raised, v2, 0u32);
+    }
+    if (bf == BuiltinFunc.Saturate) {
+        uint32:lo = raw const_splat(em, ScalarKind.F32, at.lanes, 0u32);
+        uint32:hi = raw const_splat(em, ScalarKind.F32, at.lanes, F32_BITS_ONE);
+        pass raw glsl_op(em, GL_N_CLAMP, ty, 3i64, v0, lo, hi);
+    }
+    uint32:gi = raw spirv_glsl_inst(bf, at.scalar);
+    if (gi == 0u32) { fail EShdIrInvalid; }
+    pass raw glsl_op(em, gi, ty, ec, v0, v1, v2);
+};
+
+func:emit_atomic = uint32(
+    SpvEmitter->:em, NpkShaderIR->:ir, ModuleLayoutPlan->:plan, IrInstId:x, DiagList->:diags
+) {
+    IrInst:ins = ir.insts[x.id => int64];
+    em.fns[em.cur_fn].compute_only = x;
+    MemBase:base = relay global_base(em, ir, plan, ins.imm_i32, diags);
+    ShaderTypeId:leaf = relay step_leaf_type(ir, ins, ir.globals[ins.imm_i32 => int64].ty);
+    ScalarKind:sk = ir.types.types[leaf.id => int64].scalar;
+    uint32:ptr = relay chain_steps(em, ir, plan, base, ins, leaf, diags);
+    // WGSL atomics are relaxed: ordering comes from the barriers.
+    uint32:scope = raw const_u32(em, is (base.storage_class == SC_WORKGROUP) : SCOPE_WORKGROUP : SCOPE_DEVICE);
+    uint32:sem = raw const_u32(em, 0u32);
+    uint32:ty = raw ty_scalar(em, sk);
+    uint32:v = raw value_id(em, ins.op0);
+    if (ins.builtin_fn == BuiltinFunc.AtomicLoad) {
+        pass raw val_op(em, OP_ATOMIC_LOAD, ty, 3i64, ptr, scope, sem, 0u32);
+    }
+    if (ins.builtin_fn == BuiltinFunc.AtomicStore) {
+        drop eff_op(em, OP_ATOMIC_STORE, 4i64, ptr, scope, sem, v);
+        pass 0u32;
+    }
+    uint32:op = raw atomic_rmw_op(ins.builtin_fn, sk);
+    if (op == 0u32) { fail EShdIrInvalid; }
+    pass raw val_op(em, op, ty, 4i64, ptr, scope, sem, v);
+};
+
+// --- Operators & Conversions -----------------------------------------------
+
+// `v` repeated into every lane of a vector.
+func:splat_value = uint32(SpvEmitter->:em, uint32:v, uint32:vec_ty, int32:lanes) never fails {
+    uint32[4]:w = [v, v, v, v];
+    pass raw val_ops(em, OP_COMPOSITE_CONSTRUCT, vec_ty, w[0i64...(lanes => int64)]);
+};
+
+func:refuse_unsanitized = NIL(IrInst:ins, DiagList->:diags) {
+    if ((ins.flags & IR_FLAG_DIV_SANITIZED) != 0u32) { pass NIL; }
+    drop emit_err(diags, DiagCode.EShdIrInvalid, ins.span, "integer division, shift or float-to-int cast reached the SPIR-V emitter without Pass S4");
+    fail EShdIrInvalid;
+};
+
+func:emit_binary = uint32(SpvEmitter->:em, NpkShaderIR->:ir, IrInst:ins, uint32:ty, DiagList->:diags) {
+    BinaryOp:bop = ins.binary_op;
+    ShaderType:lt = ir.types.types[ir.insts[ins.op0.id => int64].ty.id => int64];
+    ShaderType:rt = ir.types.types[ir.insts[ins.op1.id => int64].ty.id => int64];
+    uint32:l = raw value_id(em, ins.op0);
+    uint32:r = raw value_id(em, ins.op1);
+    bool:l_mat = (lt.kind == ShaderTypeKind.Matrix);
+    bool:r_mat = (rt.kind == ShaderTypeKind.Matrix);
+
+    if (bop == BinaryOp.Mul) {
+        if (l_mat && r_mat) { pass raw val_op(em, OP_MATRIX_TIMES_MATRIX, ty, 2i64, l, r, 0u32, 0u32); }
+        if (l_mat && (rt.kind == ShaderTypeKind.Vector)) { pass raw val_op(em, OP_MATRIX_TIMES_VECTOR, ty, 2i64, l, r, 0u32, 0u32); }
+        if (r_mat && (lt.kind == ShaderTypeKind.Vector)) { pass raw val_op(em, OP_VECTOR_TIMES_MATRIX, ty, 2i64, l, r, 0u32, 0u32); }
+        if (l_mat) { pass raw val_op(em, OP_MATRIX_TIMES_SCALAR, ty, 2i64, l, r, 0u32, 0u32); }
+        if (r_mat) { pass raw val_op(em, OP_MATRIX_TIMES_SCALAR, ty, 2i64, r, l, 0u32, 0u32); }
+        if (lt.kind != rt.kind) {
+            uint32:vec = is (lt.kind == ShaderTypeKind.Vector) : l : r;
+            uint32:sca = is (lt.kind == ShaderTypeKind.Vector) : r : l;
+            if (lt.scalar == ScalarKind.F32) { pass raw val_op(em, OP_VECTOR_TIMES_SCALAR, ty, 2i64, vec, sca, 0u32, 0u32); }
+            uint32:wide = raw splat_value(em, sca, ty, is (lt.kind == ShaderTypeKind.Vector) : lt.lanes : rt.lanes);
+            pass raw val_op(em, OP_I_MUL, ty, 2i64, vec, wide, 0u32, 0u32);
+        }
+    }
+    if (l_mat) {
+        // `+` and `-` have no matrix form in SPIR-V: column by column.
+        uint32:op = is (bop == BinaryOp.Add) : OP_F_ADD : OP_F_SUB;
+        uint32:col_ty = raw ty_vector(em, ScalarKind.F32, lt.lanes);
+        List<uint32>:cols = raw list_init::<uint32>(4i64);
+        int32:c = 0i32;
+        while (c < lt.cols) decreases (lt.cols - c) {
+            uint32:lc = raw val_op(em, OP_COMPOSITE_EXTRACT, col_ty, 2i64, l, c =>! uint32, 0u32, 0u32);
+            uint32:rc = raw val_op(em, OP_COMPOSITE_EXTRACT, col_ty, 2i64, r, c =>! uint32, 0u32, 0u32);
+            drop list_push(@cols, raw val_op(em, op, col_ty, 2i64, lc, rc, 0u32, 0u32));
+            c = c +% 1i32;
+        }
+        pass raw val_ops(em, OP_COMPOSITE_CONSTRUCT, ty, cols[0i64...cols.count]);
+    }
+
+    if ((lt.scalar == ScalarKind.F32) && (ins.op0.id == ins.op1.id) && ((bop == BinaryOp.Eq) || (bop == BinaryOp.Ne))) {
+        // `x == x` is Pass S4's NaN test. Said as `OpIsNan`, no optimizer can fold it to `true`.
+        uint32:nan = raw val_op(em, OP_IS_NAN, ty, 1i64, l, 0u32, 0u32, 0u32);
+        if (bop == BinaryOp.Ne) { pass nan; }
+        pass raw val_op(em, OP_LOGICAL_NOT, ty, 1i64, nan, 0u32, 0u32, 0u32);
+    }
+    if (((bop == BinaryOp.Shl) || (bop == BinaryOp.Shr))
+        || (((bop == BinaryOp.Div) || (bop == BinaryOp.Mod)) && (lt.scalar != ScalarKind.F32))) {
+        relay refuse_unsanitized(ins, diags);
+    }
+    uint32:op = raw spirv_binary_op(bop, lt.scalar);
+    if (op == 0u32) { fail EShdIrInvalid; }
+    pass raw val_op(em, op, ty, 2i64, l, r, 0u32, 0u32);
+};
+
+func:emit_cast = uint32(SpvEmitter->:em, NpkShaderIR->:ir, IrInst:ins, uint32:ty, DiagList->:diags) {
+    ShaderType:st = ir.types.types[ir.insts[ins.op0.id => int64].ty.id => int64];
+    ShaderType:dt = ir.types.types[ins.ty.id => int64];
+    uint32:v = raw value_id(em, ins.op0);
+    if (st.scalar == dt.scalar) { pass v; }
+    if (st.scalar == ScalarKind.Bool) {
+        uint32:one = raw const_splat(em, dt.scalar, dt.lanes, is (dt.scalar == ScalarKind.F32) : F32_BITS_ONE : 1u32);
+        uint32:zero = raw const_null(em, ty);
+        pass raw val_op(em, OP_SELECT, ty, 3i64, v, one, zero, 0u32);
+    }
+    if (dt.scalar == ScalarKind.Bool) {
+        uint32:zero = raw const_null(em, raw ty_vector(em, st.scalar, st.lanes));
+        pass raw val_op(em, raw spirv_binary_op(BinaryOp.Ne, st.scalar), ty, 2i64, v, zero, 0u32, 0u32);
+    }
+    if (st.scalar == ScalarKind.F32) { relay refuse_unsanitized(ins, diags); }
+    pass raw val_op(em, raw spirv_numeric_cast_op(st.scalar, dt.scalar), ty, 1i64, v, 0u32, 0u32, 0u32);
+};
+
+// Constructor result, and whether it could be declared as a constant.
+#[derive(Copy)]
+struct:BuiltValue = {
+    uint32:id;
+    bool:is_const;
+};
+
+func:emit_construct = BuiltValue(SpvEmitter->:em, NpkShaderIR->:ir, IrInst:ins, uint32:ty) never fails {
+    ShaderType:dt = ir.types.types[ins.ty.id => int64];
+    int64:es = ins.extra_start => int64;
+    int64:ec = ins.extra_count => int64;
+    List<uint32>:ops = raw list_init::<uint32>(is (ec > 4i64) : (ec +% 1i64) : 5i64);
+    drop list_push(@ops, ty);
+    bool:all_const = true;
+    int64:k = 0i64;
+    while (k < ec) decreases (ec - k) {
+        IrInstId:a = ir.arg_vals[es +% k];
+        ValueInfo:av = em.vals[a.id => int64];
+        drop list_push(@ops, av.id);
+        // A constant vector is built from scalars only.
+        if ((!av.is_const) || ((dt.kind == ShaderTypeKind.Vector)
+            && (ir.types.types[ir.insts[a.id => int64].ty.id => int64].kind != ShaderTypeKind.Scalar))) {
+            all_const = false;
+        }
+        k = k +% 1i64;
+    }
+    if ((dt.kind == ShaderTypeKind.Vector) && (ec == 1i64)) {
+        if (ir.types.types[ir.insts[ir.arg_vals[es].id => int64].ty.id => int64].kind == ShaderTypeKind.Vector) {
+            pass BuiltValue{ id: ops[1i64], is_const: em.vals[ir.arg_vals[es].id => int64].is_const };
+        }
+        while (ops.count < ((dt.lanes => int64) +% 1i64)) decreases ((dt.lanes => int64) +% 1i64 - ops.count) {
+            uint32:lane = ops[1i64];
+            drop list_push(@ops, lane);
+        }
+    }
+    if (all_const) {
+        pass BuiltValue{ id: raw intern(em, OP_CONSTANT_COMPOSITE, true, ops[0i64...ops.count]), is_const: true };
+    }
+    pass BuiltValue{ id: raw val_ops(em, OP_COMPOSITE_CONSTRUCT, ty, ops[1i64...ops.count]), is_const: false };
+};
+
+// --- Calls & Function Instances --------------------------------------------
+
+// Returns the instance of helper `callee` for the textures and samplers this call passes, creating
+// it on first use; `emit_all_functions` emits every instance once.
+func:instance_for_call = int32(
+    SpvEmitter->:em, NpkShaderIR->:ir, IrInst:ins, DiagList->:diags
+) {
+    int64:ci = ins.imm_i32 => int64;
+    IrFunc:callee = ir.funcs[ci];
+    if (raw is_handle_kind(ir.types.types[callee.ret_type.id => int64].kind)) {
+        drop emit_err(diags, DiagCode.EShdUnsupported, callee.span, "a function cannot return a texture or sampler");
+        fail EShdUnsupported;
+    }
+    int64:pc = callee.param_count => int64;
+    int64:start = em.binds.count;
+    int64:k = 0i64;
+    while (k < pc) decreases (pc - k) {
+        int32:bound = -1i32;
+        IrInstId:a = ir.arg_vals[(ins.extra_start => int64) +% k];
+        if (raw is_handle_kind(ir.types.types[ir.insts[a.id => int64].ty.id => int64].kind)) {
+            bound = relay resolve_handle(em, ir, a, diags);
+        }
+        drop list_push(@em.binds, bound);
+        k = k +% 1i64;
+    }
+
+    int32:fi = em.first_instance[ci];
+    int64:hops = em.fns.count;
+    while ((fi >= 0i32) && (hops > 0i64)) decreases hops {
+        hops = hops -% 1i64;
+        bool:same = true;
+        k = 0i64;
+        while ((k < pc) && same) decreases (pc - k) {
+            if (em.binds[em.fns[fi => int64].binds_start +% k] != em.binds[start +% k]) { same = false; }
+            k = k +% 1i64;
+        }
+        if (same) {
+            drop list_truncate(@em.binds, start);
+            pass fi;
+        }
+        fi = em.fns[fi => int64].next_same;
+    }
+
+    FnInstance:nf = raw blank_instance(ci =>! int32, -1i32, raw new_id(em));
+    nf.binds_start = start;
+    nf.next_same = em.first_instance[ci];
+    int32:ni = em.fns.count =>! int32;
+    em.first_instance[ci] = ni;
+    drop list_push(@em.fns, nf);
+    pass ni;
+};
+
+func:blank_instance = FnInstance(int32:func_idx, int32:entry_idx, uint32:id) pure never fails {
+    pass FnInstance{
+        func_idx: func_idx, entry_idx: entry_idx, id: id, next_same: -1i32,
+        binds_start: 0i64, globals_start: 0i64, globals_count: 0i64, calls_start: 0i64, calls_count: 0i64,
+        fragment_only: NO_IR_INST, compute_only: NO_IR_INST,
+        io_start: 0i64, io_count: 0i64, gui_push: false, writes_depth: false
+    };
+};
+
+func:emit_call = uint32(
+    SpvEmitter->:em, NpkShaderIR->:ir, IrInst:ins, uint32:ty, DiagList->:diags
+) {
+    int32:fi = relay instance_for_call(em, ir, ins, diags);
+    drop list_push(@em.calls, fi);
+    List<uint32>:ops = raw list_init::<uint32>(8i64);
+    drop list_push(@ops, em.fns[fi => int64].id);
+    int64:n = ins.extra_count => int64;
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) {
+        IrInstId:a = ir.arg_vals[(ins.extra_start => int64) +% k];
+        if (!(raw is_handle_kind(ir.types.types[ir.insts[a.id => int64].ty.id => int64].kind))) {
+            drop list_push(@ops, raw value_id(em, a));
+        }
+        k = k +% 1i64;
+    }
+    pass raw val_ops(em, OP_FUNCTION_CALL, ty, ops[0i64...ops.count]);
+};
+
+// --- Entry-Point Inputs & Outputs ------------------------------------------
+
+// Declares one `Input` or `Output` variable for a parameter, a result, or one member of either.
+func:new_io_var = uint32(
+    SpvEmitter->:em, NpkShaderIR->:ir, ModuleLayoutPlan->:plan, ShaderStage:st, bool:is_input,
+    StructFieldMeta:m, DiagList->:diags
+) {
+    ShaderType:t = ir.types.types[m.ty.id => int64];
+    SpirvBuiltinVar:bv = raw spirv_builtin_var(m.builtin, st, is_input);
+    bool:is_builtin = (m.builtin != BuiltinKind.None);
+    if (is_builtin) {
+        if ((!bv.ok) || (bv.ty.id != m.ty.id)) {
+            drop emit_err(diags, DiagCode.EShdType, m.span, "@builtin is not available in this stage and direction, or has another type");
+            fail EShdType;
+        }
+    } else {
+        if (!m.has_location) {
+            drop emit_err(diags, DiagCode.EShdType, m.span, "entry-point input or output needs @location or @builtin");
+            fail EShdType;
+        }
+        if (((t.kind != ShaderTypeKind.Scalar) && (t.kind != ShaderTypeKind.Vector)) || (t.scalar == ScalarKind.Bool)
+            || (m.location < 0i32) || (m.location > 65535i32) || (m.blend_src < 0i32) || (m.blend_src > 1i32)
+            || (st == ShaderStage.Compute)) {
+            drop emit_err(diags, DiagCode.EShdType, m.span, "@location needs a numeric scalar or vector of a vertex or fragment entry point");
+            fail EShdType;
+        }
+        int32:slot = ((m.location *% 2i32) +% m.blend_src) *% 2i32 +% (is (is_input) : 1i32 : 0i32);
+        int64:k = 0i64;
+        while (k < em.io_slots.count) decreases (em.io_slots.count - k) {
+            if (em.io_slots[k] == slot) {
+                drop emit_err(diags, DiagCode.EShdLayout, m.span, "@location is used twice in the same interface");
+                fail EShdLayout;
+            }
+            k = k +% 1i64;
+        }
+        drop list_push(@em.io_slots, slot);
+    }
+
+    uint32:ty = relay spv_type(em, ir, plan, m.ty, TV_LOGICAL);
+    uint32:id = raw new_variable(em, SEC_TYPES, is (is_input) : SC_INPUT : SC_OUTPUT, ty);
+    drop list_push(@em.io_vars, id);
+    if (is_builtin) {
+        drop decorate(em, id, DEC_BUILTIN, true, bv.number);
+        if (m.builtin == BuiltinKind.FragDepth) { em.fns[em.cur_fn].writes_depth = true; }
+        pass id;
+    }
+    drop decorate(em, id, DEC_LOCATION, true, m.location =>! uint32);
+    if (m.has_blend_src) { drop decorate(em, id, DEC_INDEX, true, m.blend_src =>! uint32); }
+    bool:frag_in = is_input && ((st == ShaderStage.Fragment) || (st == ShaderStage.GuiFragment));
+    if (frag_in && ((t.scalar != ScalarKind.F32) || (m.interp == InterpMode.Flat))) {
+        drop decorate(em, id, DEC_FLAT, false, 0u32);
+    }
+    pass id;
+};
+
+// Declares the variables of one parameter or of the result: one per member when it is a struct.
+func:declare_io = NIL(
+    SpvEmitter->:em, NpkShaderIR->:ir, ModuleLayoutPlan->:plan, ShaderStage:st, bool:is_input,
+    StructFieldMeta:whole, DiagList->:diags
+) {
+    ShaderType:t = ir.types.types[whole.ty.id => int64];
+    if (t.kind != ShaderTypeKind.Struct) {
+        uint32:id = relay new_io_var(em, ir, plan, st, is_input, whole, diags);
+        if (is_input) { drop list_push(@em.in_vars, id); } else { drop list_push(@em.out_vars, id); }
+        pass NIL;
+    }
+    StructTypeMeta:sm = ir.types.structs[t.struct_idx => int64];
+    int64:n = sm.field_count => int64;
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) {
+        uint32:id = relay new_io_var(em, ir, plan, st, is_input, ir.types.fields[(sm.field_start => int64) +% k], diags);
+        if (is_input) { drop list_push(@em.in_vars, id); } else { drop list_push(@em.out_vars, id); }
+        k = k +% 1i64;
+    }
+    pass NIL;
+};
+
+func:param_as_member = StructFieldMeta(IrParam:p) never fails {
+    pass StructFieldMeta{
+        name_idx: p.name_idx, ty: p.ty, has_range: false, range_lo_bits: 0u32, range_hi_bits: 0u32,
+        has_location: p.has_location, location: p.location, builtin: p.builtin, interp: p.interp,
+        has_blend_src: p.has_blend_src, blend_src: p.blend_src, span: p.span
+    };
+};
+
+func:declare_entry_io = NIL(
+    SpvEmitter->:em, NpkShaderIR->:ir, ModuleLayoutPlan->:plan, IrFunc:f, IrEntryPoint:ep, DiagList->:diags
+) {
+    bool:is_gui = (ep.stage == ShaderStage.GuiFragment);
+    int64:n = f.param_count => int64;
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) {
+        IrParam:p = ir.params[(f.param_start => int64) +% k];
+        drop list_push(@em.param_io, em.in_vars.count);
+        StructFieldMeta:m = raw param_as_member(p);
+        // Of a `@gui_fragment`, only `in_uv` is an input; the rest is push-constant and uniform memory.
+        if (is_gui) { m.has_location = true; m.location = 0i32; m.builtin = BuiltinKind.None; }
+        if ((!is_gui) || (k == 0i64)) { relay declare_io(em, ir, plan, ep.stage, true, m, diags); }
+        k = k +% 1i64;
+    }
+    if (f.ret_type.id == TY_VOID.id) { pass NIL; }
+    relay declare_io(em, ir, plan, ep.stage, false, StructFieldMeta{
+        name_idx: f.name_idx, ty: f.ret_type, has_range: false, range_lo_bits: 0u32, range_hi_bits: 0u32,
+        has_location: is_gui || f.ret_has_location, location: is (is_gui) : 0i32 : f.ret_location,
+        builtin: is (is_gui) : BuiltinKind.None : f.ret_builtin, interp: InterpMode.Perspective,
+        has_blend_src: false, blend_src: 0i32, span: f.span
+    }, diags);
+    pass NIL;
+};
+
+func:emit_param = uint32(
+    SpvEmitter->:em, NpkShaderIR->:ir, ModuleLayoutPlan->:plan, IrInst:ins, uint32:ty, DiagList->:diags
+) {
+    FnInstance:fx = em.fns[em.cur_fn];
+    int64:pi = ins.imm_i32 => int64;
+    if (fx.entry_idx < 0i32) { pass em.param_ids[pi]; }
+
+    IrEntryPoint:ep = ir.entries[fx.entry_idx => int64];
+    if ((ep.stage == ShaderStage.GuiFragment) && (pi > 0i64)) {
+        if (pi >= 3i64) {
+            MemBase:base = relay global_base(em, ir, plan, ep.gui_params_global.id, diags);
+            pass relay load_from(em, ir, plan, base.ptr, ins.ty, raw reached_variant(base, 0i64));
+        }
+        uint32:push = raw use_gui_push(em);
+        uint32:pt = raw ty_pointer(em, SC_PUSH_CONSTANT, ty);
+        uint32:ptr = raw val_op(em, OP_ACCESS_CHAIN, pt, 2i64, push, raw const_u32(em, (pi -% 1i64) =>! uint32), 0u32, 0u32);
+        pass raw val_op(em, OP_LOAD, ty, 1i64, ptr, 0u32, 0u32, 0u32);
+    }
+
+    int64:first = em.param_io[pi];
+    ShaderType:t = ir.types.types[ins.ty.id => int64];
+    if (t.kind != ShaderTypeKind.Struct) {
+        pass raw val_op(em, OP_LOAD, ty, 1i64, em.in_vars[first], 0u32, 0u32, 0u32);
+    }
+    List<uint32>:parts = raw list_init::<uint32>(8i64);
+    int64:n = raw element_count(ir, ins.ty);
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) {
+        uint32:mt = relay spv_type(em, ir, plan, raw element_type(ir, ins.ty, k), TV_LOGICAL);
+        drop list_push(@parts, raw val_op(em, OP_LOAD, mt, 1i64, em.in_vars[first +% k], 0u32, 0u32, 0u32));
+        k = k +% 1i64;
+    }
+    pass raw val_ops(em, OP_COMPOSITE_CONSTRUCT, ty, parts[0i64...parts.count]);
+};
+
+// --- Instructions & Terminators --------------------------------------------
+
+func:has_effect = bool(IrInst:ins) never fails {
+    pick (ins.op) {
+        (IrOp.LocalStore)      { pass true; },
+        (IrOp.GlobalStore)     { pass true; },
+        (IrOp.LocalElemStore)  { pass true; },
+        (IrOp.GlobalElemStore) { pass true; },
+        (IrOp.Call)            { pass true; },
+        (IrOp.AtomicOp)        { pass true; },
+        (IrOp.BuiltinCall)     { pass (ins.ty.id == TY_VOID.id); },
+        (*)                    { pass false; }
+    }
+};
+
+func:emit_inst = NIL(
+    SpvEmitter->:em, NpkShaderIR->:ir, ModuleLayoutPlan->:plan, IrInstId:x, DiagList->:diags
+) {
+    int64:ii = x.id => int64;
+    IrInst:ins = ir.insts[ii];
+    ValueInfo:info = em.vals[ii];
+    if ((ins.op == IrOp.ElemExtract) && ((ins.flags & IR_FLAG_BOUNDS_CLAMPED) == 0u32)) {
+        drop emit_err(diags, DiagCode.EShdIrInvalid, ins.span, "dynamic index reached the SPIR-V emitter without Pass S1");
+        fail EShdIrInvalid;
+    }
+    if ((!info.needs_value) && (!(raw has_effect(ins)))) { pass NIL; }
+    // Textures and samplers are loaded where they are used (`load_handle`).
+    if (raw is_handle_kind(ir.types.types[ins.ty.id => int64].kind)) { pass NIL; }
+
+    uint32:ty = relay spv_type(em, ir, plan, ins.ty, TV_LOGICAL);
+    uint32:v = 0u32;
+    bool:is_const = false;
+    uint32:o0 = raw value_id(em, ins.op0);
+    uint32:o1 = raw value_id(em, ins.op1);
+    uint32:o2 = raw value_id(em, ins.op2);
+
+    pick (ins.op) {
+        (IrOp.ConstBool) { v = raw const_bits(em, ScalarKind.Bool, ins.imm_i32 =>! uint32); is_const = true; },
+        (IrOp.ConstI32)  { v = raw const_bits(em, ScalarKind.I32, ins.imm_i32 =>! uint32); is_const = true; },
+        (IrOp.ConstU32)  { v = raw const_bits(em, ScalarKind.U32, ins.imm_u32); is_const = true; },
+        (IrOp.ConstF32)  { v = raw const_bits(em, ScalarKind.F32, ins.imm_u32); is_const = true; },
+        (IrOp.ConstZero) { v = raw const_null(em, ty); is_const = true; },
+        (IrOp.Param)     { v = relay emit_param(em, ir, plan, ins, ty, diags); },
+        (IrOp.LocalLoad) { v = raw val_op(em, OP_LOAD, ty, 1i64, em.local_ids[ins.imm_i32 => int64], 0u32, 0u32, 0u32); },
+        (IrOp.LocalStore) { drop eff_op(em, OP_STORE, 2i64, em.local_ids[ins.imm_i32 => int64], o0, 0u32, 0u32); },
+        (IrOp.GlobalLoad) {
+            MemBase:base = relay global_base(em, ir, plan, ins.imm_i32, diags);
+            v = relay load_from(em, ir, plan, base.ptr, ins.ty, raw reached_variant(base, 0i64));
+        },
+        (IrOp.GlobalStore) {
+            MemBase:base = relay global_base(em, ir, plan, ins.imm_i32, diags);
+            relay store_to(em, ir, plan, base.ptr, o0, ir.insts[ins.op0.id => int64].ty, raw reached_variant(base, 0i64));
+        },
+        (IrOp.FieldExtract) {
+            if (info.by_pointer) { v = relay load_part(em, ir, plan, x, diags); }
+            else { v = raw val_op(em, OP_COMPOSITE_EXTRACT, ty, 2i64, o0, ins.imm_i32 =>! uint32, 0u32, 0u32); }
+        },
+        (IrOp.ElemExtractConst) {
+            if (info.by_pointer) { v = relay load_part(em, ir, plan, x, diags); }
+            else { v = raw val_op(em, OP_COMPOSITE_EXTRACT, ty, 2i64, o0, ins.imm_i32 =>! uint32, 0u32, 0u32); }
+        },
+        (IrOp.ElemExtract) {
+            if (info.by_pointer) { v = relay load_part(em, ir, plan, x, diags); }
+            else { v = raw val_op(em, OP_VECTOR_EXTRACT_DYNAMIC, ty, 2i64, o0, o1, 0u32, 0u32); }
+        },
+        (IrOp.Swizzle) {
+            uint32[6]:w = [o0, o0, 0u32, 0u32, 0u32, 0u32];
+            int64:n = ir.types.types[ins.ty.id => int64].lanes => int64;
+            int64:k = 0i64;
+            while (k < n) decreases (n - k) {
+                w[k +% 2i64] = (ins.imm_u32 >> ((k * 2i64) =>! uint32)) & 3u32;
+                k = k +% 1i64;
+            }
+            v = raw val_ops(em, OP_VECTOR_SHUFFLE, ty, w[0i64...(n +% 2i64)]);
+        },
+        (IrOp.VectorInsert) { v = raw val_op(em, OP_COMPOSITE_INSERT, ty, 3i64, o1, o0, ins.imm_i32 =>! uint32, 0u32); },
+        (IrOp.Construct) {
+            BuiltValue:bv = raw emit_construct(em, ir, ins, ty);
+            v = bv.id;
+            is_const = bv.is_const;
+        },
+        (IrOp.LocalElemStore) {
+            ShaderTypeId:leaf = ir.insts[ins.op0.id => int64].ty;
+            uint32:ptr = relay chain_steps(em, ir, plan, raw local_base(em, ins.imm_i32), ins, leaf, diags);
+            drop eff_op(em, OP_STORE, 2i64, ptr, o0, 0u32, 0u32);
+        },
+        (IrOp.GlobalElemLoad) {
+            MemBase:base = relay global_base(em, ir, plan, ins.imm_i32, diags);
+            uint32:ptr = relay chain_steps(em, ir, plan, base, ins, ins.ty, diags);
+            v = relay load_from(em, ir, plan, ptr, ins.ty, raw reached_variant(base, ins.extra_count => int64));
+        },
+        (IrOp.GlobalElemStore) {
+            MemBase:base = relay global_base(em, ir, plan, ins.imm_i32, diags);
+            ShaderTypeId:leaf = ir.insts[ins.op0.id => int64].ty;
+            uint32:ptr = relay chain_steps(em, ir, plan, base, ins, leaf, diags);
+            relay store_to(em, ir, plan, ptr, o0, leaf, raw reached_variant(base, ins.extra_count => int64));
+        },
+        (IrOp.ArrayLength) {
+            MemBase:base = relay global_base(em, ir, plan, ins.imm_i32, diags);
+            uint32:last = ((raw element_count(ir, ir.globals[ins.imm_i32 => int64].ty)) -% 1i64) =>! uint32;
+            v = raw val_op(em, OP_ARRAY_LENGTH, ty, 2i64, base.ptr, last, 0u32, 0u32);
+        },
+        (IrOp.Unary) {
+            uint32:op = raw spirv_unary_op(ins.unary_op, ir.types.types[ins.ty.id => int64].scalar);
+            if (op == 0u32) { fail EShdIrInvalid; }
+            v = raw val_op(em, op, ty, 1i64, o0, 0u32, 0u32, 0u32);
+        },
+        (IrOp.Binary) { v = relay emit_binary(em, ir, ins, ty, diags); },
+        (IrOp.Cast)   { v = relay emit_cast(em, ir, ins, ty, diags); },
+        // IR operand order is (condition, false value, true value); SPIR-V's is condition, true, false.
+        (IrOp.Select) { v = raw val_op(em, OP_SELECT, ty, 3i64, o0, o2, o1, 0u32); },
+        (IrOp.Call)        { v = relay emit_call(em, ir, ins, ty, diags); },
+        (IrOp.BuiltinCall) { v = relay emit_builtin(em, ir, plan, x, ty, diags); },
+        (IrOp.AtomicOp)    { v = relay emit_atomic(em, ir, plan, x, diags); }
+    }
+
+    em.vals[ii].id = v;
+    em.vals[ii].is_const = is_const;
+    if (info.needs_temp) { drop eff_op(em, OP_STORE, 2i64, info.temp_var, v, 0u32, 0u32); }
+    pass NIL;
+};
+
+func:emit_return = NIL(
+    SpvEmitter->:em, NpkShaderIR->:ir, ModuleLayoutPlan->:plan, IrFunc:f, IrInstId:v
+) {
+    bool:is_entry = (em.fns[em.cur_fn].entry_idx >= 0i32);
+    if ((v.id < 0i32) || (f.ret_type.id == TY_VOID.id)) {
+        drop eff_op(em, OP_RETURN, 0i64, 0u32, 0u32, 0u32, 0u32);
+        pass NIL;
+    }
+    uint32:rv = raw value_id(em, v);
+    if (!is_entry) {
+        drop eff_op(em, OP_RETURN_VALUE, 1i64, rv, 0u32, 0u32, 0u32);
+        pass NIL;
+    }
+    if (ir.types.types[f.ret_type.id => int64].kind != ShaderTypeKind.Struct) {
+        drop eff_op(em, OP_STORE, 2i64, em.out_vars[0i64], rv, 0u32, 0u32);
+    } else {
+        int64:n = raw element_count(ir, f.ret_type);
+        int64:k = 0i64;
+        while (k < n) decreases (n - k) {
+            uint32:mt = relay spv_type(em, ir, plan, raw element_type(ir, f.ret_type, k), TV_LOGICAL);
+            uint32:part = raw val_op(em, OP_COMPOSITE_EXTRACT, mt, 2i64, rv, k =>! uint32, 0u32, 0u32);
+            drop eff_op(em, OP_STORE, 2i64, em.out_vars[k], part, 0u32, 0u32);
+            k = k +% 1i64;
+        }
+    }
+    drop eff_op(em, OP_RETURN, 0i64, 0u32, 0u32, 0u32, 0u32);
+    pass NIL;
+};
+
+func:emit_terminator = NIL(
+    SpvEmitter->:em, NpkShaderIR->:ir, ModuleLayoutPlan->:plan, IrFunc:f, BlockPlan->:bp, int64:rel, DiagList->:diags
+) {
+    int64:b0 = f.block_start => int64;
+    IrBlock:b = ir.blocks[b0 +% rel];
+    uint32:t0 = is (b.target0.id >= 0i32) : em.block_ids[b.target0.id => int64] : 0u32;
+    uint32:t1 = is (b.target1.id >= 0i32) : em.block_ids[b.target1.id => int64] : 0u32;
+    uint32:mb = is (b.merge_blk.id >= 0i32) : em.block_ids[b.merge_blk.id => int64] : 0u32;
+
+    pick (b.term_kind) {
+        (IrTermKind.TermUnset)  { fail EShdIrInvalid; },
+        (IrTermKind.TermBranch) { drop eff_op(em, OP_BRANCH, 1i64, t0, 0u32, 0u32, 0u32); },
+        (IrTermKind.TermCondBranch) {
+            if (t0 == t1) {
+                drop eff_op(em, OP_BRANCH, 1i64, t0, 0u32, 0u32, 0u32);     // SPIR-V 1.6 wants two targets
+            } else {
+                if (bp.latch_of[rel] < 0i32) { drop eff_op(em, OP_SELECTION_MERGE, 2i64, mb, 0u32, 0u32, 0u32); }
+                drop eff_op(em, OP_BRANCH_CONDITIONAL, 3i64, raw value_id(em, b.term_val), t0, t1, 0u32);
+            }
+        },
+        (IrTermKind.TermSwitch) {
+            drop eff_op(em, OP_SELECTION_MERGE, 2i64, mb, 0u32, 0u32, 0u32);
+            List<uint32>:ops = raw list_init::<uint32>(8i64);
+            drop list_push(@ops, raw value_id(em, b.term_val));
+            drop list_push(@ops, t0);
+            int64:n = b.case_count => int64;
+            int64:k = 0i64;
+            while (k < n) decreases (n - k) {
+                IrSwitchCase:sc = ir.switch_cases[(b.case_start => int64) +% k];
+                drop list_push(@ops, sc.val_bits =>! uint32);
+                drop list_push(@ops, em.block_ids[sc.target.id => int64]);
+                k = k +% 1i64;
+            }
+            drop put(em, SEC_BODY, OP_SWITCH, 0i64, 0u32, 0u32, ops[0i64...ops.count]);
+        },
+        (IrTermKind.TermLoop) {
+            if ((!b.has_max_trips) && (!b.is_canonical_loop)) {
+                drop emit_err(diags, DiagCode.EShdLoopBound, b.term_span, "loop reached the SPIR-V emitter without a bound from Pass S2");
+                fail EShdLoopBound;
+            }
+            drop eff_op(em, OP_LOOP_MERGE, 3i64, mb, t1, 0u32, 0u32);
+            drop eff_op(em, OP_BRANCH, 1i64, t0, 0u32, 0u32, 0u32);
+        },
+        (IrTermKind.TermReturn) { relay emit_return(em, ir, plan, f, b.term_val); },
+        (IrTermKind.TermDiscard) {
+            em.uses_demote = true;
+            drop eff_op(em, OP_DEMOTE, 0i64, 0u32, 0u32, 0u32, 0u32);
+            int32:onward = bp.demote_to[rel];
+            if (onward >= 0i32) {
+                drop eff_op(em, OP_BRANCH, 1i64, em.block_ids[b0 +% (onward => int64)], 0u32, 0u32, 0u32);
+            } else if ((f.ret_type.id == TY_VOID.id) || (em.fns[em.cur_fn].entry_idx >= 0i32)) {
+                drop eff_op(em, OP_RETURN, 0i64, 0u32, 0u32, 0u32, 0u32);
+            } else {
+                uint32:rt = relay spv_type(em, ir, plan, f.ret_type, TV_LOGICAL);
+                drop eff_op(em, OP_RETURN_VALUE, 1i64, raw const_null(em, rt), 0u32, 0u32, 0u32);
+            }
+        },
+        (IrTermKind.TermUnreachable) { drop eff_op(em, OP_UNREACHABLE, 0i64, 0u32, 0u32, 0u32, 0u32); }
+    }
+    pass NIL;
+};
+
+// --- Functions -------------------------------------------------------------
+
+func:start_block = NIL(SpvEmitter->:em, uint32:label) never fails {
+    uint32[1]:none = [0u32];
+    drop put(em, SEC_BODY, OP_LABEL, 1i64, label, 0u32, none[0i64...0i64]);
+    pass NIL;
+};
+
+// `OpFunction` and its parameters. Entry points take and return nothing.
+func:emit_signature = NIL(
+    SpvEmitter->:em, NpkShaderIR->:ir, ModuleLayoutPlan->:plan, IrFunc:f, FnInstance:fx
+) {
+    bool:is_entry = (fx.entry_idx >= 0i32);
+    uint32:ret = raw ty_void(em);
+    if ((!is_entry) && (f.ret_type.id != TY_VOID.id)) { ret = relay spv_type(em, ir, plan, f.ret_type, TV_LOGICAL); }
+    List<uint32>:sig = raw list_init::<uint32>(8i64);
+    drop list_push(@sig, ret);
+    int64:n = is (is_entry) : 0i64 : (f.param_count => int64);
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) {
+        ShaderTypeId:pt = ir.params[(f.param_start => int64) +% k].ty;
+        if (!(raw is_handle_kind(ir.types.types[pt.id => int64].kind))) {
+            uint32:arg_ty = relay spv_type(em, ir, plan, pt, TV_LOGICAL);
+            drop list_push(@sig, arg_ty);
+        }
+        k = k +% 1i64;
+    }
+    uint32:fty = raw intern(em, OP_TYPE_FUNCTION, false, sig[0i64...sig.count]);
+    uint32[2]:w = [0u32, fty];
+    drop put(em, SEC_BODY, OP_FUNCTION, 2i64, ret, fx.id, w[0i64...2i64]);
+
+    int64:si = 1i64;
+    k = 0i64;
+    while (k < n) decreases (n - k) {
+        ShaderTypeId:pt = ir.params[(f.param_start => int64) +% k].ty;
+        if (raw is_handle_kind(ir.types.types[pt.id => int64].kind)) {
+            drop list_push(@em.param_ids, 0u32);
+        } else {
+            uint32:pty = sig[si];
+            drop list_push(@em.param_ids, raw val_op(em, OP_FUNCTION_PARAMETER, pty, 0i64, 0u32, 0u32, 0u32, 0u32));
+            si = si +% 1i64;
+        }
+        k = k +% 1i64;
+    }
+    pass NIL;
+};
+
+// Function-storage variables: the IR's locals and the temporaries `analyze_values` asked for. SPIR-V
+// allows them in the first block only.
+func:emit_locals = NIL(
+    SpvEmitter->:em, NpkShaderIR->:ir, ModuleLayoutPlan->:plan, IrFunc:f, BlockPlan->:bp, DiagList->:diags
+) {
+    int64:n = f.local_count => int64;
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) {
+        int64:li = (f.local_start => int64) +% k;
+        if (raw is_handle_kind(ir.types.types[ir.locals[li].ty.id => int64].kind)) {
+            drop emit_err(diags, DiagCode.EShdUnsupported, ir.locals[li].span, "a texture or sampler cannot be stored in a variable");
+            fail EShdUnsupported;
+        }
+        uint32:ty = relay spv_type(em, ir, plan, ir.locals[li].ty, TV_LOGICAL);
+        uint32:var_id = raw new_variable(em, SEC_BODY, SC_FUNCTION, ty);
+        em.local_ids[li] = var_id;
+        k = k +% 1i64;
+    }
+    int64:oi = 0i64;
+    while (oi < bp.order.count) decreases (bp.order.count - oi) {
+        IrInstId:cur = ir.blocks[(f.block_start => int64) +% (bp.order[oi] => int64)].inst_head;
+        int64:guard = ir.insts.count +% 1i64;
+        while ((cur.id >= 0i32) && (guard > 0i64)) decreases guard {
+            guard = guard -% 1i64;
+            int64:ii = cur.id => int64;
+            if (em.vals[ii].needs_temp) {
+                uint32:ty = relay spv_type(em, ir, plan, ir.insts[ii].ty, TV_LOGICAL);
+                uint32:var_id = raw new_variable(em, SEC_BODY, SC_FUNCTION, ty);
+                em.vals[ii].temp_var = var_id;
+            }
+            cur = ir.insts[ii].next_inst;
+        }
+        oi = oi +% 1i64;
+    }
+    pass NIL;
+};
+
+func:emit_function = NIL(
+    SpvEmitter->:em, NpkShaderIR->:ir, ModuleLayoutPlan->:plan, int64:fi, DiagList->:diags
+) {
+    em.cur_fn = fi;
+    FnInstance:fx = em.fns[fi];
+    IrFunc:f = ir.funcs[fx.func_idx => int64];
+    int64:b0 = f.block_start => int64;
+    drop list_clear(@em.param_ids);
+    drop list_clear(@em.param_io);
+    drop list_clear(@em.in_vars);
+    drop list_clear(@em.out_vars);
+    drop list_clear(@em.io_slots);
+    em.fns[fi].globals_start = em.used_globals.count;
+    em.fns[fi].calls_start = em.calls.count;
+    em.fns[fi].io_start = em.io_vars.count;
+
+    BlockPlan:bp = relay plan_blocks(ir, f);
+    int32:gui_params = -1i32;
+    if (fx.entry_idx >= 0i32) {
+        IrEntryPoint:ep = ir.entries[fx.entry_idx => int64];
+        if (ep.stage == ShaderStage.GuiFragment) { gui_params = 3i32; }
+        relay declare_entry_io(em, ir, plan, f, ep, diags);
+    }
+    relay analyze_values(em, ir, f, @bp, gui_params);
+    relay emit_signature(em, ir, plan, f, fx);
+
+    int64:oi = 0i64;
+    while (oi < bp.order.count) decreases (bp.order.count - oi) {
+        uint32:label = raw new_id(em);
+        em.block_ids[b0 +% (bp.order[oi] => int64)] = label;
+        oi = oi +% 1i64;
+    }
+    if (bp.entry_is_target) {
+        // Nothing may branch to a function's first block, so the variables get one of their own.
+        drop start_block(em, raw new_id(em));
+        relay emit_locals(em, ir, plan, f, @bp, diags);
+        drop eff_op(em, OP_BRANCH, 1i64, em.block_ids[b0], 0u32, 0u32, 0u32);
+    }
+
+    oi = 0i64;
+    while (oi < bp.order.count) decreases (bp.order.count - oi) {
+        int64:rel = bp.order[oi] => int64;
+        drop start_block(em, em.block_ids[b0 +% rel]);
+        if ((oi == 0i64) && (!bp.entry_is_target)) { relay emit_locals(em, ir, plan, f, @bp, diags); }
+        oi = oi +% 1i64;
+        if (bp.reachable[rel] == 0i32) {
+            // Named by a merge instruction but never entered: only the exit SPIR-V asks for.
+            if (bp.latch_of[rel] >= 0i32) {
+                drop eff_op(em, OP_BRANCH, 1i64, em.block_ids[b0 +% (bp.latch_of[rel] => int64)], 0u32, 0u32, 0u32);
+            } else {
+                drop eff_op(em, OP_UNREACHABLE, 0i64, 0u32, 0u32, 0u32, 0u32);
+            }
+            continue;
+        }
+        IrInstId:cur = ir.blocks[b0 +% rel].inst_head;
+        int64:guard = ir.insts.count +% 1i64;
+        while ((cur.id >= 0i32) && (guard > 0i64)) decreases guard {
+            guard = guard -% 1i64;
+            relay emit_inst(em, ir, plan, cur, diags);
+            if (em.too_large) { pass NIL; }        // `emit_module` reports it
+            cur = ir.insts[cur.id => int64].next_inst;
+        }
+        relay emit_terminator(em, ir, plan, f, @bp, rel, diags);
+    }
+    drop eff_op(em, OP_FUNCTION_END, 0i64, 0u32, 0u32, 0u32, 0u32);
+
+    em.fns[fi].globals_count = em.used_globals.count -% em.fns[fi].globals_start;
+    em.fns[fi].calls_count = em.calls.count -% em.fns[fi].calls_start;
+    em.fns[fi].io_count = em.io_vars.count -% em.fns[fi].io_start;
+    pass NIL;
+};
+
+// --- Entry Points ----------------------------------------------------------
+
+func:entry_name = string(NpkShaderIR->:ir, IrEntryPoint:ep) never fails {
+    if (ep.stage == ShaderStage.GuiFragment) { pass "main"; }
+    pass string_concat(ir.names[ep.name_idx => int64], "");
+};
+
+func:execution_model = uint32(ShaderStage:st) pure never fails {
+    pick (st) {
+        (ShaderStage.Vertex)      { pass 0u32; },
+        (ShaderStage.Fragment)    { pass 4u32; },
+        (ShaderStage.GuiFragment) { pass 4u32; },
+        (ShaderStage.Compute)     { pass 5u32; }      // GLCompute
+    }
+};
+
+// UTF-8 bytes, a NUL, zero padding: little-endian in each word.
+func:push_name = NIL(List<uint32>->:out, string:name) never fails {
+    fixed uint8[]:b = string_bytes(name);
+    int64:n = b.len +% 1i64;
+    uint32:w = 0u32;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        uint32:c = is (i < b.len) : (b[i] => uint32) : 0u32;
+        w = w | (c << (((i % 4i64) * 8i64) =>! uint32));
+        if (((i % 4i64) == 3i64) || (i == (n -% 1i64))) {
+            drop list_push(out, w);
+            w = 0u32;
+        }
+        i = i +% 1i64;
+    }
+    pass NIL;
+};
+
+// Emits `OpEntryPoint` and the execution modes of one entry point. Since SPIR-V 1.4 the interface
+// lists every module-scope variable its call tree uses, each once.
+func:finish_entry = NIL(SpvEmitter->:em, NpkShaderIR->:ir, int64:fi, DiagList->:diags) {
+    FnInstance:fx = em.fns[fi];
+    IrEntryPoint:ep = ir.entries[fx.entry_idx => int64];
+    bool:is_frag = (ep.stage == ShaderStage.Fragment);
+
+    List<int32>:seen = raw filled_words(em.fns.count, 0i32);
+    List<int32>:used = raw filled_words(ir.globals.count, 0i32);
+    List<int32>:work = raw list_init::<int32>(16i64);
+    seen[fi] = 1i32;
+    drop list_push(@work, fi =>! int32);
+    int64:head = 0i64;
+    int64:cap = em.fns.count;
+    while ((head < work.count) && (head < cap)) decreases (cap - head) {
+        FnInstance:w = em.fns[work[head] => int64];
+        head = head +% 1i64;
+        if ((w.fragment_only.id >= 0i32) && (!is_frag)) {
+            drop emit_err(diags, DiagCode.EShdPurity, ir.insts[w.fragment_only.id => int64].span, "derivatives and textureSample are only available in @fragment");
+            fail EShdPurity;
+        }
+        if ((w.compute_only.id >= 0i32) && (ep.stage != ShaderStage.Compute)) {
+            drop emit_err(diags, DiagCode.EShdPurity, ir.insts[w.compute_only.id => int64].span, "atomics, barriers and storage textures are only available in @compute");
+            fail EShdPurity;
+        }
+        int64:k = 0i64;
+        while (k < w.globals_count) decreases (w.globals_count - k) {
+            used[em.used_globals[w.globals_start +% k] => int64] = 1i32;
+            k = k +% 1i64;
+        }
+        k = 0i64;
+        while (k < w.calls_count) decreases (w.calls_count - k) {
+            int32:c = em.calls[w.calls_start +% k];
+            if (seen[c => int64] == 0i32) {
+                seen[c => int64] = 1i32;
+                drop list_push(@work, c);
+            }
+            k = k +% 1i64;
+        }
+    }
+
+    List<uint32>:ops = raw list_init::<uint32>(16i64);
+    drop push_name(@ops, raw entry_name(ir, ep));
+    int64:k = 0i64;
+    while (k < fx.io_count) decreases (fx.io_count - k) {
+        uint32:io_id = em.io_vars[fx.io_start +% k];
+        drop list_push(@ops, io_id);
+        k = k +% 1i64;
+    }
+    if (fx.gui_push) { drop list_push(@ops, em.gui_push_var); }
+    int64:gi = 0i64;
+    while (gi < ir.globals.count) decreases (ir.globals.count - gi) {
+        if (used[gi] != 0i32) {
+            if ((ir.globals[gi].space == AddressSpace.Workgroup) && (ep.stage != ShaderStage.Compute)) {
+                drop emit_err(diags, DiagCode.EShdPurity, ir.globals[gi].span, "var<workgroup> is only available in @compute");
+                fail EShdPurity;
+            }
+            if ((ir.globals[gi].space == AddressSpace.PushConstant) && fx.gui_push) {
+                drop emit_err(diags, DiagCode.EShdLayout, ir.globals[gi].span, "@gui_fragment has its own push constants (rect_px, time_s): pass values through params");
+                fail EShdLayout;
+            }
+            uint32:g_id = em.global_ids[gi];
+            drop list_push(@ops, g_id);
+        }
+        gi = gi +% 1i64;
+    }
+    drop put(em, SEC_ENTRY, OP_ENTRY_POINT, 2i64, raw execution_model(ep.stage), fx.id, ops[0i64...ops.count]);
+
+    uint32[4]:mode = [MODE_LOCAL_SIZE_ID, 0u32, 0u32, 0u32];
+    if (ep.stage == ShaderStage.Compute) {
+        mode[1i64] = raw const_u32(em, ep.wg_x);
+        mode[2i64] = raw const_u32(em, ep.wg_y);
+        mode[3i64] = raw const_u32(em, ep.wg_z);
+        drop put(em, SEC_MODES, OP_EXECUTION_MODE_ID, 1i64, fx.id, 0u32, mode[0i64...4i64]);
+    } else if (ep.stage != ShaderStage.Vertex) {
+        mode[0i64] = MODE_ORIGIN_UPPER_LEFT;
+        drop put(em, SEC_MODES, OP_EXECUTION_MODE, 1i64, fx.id, 0u32, mode[0i64...1i64]);
+        if (fx.writes_depth) {
+            mode[0i64] = MODE_DEPTH_REPLACING;
+            drop put(em, SEC_MODES, OP_EXECUTION_MODE, 1i64, fx.id, 0u32, mode[0i64...1i64]);
+        }
+    }
+    pass NIL;
+};
+
+// --- Module Assembly -------------------------------------------------------
+
+func:append_words = NIL(List<uint32>->:out, List<uint32>->:part) never fails {
+    int64:n = part.count;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        uint32:w = (<-part)[i];
+        drop list_push(out, w);
+        i = i +% 1i64;
+    }
+    pass NIL;
+};
+
+func:init_emitter = SpvEmitter(NpkShaderIR->:ir, BundleLayout:bundle, ShaderLimits:lim) {
+    int64:nt = ir.types.types.count;
+    List<TypeLayout>:l_scalar = raw list_init::<TypeLayout>(1i64);
+    List<TypeLayout>:l_std430 = raw list_init::<TypeLayout>(1i64);
+    List<TypeLayout>:l_std140 = raw list_init::<TypeLayout>(1i64);
+    if (bundle == BundleLayout.Scalar) {
+        l_scalar = relay compute_type_table_layouts(@ir.types, LayoutMode.ScalarVk14);
+    } else {
+        l_std430 = relay compute_type_table_layouts(@ir.types, LayoutMode.Std430Wgsl);
+        l_std140 = relay compute_type_table_layouts(@ir.types, LayoutMode.Std140);
+    }
+
+    // Element types come before the types built from them, so one pass finds every nested `bool`.
+    List<bool>:has_bool = raw list_init::<bool>(nt);
+    int64:i = 0i64;
+    while (i < nt) decreases (nt - i) {
+        ShaderType:t = ir.types.types[i];
+        bool:hb = ((t.kind == ShaderTypeKind.Scalar) || (t.kind == ShaderTypeKind.Vector)) && (t.scalar == ScalarKind.Bool);
+        if ((t.kind == ShaderTypeKind.FixedArray) || (t.kind == ShaderTypeKind.RuntimeArray)) {
+            if ((t.elem_type.id => int64) >= i) { fail EShdIrInvalid; }
+            hb = has_bool[t.elem_type.id => int64];
+        }
+        if (t.kind == ShaderTypeKind.Struct) {
+            StructTypeMeta:sm = ir.types.structs[t.struct_idx => int64];
+            int64:k = 0i64;
+            while (k < (sm.field_count => int64)) decreases ((sm.field_count => int64) - k) {
+                int64:ft = ir.types.fields[(sm.field_start => int64) +% k].ty.id => int64;
+                if (ft >= i) { fail EShdIrInvalid; }
+                if (has_bool[ft]) { hb = true; }
+                k = k +% 1i64;
+            }
+        }
+        drop list_push(@has_bool, hb);
+        i = i +% 1i64;
+    }
+
+    List<ValueInfo>:vals = raw list_init::<ValueInfo>(is (ir.insts.count > 0i64) : ir.insts.count : 1i64);
+    while (vals.count < ir.insts.count) decreases (ir.insts.count - vals.count) {
+        drop list_push(@vals, raw blank_value());
+    }
+
+    pass SpvEmitter{
+        max_ids: lim.max_spirv_ids -% 1i64,
+        max_words: lim.max_spirv_words -% 64i64,      // room for the header and preamble
+        next_id: 2i64,                                 // id 1 is the GLSL.std.450 import
+        word_count: 0i64,
+        too_large: false,
+        bundle: bundle,
+        s_entry: raw list_init::<uint32>(16i64),
+        s_modes: raw list_init::<uint32>(8i64),
+        s_annot: raw list_init::<uint32>(64i64),
+        s_types: raw list_init::<uint32>(256i64),
+        s_body: raw list_init::<uint32>(1024i64),
+        glsl_set: 1u32,
+        uses_image_query: false,
+        uses_derivative_control: false,
+        uses_demote: false,
+        slots: raw filled_words(128i64, 0i32),
+        key_hash: raw list_init::<uint32>(64i64),
+        key_off: raw list_init::<int64>(64i64),
+        key_id: raw list_init::<uint32>(64i64),
+        type_ids: raw zero_words(nt *% TV_COUNT),
+        type_has_bool: move(has_bool),
+        lay_scalar: move(l_scalar),
+        lay_std430: move(l_std430),
+        lay_std140: move(l_std140),
+        global_ids: raw zero_words(ir.globals.count),
+        gui_push_var: 0u32,
+        vals: move(vals),
+        local_epoch: raw filled_words(ir.locals.count, 0i32),
+        local_ids: raw zero_words(ir.locals.count),
+        block_ids: raw zero_words(ir.blocks.count),
+        fns: raw list_init::<FnInstance>(8i64),
+        first_instance: raw filled_words(ir.funcs.count, -1i32),
+        binds: raw list_init::<int32>(16i64),
+        used_globals: raw list_init::<int32>(16i64),
+        calls: raw list_init::<int32>(16i64),
+        io_vars: raw list_init::<uint32>(16i64),
+        cur_fn: 0i64,
+        param_ids: raw list_init::<uint32>(8i64),
+        param_io: raw list_init::<int64>(8i64),
+        in_vars: raw list_init::<uint32>(8i64),
+        out_vars: raw list_init::<uint32>(8i64),
+        io_slots: raw list_init::<int32>(8i64)
+    };
+};
+
+// Emits the entry points selected by `only_entry` (-1 = all of them) into one module.
+func:emit_module = List<uint32>(
+    NpkShaderIR->:ir, ModuleLayoutPlan->:plan, int64:only_entry, ShaderLimits:lim, DiagList->:diags
+) {
+    relay verify_ir_module(ir, lim);
+    if (plan.globals.count != ir.globals.count) { fail EShdLayout; }     // solved for another module
+    SpvEmitter:em = relay init_emitter(ir, plan.bundle_layout, lim);
+
+    int64:en = ir.entries.count;
+    int64:ei = 0i64;
+    while (ei < en) decreases (en - ei) {
+        if ((only_entry < 0i64) || (only_entry == ei)) {
+            IrEntryPoint:ep = ir.entries[ei];
+            string:name = raw entry_name(ir, ep);
+            int64:pk = 0i64;
+            while (pk < em.fns.count) decreases (em.fns.count - pk) {
+                IrEntryPoint:pe = ir.entries[em.fns[pk].entry_idx => int64];
+                if (((raw execution_model(pe.stage)) == (raw execution_model(ep.stage))) && string_equals(raw entry_name(ir, pe), name)) {
+                    drop emit_err(diags, DiagCode.EShdUnsupported, ep.span, "two entry points of one stage would share a name: emit them as separate modules");
+                    fail EShdUnsupported;
+                }
+                pk = pk +% 1i64;
+            }
+            drop list_push(@em.fns, raw blank_instance(ep.func_id.id, ei =>! int32, raw new_id(@em)));
+        }
+        ei = ei +% 1i64;
+    }
+    int64:entry_count = em.fns.count;
+    if (entry_count == 0i64) {
+        drop emit_err(diags, DiagCode.EShdUnsupported, NO_SPAN, "a SPIR-V module needs an entry point");
+        fail EShdUnsupported;
+    }
+
+    // Calls append the helpers they reach. Each instance adds words, so the word cap bounds the list.
+    int64:fuel = lim.max_spirv_words;
+    int64:fi = 0i64;
+    while ((fi < em.fns.count) && (fuel > 0i64)) decreases fuel {
+        fuel = fuel -% 1i64;
+        relay emit_function(@em, ir, plan, fi, diags);
+        if (em.too_large) { break; }
+        fi = fi +% 1i64;
+    }
+    if (!em.too_large) {
+        int64:e = 0i64;
+        while (e < entry_count) decreases (entry_count - e) {
+            relay finish_entry(@em, ir, e, diags);
+            e = e +% 1i64;
+        }
+    }
+    if (em.too_large) {
+        drop emit_err(diags, DiagCode.EShdModuleTooLarge, NO_SPAN, "SPIR-V module exceeds the id or word limit");
+        fail EShdModuleTooLarge;
+    }
+
+    List<uint32>:out = raw list_init::<uint32>(em.word_count +% 64i64);
+    drop list_push(@out, SPIRV_MAGIC);
+    drop list_push(@out, SPIRV_VERSION_1_6);
+    drop list_push(@out, 0u32);
+    drop list_push(@out, em.next_id =>! uint32);
+    drop list_push(@out, 0u32);
+
+    uint32:cap_w = raw spirv_op_word(OP_CAPABILITY, 2i64);
+    drop list_push(@out, cap_w);
+    drop list_push(@out, CAP_SHADER);
+    if (em.uses_image_query)        { drop list_push(@out, cap_w); drop list_push(@out, CAP_IMAGE_QUERY); }
+    if (em.uses_derivative_control) { drop list_push(@out, cap_w); drop list_push(@out, CAP_DERIVATIVE_CONTROL); }
+    if (em.uses_demote)             { drop list_push(@out, cap_w); drop list_push(@out, CAP_DEMOTE); }
+
+    List<uint32>:set_name = raw list_init::<uint32>(4i64);
+    drop push_name(@set_name, "GLSL.std.450");
+    drop list_push(@out, raw spirv_op_word(OP_EXT_INST_IMPORT, 2i64 +% set_name.count));
+    drop list_push(@out, em.glsl_set);
+    drop append_words(@out, @set_name);
+
+    drop list_push(@out, raw spirv_op_word(OP_MEMORY_MODEL, 3i64));
+    drop list_push(@out, 0u32);       // Logical
+    drop list_push(@out, 1u32);       // GLSL450
+    drop append_words(@out, @em.s_entry);
+    drop append_words(@out, @em.s_modes);
+    drop append_words(@out, @em.s_annot);
+    drop append_words(@out, @em.s_types);
+    drop append_words(@out, @em.s_body);
+
+    discard(relay check_emitted_spirv(out[0i64...out.count], lim));
+    pass out;
+};
+
+// --- Public PORT-SHD-06 Entry Points ---------------------------------------
+
+// Emits every entry point of `ir` into one SPIR-V 1.6 module. `plan` is `solve_module_layouts` of
+// the same IR and decides the block layout.
+pub func:emit_spirv_1_6_words = List<uint32>(
+    NpkShaderIR->:ir, ModuleLayoutPlan->:plan, ShaderLimits:lim, DiagList->:diags
+) {
+    pass relay emit_module(ir, plan, -1i64, lim, diags);
+};
+
+// Emits entry point `entry_idx` (an index into `ir.entries`) alone.
+pub func:emit_spirv_1_6_entry_words = List<uint32>(
+    NpkShaderIR->:ir, ModuleLayoutPlan->:plan, int64:entry_idx, ShaderLimits:lim, DiagList->:diags
+) {
+    if ((entry_idx < 0i64) || (entry_idx >= ir.entries.count)) { fail EShdIrInvalid; }
+    pass relay emit_module(ir, plan, entry_idx, lim, diags);
+};
+
+func:member_meta = StructFieldMeta(int32:name_idx, ShaderTypeId:ty, bool:has_location, BuiltinKind:bk) never fails {
+    pass StructFieldMeta{
+        name_idx: name_idx, ty: ty, has_range: false, range_lo_bits: 0u32, range_hi_bits: 0u32,
+        has_location: has_location, location: 0i32, builtin: bk, interp: InterpMode.Perspective,
+        has_blend_src: false, blend_src: 0i32, span: NO_SPAN
+    };
+};
+
+func:const_f32_inst = IrInstId(NpkShaderIR->:ir, IrBlockId:b, uint32:bits, ShaderLimits:lim) {
+    IrInst:i = raw ir_blank_inst(IrOp.ConstF32, TY_F32, NO_SPAN);
+    i.imm_u32 = bits;
+    pass relay ir_block_append_inst(ir, b, i, lim);
+};
+
+func:binary_inst = IrInstId(
+    NpkShaderIR->:ir, IrBlockId:b, BinaryOp:bop, ShaderTypeId:ty, IrInstId:l, IrInstId:r, ShaderLimits:lim
+) {
+    IrInst:i = raw ir_blank_inst(IrOp.Binary, ty, NO_SPAN);
+    i.binary_op = bop;
+    i.op0 = l;
+    i.op1 = r;
+    i.flags = IR_FLAG_DIV_SANITIZED;       // the only shift below is by the constant 1
+    pass relay ir_block_append_inst(ir, b, i, lim);
+};
+
+// The vertex module of every `@gui_fragment` pipeline: three vertices, no vertex buffer, one triangle
+// that covers the target. `in_uv` (`Location 0`) is `(0, 0)` at the top left corner of the target and
+// `(1, 1)` at the bottom right, so at a pixel centre it interpolates to section 2.1's value.
+pub func:emit_gui_vertex_words = List<uint32>(ShaderLimits:lim, DiagList->:diags) {
+    NpkShaderIR:ir = raw ir_module_init();
+    int32:n_main = raw ir_intern_name(@ir, "main");
+    int32:n_vid = raw ir_intern_name(@ir, "vertex");
+    int32:n_pos = raw ir_intern_name(@ir, "position");
+    int32:n_uv = raw ir_intern_name(@ir, "in_uv");
+    StructFieldMeta[2]:flds = [
+        raw member_meta(n_pos, TY_VEC4_F32, false, BuiltinKind.Position),
+        raw member_meta(n_uv, TY_VEC2_F32, true, BuiltinKind.None)
+    ];
+    ShaderTypeId:out_ty = relay type_register_struct(@ir.types, raw ir_intern_name(@ir, "GuiVertex"), flds[0i64...2i64], NO_SPAN, lim);
+    IrFuncId:f = relay ir_add_func(@ir, n_main, out_ty, NO_SPAN, lim);
+    discard(relay ir_func_add_param(@ir, f, IrParam{
+        name_idx: n_vid, ty: TY_U32, has_location: false, location: 0i32, builtin: BuiltinKind.VertexIndex,
+        interp: InterpMode.Perspective, has_blend_src: false, blend_src: 0i32, span: NO_SPAN
+    }, lim));
+    IrBlockId:b = relay ir_func_add_block(@ir, f, lim);
+    IrInstId:vid = relay ir_block_append_inst(@ir, b, raw ir_blank_inst(IrOp.Param, TY_U32, NO_SPAN), lim);
+    IrInst:ci = raw ir_blank_inst(IrOp.ConstU32, TY_U32, NO_SPAN);
+    ci.imm_u32 = 1u32;
+    IrInstId:u1 = relay ir_block_append_inst(@ir, b, ci, lim);
+    ci.imm_u32 = 2u32;
+    IrInstId:u2 = relay ir_block_append_inst(@ir, b, ci, lim);
+
+    // uv = ((vertex << 1) & 2, vertex & 2): (0,0), (2,0), (0,2); position = uv * 2 - 1.
+    IrInstId:sh = relay binary_inst(@ir, b, BinaryOp.Shl, TY_U32, vid, u1, lim);
+    IrInstId[2]:bits = [
+        relay binary_inst(@ir, b, BinaryOp.BitAnd, TY_U32, sh, u2, lim),
+        relay binary_inst(@ir, b, BinaryOp.BitAnd, TY_U32, vid, u2, lim)
+    ];
+    IrInstId:f2 = relay const_f32_inst(@ir, b, F32_BITS_TWO, lim);
+    IrInstId:fm1 = relay const_f32_inst(@ir, b, F32_BITS_MINUS_ONE, lim);
+    IrInstId[2]:uv = [NO_IR_INST, NO_IR_INST];
+    IrInstId[4]:pos = [NO_IR_INST, NO_IR_INST, NO_IR_INST, NO_IR_INST];
+    int64:k = 0i64;
+    while (k < 2i64) decreases (2i64 - k) {
+        IrInst:cast = raw ir_blank_inst(IrOp.Cast, TY_F32, NO_SPAN);
+        cast.op0 = bits[k];
+        uv[k] = relay ir_block_append_inst(@ir, b, cast, lim);
+        IrInstId:twice = relay binary_inst(@ir, b, BinaryOp.Mul, TY_F32, uv[k], f2, lim);
+        pos[k] = relay binary_inst(@ir, b, BinaryOp.Add, TY_F32, twice, fm1, lim);
+        k = k +% 1i64;
+    }
+    pos[2i64] = relay const_f32_inst(@ir, b, 0u32, lim);
+    pos[3i64] = relay const_f32_inst(@ir, b, F32_BITS_ONE, lim);
+
+    IrInst:mk = raw ir_blank_inst(IrOp.Construct, TY_VEC4_F32, NO_SPAN);
+    mk.extra_start = relay ir_append_args(@ir, pos[0i64...4i64], lim);
+    mk.extra_count = 4i32;
+    IrInstId:pos_v = relay ir_block_append_inst(@ir, b, mk, lim);
+    mk.ty = TY_VEC2_F32;
+    mk.extra_start = relay ir_append_args(@ir, uv[0i64...2i64], lim);
+    mk.extra_count = 2i32;
+    IrInstId:uv_v = relay ir_block_append_inst(@ir, b, mk, lim);
+    IrInstId[2]:parts = [pos_v, uv_v];
+    mk.ty = out_ty;
+    mk.extra_start = relay ir_append_args(@ir, parts[0i64...2i64], lim);
+    IrInstId:whole = relay ir_block_append_inst(@ir, b, mk, lim);
+    relay ir_set_term_return(@ir, b, whole, NO_SPAN);
+    relay ir_add_entry_point(@ir, IrEntryPoint{
+        func_id: f, stage: ShaderStage.Vertex, name_idx: n_main,
+        wg_x: 1u32, wg_y: 1u32, wg_z: 1u32, gui_params_global: NO_IR_GLOBAL, span: NO_SPAN
+    }, lim);
+
+    ModuleLayoutPlan:plan = relay solve_module_layouts(@ir, BundleLayout.Scalar, lim, diags);
+    pass relay emit_module(@ir, @plan, -1i64, lim, diags);
+};

@@ -1,0 +1,14 @@
+// @gui_fragment reading arrays and a matrix out of `params` with dynamic indices, through a helper too.
+struct Dial { stops: array<vec4<f32>, 6>, warp: mat2x2<f32>, at_i: i32, weights: array<f32, 5>, };
+fn ramp(s: array<vec4<f32>, 6>, t: f32) -> vec4<f32> {
+    let i = i32(t * 5.0);
+    return mix(s[i], s[i + 1], fract(t * 5.0));
+}
+@gui_fragment
+fn dial(in_uv: vec2<f32>, rect_px: vec2<f32>, time_s: f32, params: Dial) -> vec4<f32> {
+    let p = params.warp * (in_uv - 0.5) * rect_px;
+    var w = 0.0;
+    for (var i: i32 = 0; i < 5; i++) { w += params.weights[i] * p.x; }
+    let c = ramp(params.stops, saturate(w + time_s)) + params.stops[params.at_i];
+    return c * params.warp[params.at_i].y;
+}

@@ -1,0 +1,485 @@
+// WP-SHD-11 (PORT-SHD-06, AT-SHD-12): SPIR-V 1.6 emitter tests.
+//
+//   wp11_emit_spirv                                   unit tests
+//   wp11_emit_spirv GUI_VERTEX.spv (SRC SCALAR.spv STD.spv)...
+//        unit tests, then every SRC through the whole pipeline (parse, typecheck, S2/S3, S1/S4, layout,
+//        emit), written under both block layouts for wp11_emit_spirv.py to compare and validate.
+mod:wp11_emit_spirv;
+
+use "../../src/sema_safety/typechecker.npk".*;
+use "../../src/sema_safety/uniformity_loops.npk".*;
+use "../../src/sema_safety/bounds_arith_sanitize.npk".*;
+use "../../src/sema_safety/layout_solver.npk".*;
+use "../../src/backends/emit_spirv_1_6.npk".*;
+
+// --- Helpers ---------------------------------------------------------------
+
+func:starts_with = bool(string:text, string:head) never fails {
+    fixed uint8[]:t = string_bytes(text);
+    fixed uint8[]:h = string_bytes(head);
+    if (t.len < h.len) { pass false; }
+    int64:i = 0i64;
+    while (i < h.len) decreases (h.len - i) {
+        if (t[i] != h[i]) { pass false; }
+        i = i +% 1i64;
+    }
+    pass true;
+};
+
+func:has_diag = bool(DiagList->:dl, DiagCode:want, string:head) never fails {
+    int64:n = dl.items.count;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        if ((dl.items[i].code == want) && (raw starts_with(dl.items[i].message, head))) { pass true; }
+        i = i +% 1i64;
+    }
+    pass false;
+};
+
+func:front_end = NpkShaderIR(string:src, ShaderLimits:lim, DiagList->:dl) {
+    AstModule:m = relay parse_npksl_module(src, 0i32, lim, dl);
+    pass relay lower_single_module(@m, lim, dl);
+};
+
+func:safe_ir = NpkShaderIR(string:src, ShaderLimits:lim, DiagList->:dl) {
+    NpkShaderIR:ir = relay front_end(src, lim, dl);
+    discard(relay verify_uniformity_and_loops(@ir, lim, dl));
+    discard(relay inject_bounds_and_div_sanitizers(@ir, lim));
+    pass ir;
+};
+
+func:emit_source = List<uint32>(string:src, BundleLayout:bundle, ShaderLimits:lim, DiagList->:dl) {
+    NpkShaderIR:ir = relay safe_ir(src, lim, dl);
+    ModuleLayoutPlan:plan = relay solve_module_layouts(@ir, bundle, lim, dl);
+    pass relay emit_spirv_1_6_words(@ir, @plan, lim, dl);
+};
+
+// Little-endian bytes, as `.spv` files store words.
+func:write_words = NIL(cstring:path, List<uint32>->:words) {
+    List<uint8>:b = raw list_init::<uint8>(words.count * 4i64);
+    int64:i = 0i64;
+    while (i < words.count) decreases (words.count - i) {
+        uint32:w = (<-words)[i];
+        drop list_push(@b, (w & 255u32) =>! uint8);
+        drop list_push(@b, ((w >> 8u32) & 255u32) =>! uint8);
+        drop list_push(@b, ((w >> 16u32) & 255u32) =>! uint8);
+        drop list_push(@b, (w >> 24u32) =>! uint8);
+        i = i +% 1i64;
+    }
+    fixed uint8[]:view = b[0i64...b.count];
+    relay write_file(path, string_from_bytes(view.ptr, view.len));
+    pass NIL;
+};
+
+func:count_op = int64(List<uint32>->:words, uint32:op) never fails {
+    int64:n = 0i64;
+    int64:pc = 5i64;
+    while (pc < words.count) decreases (words.count - pc) {
+        uint32:w = (<-words)[pc];
+        if ((w & 65535u32) == op) { n = n +% 1i64; }
+        int64:wc = (w >> 16u32) => int64;
+        if (wc < 1i64) { pass -1i64; }
+        pc = pc +% wc;
+    }
+    pass n;
+};
+
+// --- 1. Opcode & Shape Tables ----------------------------------------------
+
+func:test_tables = int32() never fails {
+    if ((raw spirv_binary_op(BinaryOp.Div, ScalarKind.I32)) != 135u32) { pass 10i32; }
+    if ((raw spirv_binary_op(BinaryOp.Mod, ScalarKind.I32)) != 138u32) { pass 11i32; }     // OpSRem, not OpSMod
+    if ((raw spirv_binary_op(BinaryOp.Mod, ScalarKind.F32)) != 140u32) { pass 12i32; }     // OpFRem, not OpFMod
+    if ((raw spirv_binary_op(BinaryOp.Shr, ScalarKind.I32)) != 195u32) { pass 13i32; }
+    if ((raw spirv_binary_op(BinaryOp.Shr, ScalarKind.U32)) != 194u32) { pass 14i32; }
+    if ((raw spirv_binary_op(BinaryOp.Ne, ScalarKind.F32)) != 183u32)  { pass 15i32; }     // true for a NaN
+    if ((raw spirv_binary_op(BinaryOp.BitAnd, ScalarKind.F32)) != 0u32) { pass 16i32; }
+    if ((raw spirv_binary_op(BinaryOp.Lt, ScalarKind.Bool)) != 0u32)    { pass 17i32; }
+    if ((raw spirv_unary_op(UnaryOp.Neg, ScalarKind.U32)) != 0u32)      { pass 18i32; }
+    if ((raw spirv_numeric_cast_op(ScalarKind.F32, ScalarKind.U32)) != 109u32) { pass 19i32; }
+    if ((raw spirv_numeric_cast_op(ScalarKind.I32, ScalarKind.U32)) != 124u32) { pass 20i32; }
+    if ((raw spirv_glsl_inst(BuiltinFunc.Round, ScalarKind.F32)) != 2u32) { pass 21i32; }  // RoundEven
+    if ((raw spirv_glsl_inst(BuiltinFunc.Dpdx, ScalarKind.F32)) != 0u32)  { pass 22i32; }
+
+    SpirvBuiltinVar:frag_pos = raw spirv_builtin_var(BuiltinKind.Position, ShaderStage.Fragment, true);
+    SpirvBuiltinVar:vert_pos = raw spirv_builtin_var(BuiltinKind.Position, ShaderStage.Vertex, false);
+    if ((!frag_pos.ok) || (frag_pos.number != 15u32) || (!vert_pos.ok) || (vert_pos.number != 0u32)) { pass 23i32; }
+    if ((raw spirv_builtin_var(BuiltinKind.Position, ShaderStage.Vertex, true)).ok)        { pass 24i32; }
+    if ((raw spirv_builtin_var(BuiltinKind.FragDepth, ShaderStage.Fragment, true)).ok)     { pass 25i32; }
+    if ((raw spirv_builtin_var(BuiltinKind.VertexIndex, ShaderStage.GuiFragment, true)).ok) { pass 26i32; }
+
+    // Forbidden by section 2.4, so the shape table must not know them.
+    fixed uint32[10]:NEVER = [0u32, 1u32, 10u32, 48u32, 49u32, 50u32, 51u32, 52u32, 245u32, 252u32];
+    int64:i = 0i64;
+    while (i < 10i64) decreases (10i64 - i) {
+        if ((raw spirv_op_shape(NEVER[i])).known) { pass 27i32; }
+        i = i +% 1i64;
+    }
+    SpirvOpShape:sw = raw spirv_op_shape(251u32);
+    if ((!(raw spirv_word_count_ok(sw, 3i64))) || (raw spirv_word_count_ok(sw, 4i64)) || (!(raw spirv_word_count_ok(sw, 5i64)))) { pass 28i32; }
+    if ((raw spirv_op_word(17u32, 2i64)) != 131089u32) { pass 29i32; }
+    pass 0i32;
+};
+
+// --- 2. A Module Assembled by Hand -----------------------------------------
+
+// `@compute @workgroup_size(1) fn m() { }`, written out from the SPIR-V 1.6 specification.
+fixed int64:TINY_LEN = 47i64;
+func:tiny_module = List<uint32>() never fails {
+    fixed uint32[47]:w = [
+        119734787u32, 67072u32, 0u32, 8u32, 0u32,                     // header, bound 8
+        131089u32, 1u32,                                              // OpCapability Shader
+        393227u32, 1u32, 1280527431u32, 1685353262u32, 808793134u32, 0u32,   // %1 = OpExtInstImport "GLSL.std.450"
+        196622u32, 0u32, 1u32,                                        // OpMemoryModel Logical GLSL450
+        262159u32, 5u32, 2u32, 109u32,                                // OpEntryPoint GLCompute %2 "m"
+        393547u32, 2u32, 38u32, 7u32, 7u32, 7u32,                     // OpExecutionModeId %2 LocalSizeId %7 %7 %7
+        131091u32, 3u32,                                              // %3 = OpTypeVoid
+        196641u32, 4u32, 3u32,                                        // %4 = OpTypeFunction %3
+        262165u32, 6u32, 32u32, 0u32,                                 // %6 = OpTypeInt 32 0
+        262187u32, 6u32, 7u32, 1u32,                                  // %7 = OpConstant %6 1
+        327734u32, 3u32, 2u32, 0u32, 4u32,                            // %2 = OpFunction %3 None %4
+        131320u32, 5u32,                                              // %5 = OpLabel
+        65789u32                                                      // OpReturn (OpFunctionEnd appended below)
+    ];
+    List<uint32>:out = raw list_init::<uint32>(48i64);
+    int64:i = 0i64;
+    while (i < TINY_LEN) decreases (TINY_LEN - i) {
+        drop list_push(@out, w[i]);
+        i = i +% 1i64;
+    }
+    drop list_push(@out, 65592u32);                                   // OpFunctionEnd
+    pass out;
+};
+
+func:test_exact_words = int32() {
+    ShaderLimits:lim = SHADER_DEFAULT_LIMITS;
+    DiagList:dl = raw diag_list_new(64i64);
+    List<uint32>:want = raw tiny_module();
+    List<uint32>:got = relay emit_source("@compute @workgroup_size(1) fn m() { }\n", BundleLayout.Scalar, lim, @dl);
+    if (got.count != want.count) { pass 30i32; }
+    int64:i = 0i64;
+    while (i < want.count) decreases (want.count - i) {
+        if (got[i] != want[i]) { pass 31i32; }
+        i = i +% 1i64;
+    }
+    SpirvCheckReport:rep = relay check_emitted_spirv(want[0i64...want.count], lim);
+    if ((rep.id_bound != 8i64) || (rep.instructions != 13i64) || (rep.functions != 1i64) || (rep.entry_points != 1i64)) { pass 32i32; }
+    pass 0i32;
+};
+
+// --- 3. The Self-Check Refuses Every Fault It Is There For -----------------
+
+// 0 = accepted, 1 = EShdIrInvalid, 2 = EShdModuleTooLarge, 3 = anything else.
+func:check_status = int32(List<uint32>->:w, ShaderLimits:lim) never fails {
+    Result<SpirvCheckReport>:r = check_emitted_spirv((<-w)[0i64...w.count], lim);
+    if (!r.is_error) { pass 0i32; }
+    pick (r.err) {
+        (EShdIrInvalid)      { pass 1i32; },
+        (EShdModuleTooLarge) { pass 2i32; },
+        (*)                  { pass 3i32; }
+    }
+};
+
+func:with_word = List<uint32>(int64:at, uint32:v) never fails {
+    List<uint32>:w = raw tiny_module();
+    w[at] = v;
+    pass w;
+};
+
+func:test_self_check = int32() never fails {
+    ShaderLimits:lim = SHADER_DEFAULT_LIMITS;
+    List<uint32>:good = raw tiny_module();
+    if ((raw check_status(@good, lim)) != 0i32) { pass 40i32; }
+
+    // (word, new value): each is one fault, named on its line.
+    fixed int64[15]:AT = [0i64, 1i64, 2i64, 3i64, 4i64, 7i64, 5i64, 28i64, 45i64, 18i64, 43i64, 19i64, 26i64, 31i64, 13i64];
+    fixed uint32[15]:TO = [
+        119734786u32,     // magic
+        67328u32,         // version 1.7
+        1u32,             // generator
+        7u32,             // bound below an id in use
+        1u32,             // schema
+        327691u32,        // import one word short: its name loses its NUL
+        131073u32,        // opcode 1 (OpUndef) with the right length
+        196644u32,        // OpTypeFunction becomes an opcode the emitter does not produce
+        3u32,             // the label takes %3: defined twice
+        0u32,             // entry point names id 0
+        8u32,             // function type is the bound itself
+        1835887981u32,    // entry-point name without a NUL
+        196627u32,        // OpTypeVoid one word too long
+        327701u32,        // OpTypeInt one word too long
+        196625u32         // memory model replaced by a capability: wrong length, and no memory model
+    ];
+    int64:i = 0i64;
+    while (i < 15i64) decreases (15i64 - i) {
+        List<uint32>:bad = raw with_word(AT[i], TO[i]);
+        if ((raw check_status(@bad, lim)) != 1i32) { pass (41i32 +% (i =>! int32)); }
+        i = i +% 1i64;
+    }
+
+    // An id below the bound that is used and never defined; the raised bound alone is fine.
+    List<uint32>:loose = raw with_word(3i64, 9u32);
+    if ((raw check_status(@loose, lim)) != 0i32) { pass 56i32; }
+    loose[43i64] = 8u32;
+    if ((raw check_status(@loose, lim)) != 1i32) { pass 63i32; }
+
+    // Truncated in the middle of an instruction, and a word count of zero.
+    List<uint32>:cut = raw tiny_module();
+    drop list_truncate(@cut, 45i64);
+    if ((raw check_status(@cut, lim)) != 1i32) { pass 57i32; }
+    List<uint32>:zero = raw with_word(46i64, 253u32);
+    if ((raw check_status(@zero, lim)) != 1i32) { pass 58i32; }
+    // A capability after the functions: sections never go back.
+    List<uint32>:late = raw tiny_module();
+    drop list_push(@late, 131089u32);
+    drop list_push(@late, 1u32);
+    if ((raw check_status(@late, lim)) != 1i32) { pass 59i32; }
+    List<uint32>:none = raw list_init::<uint32>(1i64);
+    if ((raw check_status(@none, lim)) != 1i32) { pass 60i32; }
+
+    ShaderLimits:few_ids = lim;
+    few_ids.max_spirv_ids = 7i64;
+    if ((raw check_status(@good, few_ids)) != 2i32) { pass 61i32; }
+    ShaderLimits:few_words = lim;
+    few_words.max_spirv_words = 47i64;
+    if ((raw check_status(@good, few_words)) != 2i32) { pass 62i32; }
+    pass 0i32;
+};
+
+// --- 4. What the Emitter Refuses -------------------------------------------
+
+// Emits `src` after the passes selected by `passes` (1 = S2/S3, 2 = S1/S4): 0 = emitted, else a tag for the
+// error; the diagnostic must have code `want` and start with `head`, so a test cannot pass for another reason.
+func:refusal = int32(string:src, uint32:passes, DiagCode:want, string:head, ShaderLimits:lim) never fails {
+    DiagList:dl = raw diag_list_new(64i64);
+    Result<NpkShaderIR>:rir = front_end(src, SHADER_DEFAULT_LIMITS, @dl);
+    if (rir.is_error) { pass 90i32; }        // the front end must let it through
+    NpkShaderIR:ir = move(rir.value);
+    if ((passes & 1u32) != 0u32) {
+        Result<PassS2S3Report>:r = verify_uniformity_and_loops(@ir, SHADER_DEFAULT_LIMITS, @dl);
+        if (r.is_error) { pass 91i32; }
+    }
+    if ((passes & 2u32) != 0u32) {
+        Result<PassS1S4Report>:r = inject_bounds_and_div_sanitizers(@ir, SHADER_DEFAULT_LIMITS);
+        if (r.is_error) { pass 92i32; }
+    }
+    Result<ModuleLayoutPlan>:rp = solve_module_layouts(@ir, BundleLayout.Scalar, SHADER_DEFAULT_LIMITS, @dl);
+    if (rp.is_error) { pass 93i32; }
+    ModuleLayoutPlan:plan = move(rp.value);
+    Result<List<uint32>>:r = emit_spirv_1_6_words(@ir, @plan, lim, @dl);
+    if (!r.is_error) { pass 0i32; }
+    if (!(raw has_diag(@dl, want, head))) { pass 94i32; }
+    pick (r.err) {
+        (EShdType)           { pass 1i32; },
+        (EShdPurity)         { pass 2i32; },
+        (EShdLayout)         { pass 3i32; },
+        (EShdUnsupported)    { pass 4i32; },
+        (EShdIrInvalid)      { pass 5i32; },
+        (EShdLoopBound)      { pass 6i32; },
+        (EShdModuleTooLarge) { pass 7i32; },
+        (*)                  { pass 95i32; }
+    }
+};
+
+func:test_refusals = int32() never fails {
+    ShaderLimits:lim = SHADER_DEFAULT_LIMITS;
+    string:frag = "@fragment fn f(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> ";
+    string:tex = "@group(0) @binding(0) var t: texture_2d<f32>;\n@group(0) @binding(1) var s: sampler;\n";
+
+    // Interface: what is missing, duplicated or not available in the stage.
+    if ((raw refusal("@fragment fn f(x: f32) -> @location(0) vec4<f32> { return vec4<f32>(x); }\n", 3u32, DiagCode.EShdType, "entry-point input or output needs", lim)) != 1i32) { pass 70i32; }
+    if ((raw refusal("@fragment fn f() -> vec4<f32> { return vec4<f32>(1.0); }\n", 3u32, DiagCode.EShdType, "entry-point input or output needs", lim)) != 1i32) { pass 71i32; }
+    if ((raw refusal("@fragment fn f(@location(1) a: f32, @location(1) b: f32) -> @location(0) vec4<f32> { return vec4<f32>(a + b); }\n", 3u32, DiagCode.EShdLayout, "@location is used twice", lim)) != 3i32) { pass 72i32; }
+    if ((raw refusal("@fragment fn f(@builtin(vertex_index) i: u32) -> @location(0) vec4<f32> { return vec4<f32>(f32(i)); }\n", 3u32, DiagCode.EShdType, "@builtin is not available", lim)) != 1i32) { pass 73i32; }
+    if ((raw refusal("@fragment fn f(@builtin(position) p: vec2<f32>) -> @location(0) vec4<f32> { return vec4<f32>(p, p); }\n", 3u32, DiagCode.EShdType, "@builtin is not available", lim)) != 1i32) { pass 74i32; }
+
+    // Stage rules the front end does not check, directly and through a helper.
+    string:sampled = string_concat(tex, "fn h(p: vec2<f32>) -> vec4<f32> { return textureSample(t, s, p); }\n@vertex fn v() -> @builtin(position) vec4<f32> { return h(vec2<f32>(0.0, 0.0)); }\n");
+    if ((raw refusal(sampled, 3u32, DiagCode.EShdPurity, "derivatives and textureSample", lim)) != 2i32) { pass 75i32; }
+    if ((raw refusal("@vertex fn v(@location(0) x: f32) -> @builtin(position) vec4<f32> { return vec4<f32>(dpdx(x)); }\n", 3u32, DiagCode.EShdPurity, "derivatives and textureSample", lim)) != 2i32) { pass 76i32; }
+    string:atomics = string_concat("struct A { n: atomic<u32>, };\n@group(0) @binding(0) var<storage, read_write> a: A;\n", string_concat(frag, "{ return vec4<f32>(f32(atomicAdd(&a.n, 1u))); }\n"));
+    if ((raw refusal(atomics, 3u32, DiagCode.EShdPurity, "atomics, barriers and storage", lim)) != 2i32) { pass 77i32; }
+    string:shared = string_concat("var<workgroup> w: vec4<f32>;\n", string_concat(frag, "{ return w; }\n"));
+    if ((raw refusal(shared, 3u32, DiagCode.EShdPurity, "var<workgroup> is only", lim)) != 2i32) { pass 78i32; }
+
+    // Modules: names that collide, two push-constant blocks, nothing to run.
+    string:gui = "fn g(uv: vec2<f32>, r: vec2<f32>, t: f32) -> vec4<f32> { return vec4<f32>(uv, r.x, t); }\n";
+    string:two = string_concat("@gui_fragment ", string_concat(gui, "@gui_fragment fn g2(uv: vec2<f32>, r: vec2<f32>, t: f32) -> vec4<f32> { return vec4<f32>(uv, r); }\n"));
+    if ((raw refusal(two, 3u32, DiagCode.EShdUnsupported, "two entry points of one stage", lim)) != 4i32) { pass 79i32; }
+    if ((raw refusal("struct P { k: f32, };\n@push_constant var p: P;\n@gui_fragment fn g(uv: vec2<f32>, r: vec2<f32>, t: f32) -> vec4<f32> { return vec4<f32>(uv, t, p.k); }\n", 3u32, DiagCode.EShdLayout, "@gui_fragment has its own push", lim)) != 3i32) { pass 80i32; }
+    if ((raw refusal("fn lonely(x: f32) -> f32 { return x; }\n", 3u32, DiagCode.EShdUnsupported, "a SPIR-V module needs an entry", lim)) != 4i32) { pass 81i32; }
+    string:kept = string_concat(tex, string_concat(frag, "{ var c = t; return textureSample(c, s, uv); }\n"));
+    if ((raw refusal(kept, 3u32, DiagCode.EShdUnsupported, "a texture or sampler cannot be stored", lim)) != 4i32) { pass 82i32; }
+
+    // IR that skipped a safety pass never becomes SPIR-V.
+    string:buf = "struct B { p: i32, q: i32, n: array<i32, 4>, };\n@group(0) @binding(0) var<storage, read_write> b: B;\n@compute @workgroup_size(1) fn c() ";
+    if ((raw refusal(string_concat(buf, "{ b.p = b.p / b.q; }\n"), 1u32, DiagCode.EShdIrInvalid, "integer division, shift or", lim)) != 5i32) { pass 83i32; }
+    if ((raw refusal(string_concat(buf, "{ b.p = b.p << u32(b.q); }\n"), 1u32, DiagCode.EShdIrInvalid, "integer division, shift or", lim)) != 5i32) { pass 84i32; }
+    if ((raw refusal(string_concat(buf, "{ b.n[b.q] = 3; }\n"), 1u32, DiagCode.EShdIrInvalid, "dynamic index reached", lim)) != 5i32) { pass 85i32; }
+    if ((raw refusal(string_concat(buf, "{ var v = vec4<i32>(1); b.p = v[b.q]; }\n"), 1u32, DiagCode.EShdIrInvalid, "dynamic index reached", lim)) != 5i32) { pass 86i32; }
+    string:trunc_src = string_concat(frag, "{ return vec4<f32>(f32(i32(uv.x))); }\n");
+    if ((raw refusal(trunc_src, 1u32, DiagCode.EShdIrInvalid, "integer division, shift or", lim)) != 5i32) { pass 87i32; }
+    if ((raw refusal(string_concat(buf, "{ while b.p < 9 { b.p += 1; } }\n"), 2u32, DiagCode.EShdLoopBound, "loop reached", lim)) != 6i32) { pass 88i32; }
+
+    // Section 2.4's caps, and a whole-array `bool` conversion that would pass them.
+    string:small = "@fragment fn f(@location(0) c: vec4<f32>) -> @location(0) vec4<f32> { return c; }\n";
+    ShaderLimits:few_ids = lim;
+    few_ids.max_spirv_ids = 8i64;
+    if ((raw refusal(small, 3u32, DiagCode.EShdModuleTooLarge, "SPIR-V module exceeds", few_ids)) != 7i32) { pass 89i32; }
+    ShaderLimits:few_words = lim;
+    few_words.max_spirv_words = 100i64;
+    if ((raw refusal(small, 3u32, DiagCode.EShdModuleTooLarge, "SPIR-V module exceeds", few_words)) != 7i32) { pass 96i32; }
+    string:huge = "struct H { on: array<bool, 65536>, };\n@group(0) @binding(0) var<storage, read> a: H;\n@group(0) @binding(1) var<storage, read_write> b: H;\n@compute @workgroup_size(1) fn c() { b = a; b = a; }\n";
+    if ((raw refusal(huge, 3u32, DiagCode.EShdModuleTooLarge, "SPIR-V module exceeds", lim)) != 7i32) { pass 97i32; }
+    if ((raw refusal(small, 3u32, DiagCode.EShdModuleTooLarge, "", lim)) != 0i32) { pass 98i32; }
+    pass 0i32;
+};
+
+// --- 5. Values Read Back at the Right Time ---------------------------------
+
+func:test_shapes = int32() {
+    ShaderLimits:lim = SHADER_DEFAULT_LIMITS;
+    DiagList:dl = raw diag_list_new(64i64);
+    string:head = "struct B { i: u32, r: array<f32, 4>, };\n@group(0) @binding(0) var<storage, read_write> b: B;\n@compute @workgroup_size(1) fn c() { var a = array<f32, 4>(1.0, 2.0, 3.0, 4.0); ";
+
+    // An untouched local is indexed in place: its own variable is the only one.
+    List<uint32>:direct = relay emit_source(string_concat(head, "b.r[0] = a[b.i]; }\n"), BundleLayout.Scalar, lim, @dl);
+    if ((raw count_op(@direct, 59u32)) != 2i64) { pass 200i32; }
+    // A copy taken before the local changed must keep the old elements, so it gets a temporary.
+    List<uint32>:copied = relay emit_source(string_concat(head, "let old = a; a[b.i] = 9.0; b.r[0] = old[b.i]; }\n"), BundleLayout.Scalar, lim, @dl);
+    if ((raw count_op(@copied, 59u32)) != 3i64) { pass 201i32; }
+
+    // `discard` goes on after the `if`: one return, and the demoted arm branches like the other one.
+    string:cut = "@fragment fn f(@location(0) x: f32) -> @location(0) vec4<f32> { if x < 0.5 { discard; } return vec4<f32>(x); }\n";
+    List<uint32>:demoted = relay emit_source(cut, BundleLayout.Scalar, lim, @dl);
+    if (((raw count_op(@demoted, 5380u32)) != 1i64) || ((raw count_op(@demoted, 253u32)) != 1i64)
+        || ((raw count_op(@demoted, 249u32)) != 2i64)) {
+        pass 202i32;
+    }
+
+    // Pass S4's `x == x` becomes OpIsNan.
+    List<uint32>:cast = relay emit_source("@fragment fn f(@location(0) x: f32) -> @location(0) vec4<f32> { return vec4<f32>(f32(i32(x))); }\n", BundleLayout.Scalar, lim, @dl);
+    if (((raw count_op(@cast, 156u32)) != 1i64) || ((raw count_op(@cast, 180u32)) != 0i64)) { pass 203i32; }
+    if (dl.items.count != 0i64) { pass 204i32; }
+
+    // Two `@gui_fragment` entries: refused together, fine one at a time, and each in its own module.
+    NpkShaderIR:ir = relay safe_ir("@gui_fragment fn a(uv: vec2<f32>, r: vec2<f32>, t: f32) -> vec4<f32> { return vec4<f32>(uv, 0.0, 1.0); }\n@gui_fragment fn b(uv: vec2<f32>, r: vec2<f32>, t: f32) -> vec4<f32> { return vec4<f32>(uv, r); }\n", lim, @dl);
+    ModuleLayoutPlan:plan = relay solve_module_layouts(@ir, BundleLayout.Scalar, lim, @dl);
+    List<uint32>:ea = relay emit_spirv_1_6_entry_words(@ir, @plan, 0i64, lim, @dl);
+    List<uint32>:eb = relay emit_spirv_1_6_entry_words(@ir, @plan, 1i64, lim, @dl);
+    if (((raw count_op(@ea, 15u32)) != 1i64) || ((raw count_op(@eb, 15u32)) != 1i64) || (ea.count >= eb.count)) { pass 205i32; }
+    Result<List<uint32>>:past = emit_spirv_1_6_entry_words(@ir, @plan, 2i64, lim, @dl);
+    if (!past.is_error) { pass 206i32; }
+
+    // A layout plan solved for another module is refused.
+    NpkShaderIR:other = relay safe_ir(string_concat(head, "}\n"), lim, @dl);
+    Result<List<uint32>>:mixed = emit_spirv_1_6_words(@other, @plan, lim, @dl);
+    if (!mixed.is_error) { pass 207i32; }
+    pass 0i32;
+};
+
+// --- Concrete & Symbolic NIKOS Harnesses -----------------------------------
+
+pub func:nikos_proof_harness = int32() pure never fails {
+    SpirvOpShape:sw = raw spirv_op_shape(251u32);
+    bool:odd = raw spirv_word_count_ok(sw, 4i64);
+    bool:even = raw spirv_word_count_ok(sw, 5i64);
+    uint32:w = raw spirv_op_word(17u32, 2i64);
+    uint32:d = raw spirv_binary_op(BinaryOp.Div, ScalarKind.U32);
+    uint32:c = raw spirv_numeric_cast_op(ScalarKind.U32, ScalarKind.F32);
+    if (odd || (!even) || (w != 131089u32) || (d != 134u32) || (c != 112u32)) { pass 1i32; }
+    pass 0i32;
+};
+
+pub func:nikos_symbolic_spirv_harness = int32(uint32:op, int64:word_count, bool:is_input) pure never fails {
+    SpirvOpShape:sh = raw spirv_op_shape(op);
+    bool:ok = raw spirv_word_count_ok(sh, word_count);
+    uint32:w = raw spirv_op_word(op, word_count);
+    SpirvBuiltinVar:bv = raw spirv_builtin_var(BuiltinKind.Position, ShaderStage.Fragment, is_input);
+    uint32:acc = w;
+    if (ok)       { acc = acc ^ 1u32; }
+    if (bv.ok)    { acc = acc ^ bv.number; }
+    if (sh.known) { acc = acc ^ 2u32; }
+    if (acc == 123456789u32) { pass 1i32; }
+    pass 0i32;
+};
+
+// Returns 0, or 100 + the index of the first source that did not compile, whose first diagnostic is
+// then in its `SCALAR.spv` for the script to show.
+func:emit_files = int32(cstring[]:argv) {
+    ShaderLimits:lim = SHADER_DEFAULT_LIMITS;
+    DiagList:dl = raw diag_list_new(64i64);
+    List<uint32>:gv = relay emit_gui_vertex_words(lim, @dl);
+    relay write_words(argv[1i64], @gv);
+    int64:i = 2i64;
+    while ((i +% 2i64) < argv.len) decreases (argv.len - i) {
+        string:src = relay read_file(argv[i]);
+        Result<List<uint32>>:r_sc = emit_source(src, BundleLayout.Scalar, lim, @dl);
+        if (r_sc.is_error) {
+            if (dl.items.count > 0i64) { relay write_file(argv[i +% 1i64], dl.items[0i64].message); }
+            pass (100i32 +% (((i -% 2i64) / 3i64) =>! int32));
+        }
+        List<uint32>:sc = move(r_sc.value);
+        relay write_words(argv[i +% 1i64], @sc);
+        List<uint32>:st = relay emit_source(src, BundleLayout.Std, lim, @dl);
+        relay write_words(argv[i +% 2i64], @st);
+        if (dl.items.count != 0i64) { pass (100i32 +% (((i -% 2i64) / 3i64) =>! int32)); }
+        i = i +% 3i64;
+    }
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    int32:r0 = raw nikos_proof_harness();
+    if (r0 != 0i32) { exit r0; }
+    int32:r1 = raw test_tables();
+    if (r1 != 0i32) { exit r1; }
+    int32:r2 = test_exact_words() ?! EShdIrInvalid;
+    if (r2 != 0i32) { exit r2; }
+    int32:r3 = raw test_self_check();
+    if (r3 != 0i32) { exit r3; }
+    int32:r4 = raw test_refusals();
+    if (r4 != 0i32) { exit r4; }
+    int32:r5 = test_shapes() ?! EShdIrInvalid;
+    if (r5 != 0i32) { exit r5; }
+    if (argv.len >= 2i64) {
+        int32:rf = emit_files(argv) ?! EShdIrInvalid;
+        if (rf != 0i32) { exit rf; }
+    }
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (EShdType)           { exit 220i32; },
+        (EShdLimit)          { exit 221i32; },
+        (EShdLayout)         { exit 222i32; },
+        (EShdIrInvalid)      { exit 223i32; },
+        (EShdRecursion)      { exit 224i32; },
+        (EShdPurity)         { exit 225i32; },
+        (EShdLoopBound)      { exit 226i32; },
+        (EShdUniformity)     { exit 227i32; },
+        (EShdImport)         { exit 228i32; },
+        (EShdLex)            { exit 229i32; },
+        (EShdParse)          { exit 230i32; },
+        (EShdUnsupported)    { exit 231i32; },
+        (EShdTargetDeferred) { exit 232i32; },
+        (EShdModuleTooLarge) { exit 233i32; },
+        (*)                  { exit 99i32; }
+    }
+    exit 9i32;
+};

@@ -1,0 +1,15 @@
+// All nine derivative functions (the coarse and fine forms need `DerivativeControl`) and the rest of the
+// extended instruction set.
+@fragment
+fn math(@location(0) p: vec3<f32>, @location(1) q: f32) -> @location(0) vec4<f32> {
+    let d1 = dpdx(p) + dpdy(p) + fwidth(p);
+    let d2 = dpdxFine(q) + dpdyFine(q) + fwidthFine(q);
+    let d3 = dpdxCoarse(p.xy) + dpdyCoarse(p.xy) + fwidthCoarse(p.xy);
+    let t = sin(p) + cos(p) + tan(p) + asin(p) + acos(p) + atan(p) + atan2(p, p.yzx);
+    let e = exp(q) + exp2(q) + log(q) + log2(q) + pow(q, 3.0) + sqrt(q) + inverseSqrt(q);
+    let r = floor(p) + ceil(p) + round(p) + trunc(p) + fract(p) + sign(p) + abs(p) + saturate(p);
+    let s = mix(p, r, q) + mix(p, r, t) + step(p, t) + smoothstep(vec3<f32>(0.0), vec3<f32>(1.0), p) + clamp(p, t, r);
+    let g = cross(p, t) + reflect(p, normalize(t)) + length(p) + distance(p, t) + dot(p, t) + length(q) + distance(q, e);
+    let x = min(p, t) + max(p, t) + select(p, t, p > t);
+    return vec4<f32>(d1 + r + s + g + x, d2 + d3.x + d3.y + e);
+}

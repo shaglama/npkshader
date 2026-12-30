@@ -1,0 +1,38 @@
+// `bool` in blocks is `u32` in SPIR-V. Whole-struct loads and stores of nested structs and arrays with
+// and without `bool` members, one struct type used as a block and nested in another, and a matrix array.
+struct Inner { on: bool, mask: vec3<bool>, w: f32, };
+struct Plain { m: mat3x3<f32>, v: vec3<f32>, rows: array<mat2x3<f32>, 2>, };
+struct Outer { head: Inner, items: array<Inner, 3>, plain: Plain, last: bool, };
+struct Many { count: u32, all_on: bool, tail: array<Outer>, };
+
+@group(0) @binding(0) var<uniform> u_plain: Plain;
+@group(0) @binding(1) var<uniform> u_inner: Inner;
+@group(0) @binding(2) var<storage, read> s_in: Outer;
+@group(0) @binding(3) var<storage, read_write> s_out: Outer;
+@group(0) @binding(4) var<storage, read_write> s_many: Many;
+@group(0) @binding(5) var<storage, read_write> s_plain: Plain;
+var<workgroup> scratch: Outer;
+
+fn flip(x: Inner, k: bool) -> Inner {
+    return Inner(!x.on, vec3<bool>(k, x.mask.x, x.mask.z), x.w + 1.0);
+}
+
+@compute @workgroup_size(2, 2)
+fn blocks(@builtin(local_invocation_index) li: u32, @builtin(workgroup_id) wg: vec3<u32>) {
+    var whole = s_in;
+    whole.items[li] = flip(whole.items[li], s_in.last);
+    whole.head = u_inner;
+    whole.plain = u_plain;
+    whole.last = s_in.head.mask.y || s_in.items[li].on;
+    scratch.items[li] = whole.items[2];
+    workgroupBarrier();
+    s_out = whole;
+    s_out.items[li].mask = scratch.items[li].mask;
+    s_out.head.on = whole.last;
+    s_many.tail[wg.x] = whole;
+    s_many.tail[wg.y].items[1] = s_many.tail[wg.x].head;
+    s_many.all_on = s_many.count > arrayLength(&s_many.tail);
+    s_plain = whole.plain;
+    s_plain.rows[li] = u_plain.rows[1];
+    s_plain.m[li].y = s_plain.rows[0][li].z;
+}

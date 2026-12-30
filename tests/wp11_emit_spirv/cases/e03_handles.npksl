@@ -1,0 +1,30 @@
+// Textures and samplers passed through helpers: one helper used with two textures, one forwarding to
+// another, plus every sampled scalar kind and the level-of-detail forms.
+@group(0) @binding(0) var tex_a: texture_2d<f32>;
+@group(0) @binding(1) var tex_b: texture_2d<f32>;
+@group(0) @binding(2) var smp: sampler;
+@group(1) @binding(0) var tex_i: texture_2d<i32>;
+@group(1) @binding(1) var tex_u: texture_2d<u32>;
+
+fn texel_size(t: texture_2d<f32>) -> vec2<f32> {
+    let d = textureDimensions(t);
+    return 1.0 / vec2<f32>(d);
+}
+fn tap(t: texture_2d<f32>, s: sampler, uv: vec2<f32>, lod: f32) -> vec4<f32> {
+    return textureSampleLevel(t, s, uv + texel_size(t), lod);
+}
+fn blend(t0: texture_2d<f32>, t1: texture_2d<f32>, s: sampler, uv: vec2<f32>) -> vec4<f32> {
+    return mix(tap(t0, s, uv, 0.0), tap(t1, s, uv, 1.5), 0.5);
+}
+
+@fragment
+fn handles(@builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    let implicit = textureSample(tex_a, smp, uv) + textureSample(tex_b, smp, uv);
+    let there = blend(tex_a, tex_b, smp, uv);
+    let back = blend(tex_b, tex_a, smp, uv);
+    let same = blend(tex_a, tex_b, smp, uv * 2.0);
+    let c = vec2<i32>(pos.xy);
+    let ints = vec4<f32>(textureLoad(tex_i, c, 0)) + vec4<f32>(textureLoad(tex_u, vec2<u32>(c), 1u));
+    let sizes = vec2<f32>(textureDimensions(tex_i, 1)) + f32(textureNumLevels(tex_u));
+    return implicit + there + back + same + ints + vec4<f32>(sizes, 0.0, 1.0);
+}

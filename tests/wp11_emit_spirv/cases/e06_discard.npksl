@@ -1,0 +1,30 @@
+// `discard` in a helper, in a loop, in a switch and in both arms of an `if`: the invocation is demoted
+// and goes on, so derivatives of its neighbours stay defined.
+struct Cut { lo: f32, hi: f32, kind: i32, };
+@push_constant var<push_constant> cut: Cut;
+
+fn keep(x: f32) -> f32 {
+    if x < cut.lo { discard; }
+    return x * 2.0;
+}
+fn never(x: f32) -> f32 {
+    if x > 0.0 { discard; } else { discard; }
+    return x;
+}
+fn straight() { discard; }
+
+@fragment
+fn cutout(@location(0) uv: vec2<f32>, @location(1) @interpolate(flat) id: i32) -> @location(0) vec4<f32> {
+    var a = keep(uv.x);
+    for (var i: i32 = 0; i < 4; i++) {
+        if a > cut.hi { discard; }
+        a *= 1.5;
+    }
+    switch id {
+        case 1: { discard; }
+        case 2: { a += 1.0; }
+        default: { if cut.kind == 7 { a = never(a); } }
+    }
+    if cut.kind == 9 { straight(); }
+    return vec4<f32>(a, uv, 1.0);
+}

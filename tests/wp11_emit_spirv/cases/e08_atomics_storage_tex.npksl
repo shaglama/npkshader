@@ -1,0 +1,33 @@
+// Every atomic on both address spaces and both integer kinds, and the four storage texture formats,
+// one of them written through a helper.
+struct Counters { hits: atomic<u32>, lows: atomic<i32>, bins: array<atomic<i32>, 4>, plain: u32, };
+@group(0) @binding(0) var<storage, read_write> cnt: Counters;
+@group(1) @binding(0) var img8: texture_storage_2d<rgba8unorm, write>;
+@group(1) @binding(1) var img16: texture_storage_2d<rgba16float, write>;
+@group(1) @binding(2) var img_r: texture_storage_2d<r32float, write>;
+@group(1) @binding(3) var img_u: texture_storage_2d<r32uint, write>;
+var<workgroup> wg_sum: atomic<u32>;
+var<workgroup> wg_bins: array<atomic<i32>, 8>;
+var<workgroup> wg_plain: array<vec3<f32>, 4>;
+
+fn put(t: texture_storage_2d<rgba8unorm, write>, c: vec2<u32>, v: f32) {
+    textureStore(t, c, vec4<f32>(v, v, v, 1.0));
+}
+
+@compute @workgroup_size(8, 8, 4)
+fn atoms(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) li: u32, @builtin(num_workgroups) nw: vec3<u32>) {
+    let a = atomicAdd(&cnt.hits, 2u) + atomicSub(&cnt.hits, 1u) + atomicMax(&cnt.hits, li) + atomicMin(&cnt.hits, 9u);
+    let b = atomicAnd(&cnt.hits, 255u) | atomicOr(&cnt.hits, 1u) ^ atomicXor(&cnt.hits, 3u);
+    let c = atomicMax(&cnt.lows, -3) + atomicMin(&cnt.lows, 4) + atomicExchange(&cnt.bins[li], 7) + atomicLoad(&cnt.lows);
+    atomicStore(&cnt.bins[id.x & 3u], c);
+    atomicStore(&wg_sum, a + b);
+    _ = atomicAdd(&wg_bins[li], c);
+    wg_plain[li & 3u] = vec3<f32>(id);
+    workgroupBarrier();
+    storageBarrier();
+    cnt.plain = atomicLoad(&wg_sum) + u32(atomicLoad(&wg_bins[1])) + nw.x + textureDimensions(img8).x;
+    put(img8, id.xy, wg_plain[li & 3u].y);
+    textureStore(img16, id.xy, vec4<f32>(0.5));
+    textureStore(img_r, vec2<i32>(id.xy), vec4<f32>(1.0));
+    textureStore(img_u, id.xy, vec4<u32>(li));
+}

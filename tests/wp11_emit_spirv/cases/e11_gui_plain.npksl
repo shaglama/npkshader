@@ -1,0 +1,5 @@
+// @gui_fragment without params or push-constant reads: neither block is declared.
+@gui_fragment
+fn flat_color(in_uv: vec2<f32>, rect_px: vec2<f32>, time_s: f32) -> vec4<f32> {
+    return vec4<f32>(in_uv, 0.0, 1.0);
+}
