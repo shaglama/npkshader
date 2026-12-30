@@ -19,7 +19,8 @@ use "../sema_safety/bounds_arith_sanitize.npk".{inject_bounds_and_div_sanitizers
 use "../sema_safety/const_fold_q16.npk".{EvalMode, fold_constants};
 use "../sema_safety/dead_binding_elim.npk".{prune_dead_code};
 use "../sema_safety/layout_solver.npk".{solve_module_layouts};
-use "../backends/emit_npk_reflection.npk".{emit_nitpick_reflection_npk};
+pub use "../backends/emit_npk_reflection.npk".{is_module_name};
+use "../backends/emit_npk_reflection.npk".{emit_nitpick_reflection_npk, snake_name};
 use "../backends/emit_cpu_simd_fb.npk".{emit_nitpick_cpu_simd_tile_npk};
 use "../backends/emit_spirv_1_6.npk".{emit_spirv_1_6_entry_words};
 use "../backends/cpu_range.npk".{check_cpu_range};
@@ -29,6 +30,7 @@ pub struct:CompileOptions = {
     BundleLayout:layout;
     ShaderLimits:limits;            // `max_push_constant_bytes` is the cap of the Vulkan version: 256 or 128
     bool:deny_cpu_range;            // a value outside the CPU's range is an error, not a warning
+    bool:debug_info;                // names, lines and source text in the SPIR-V
     List<FeatureFlag>:features;     // for `@if`
     string:base_name;               // generated modules are `<base_name>_spv`, `_refl` and `_cpu_fb`
     string:rt_import;               // the path generated modules import q16_rt.npk by
@@ -54,6 +56,7 @@ pub func:default_compile_options = CompileOptions(string:root_module) never fail
         layout: BundleLayout.Scalar,
         limits: SHADER_DEFAULT_LIMITS,
         deny_cpu_range: false,
+        debug_info: false,
         features: raw list_init::<FeatureFlag>(1i64),
         base_name: string_concat(string_from_bytes(view.ptr, view.len), ""),
         rt_import: "./q16_rt.npk"
@@ -70,19 +73,24 @@ pub func:has_target = bool(CompileOptions->:opts, uint32:target) never fails {
     pass ((opts.targets & target) != 0u32);
 };
 
-// The module a target gets: a copy with constants folded its way, and without what is not needed.
+// Makes a module what a target gets: constants folded its way, and without what is then not needed.
+pub func:fold_for_target = NIL(NpkShaderIR->:ir, EvalMode:mode, ShaderLimits:lim) {
+    discard(relay fold_constants(ir, mode, lim));
+    discard(relay prune_dead_code(ir, lim));
+    relay verify_ir_module(ir, lim);
+    pass NIL;
+};
+
 pub func:ir_for_target = NpkShaderIR(NpkShaderIR->:ir, EvalMode:mode, ShaderLimits:lim) {
     NpkShaderIR:own = raw ir_copy(ir);
-    discard(relay fold_constants(@own, mode, lim));
-    discard(relay prune_dead_code(@own, lim));
-    relay verify_ir_module(@own, lim);
+    relay fold_for_target(@own, mode, lim);
     pass own;
 };
 
-pub func:kernel_text = string(AnalyzedShader->:sh, CompileOptions->:opts, DiagList->:diags) {
-    NpkShaderIR:cpu = relay ir_for_target(@sh.ir, EvalMode.Cpu, opts.limits);
+// The `*_cpu_fb.npk` module of a module folded for the CPU.
+pub func:kernel_text = string(NpkShaderIR->:cpu, CompileOptions->:opts, DiagList->:diags) {
     pass relay emit_nitpick_cpu_simd_tile_npk(
-        @cpu, string_concat(opts.base_name, "_cpu_fb"), opts.rt_import,
+        cpu, string_concat(opts.base_name, "_cpu_fb"), opts.rt_import,
         string_concat("./", string_concat(opts.base_name, "_refl.npk")), opts.limits, diags
     );
 };
@@ -128,6 +136,45 @@ func:has_gui_entry = bool(NpkShaderIR->:ir) never fails {
     pass false;
 };
 
+// Name of the constant that holds a SPIR-V module in `*_spv.npk`: of a @gui_fragment's own module (an index into
+// `ir.entries`), or with -1 of the one the other entry points share.
+pub func:spv_constant_name = string(NpkShaderIR->:ir, CompileOptions->:opts, int64:gui_entry) never fails {
+    if (gui_entry < 0i64) { pass string_concat(raw snake_name(opts.base_name, true), "_SPV"); }
+    pass string_concat(raw snake_name(ir.names[ir.entries[gui_entry].name_idx => int64], true), "_SPV");
+};
+
+func:check_spv_names = NIL(NpkShaderIR->:ir, CompileOptions->:opts, DiagList->:diags) {
+    if (!(raw is_module_name(string_concat(opts.base_name, "_spv")))) {
+        drop diag_push(diags, DiagSeverity.Error, DiagCode.EShdUnsupported, NO_SPAN, string_concat("not a usable module name: ", string_concat(opts.base_name, "_spv")));
+        fail EShdUnsupported;
+    }
+    List<string>:taken = raw list_init::<string>(4i64);
+    drop list_push(@taken, "GUI_VERTEX_SPV");
+    int64:e = 0i64;
+    while (e < ir.entries.count) decreases (ir.entries.count - e) {
+        if (ir.entries[e].stage != ShaderStage.GuiFragment) { drop list_push(@taken, raw spv_constant_name(ir, opts, -1i64)); break; }
+        e = e +% 1i64;
+    }
+    e = 0i64;
+    while (e < ir.entries.count) decreases (ir.entries.count - e) {
+        if (ir.entries[e].stage == ShaderStage.GuiFragment) {
+            string:name = raw spv_constant_name(ir, opts, e);
+            int64:k = 0i64;
+            while (k < taken.count) decreases (taken.count - k) {
+                if (string_equals(taken[k], name)) {
+                    drop diag_push(diags, DiagSeverity.Error, DiagCode.EShdUnsupported, ir.entries[e].span,
+                        string_concat("two SPIR-V modules would have the same name in the host module, rename one: ", name));
+                    fail EShdUnsupported;
+                }
+                k = k +% 1i64;
+            }
+            drop list_push(@taken, move(name));
+        }
+        e = e +% 1i64;
+    }
+    pass NIL;
+};
+
 func:analyze = AnalyzedShader(ShaderSourceSet->:sources, string:root_module, CompileOptions->:opts, DiagList->:diags) {
     ShaderLimits:lim = opts.limits;
     if (raw has_target(opts, TARGET_MSL_DEFERRED | TARGET_HLSL_DEFERRED)) {
@@ -158,10 +205,12 @@ func:analyze = AnalyzedShader(ShaderSourceSet->:sources, string:root_module, Com
     if ((raw has_target(opts, TARGET_NPK_CPU_SIMD)) && (raw has_gui_entry(@ir))) {
         discard(relay check_cpu_range(@ir, opts.deny_cpu_range, diags));
     }
+    if (raw has_target(opts, TARGET_NPK_SPV)) { relay check_spv_names(@ir, opts, diags); }
     int64:size = raw value_words(@ir);
     AnalyzedShader:sh = AnalyzedShader{ ir: move(ir), plan: move(plan), host_module: move(host) };
     if ((raw has_target(opts, TARGET_NPK_CPU_SIMD)) && ((size > VALUE_WORDS_SURE_KERNEL) || (raw reads_globals(@sh.ir)) || (!(raw has_gui_entry(@sh.ir))))) {
-        discard(relay kernel_text(@sh, opts, diags));
+        NpkShaderIR:cpu = relay ir_for_target(@sh.ir, EvalMode.Cpu, lim);
+        discard(relay kernel_text(@cpu, opts, diags));
     }
     if ((raw has_target(opts, TARGET_SPIRV16 | TARGET_NPK_SPV | TARGET_NPKSHD)) && (size > VALUE_WORDS_SURE_SPIRV)) {
         NpkShaderIR:gpu = relay ir_for_target(@sh.ir, EvalMode.Gpu, lim);

@@ -20,7 +20,9 @@
 //   - What was accepted is emitted, in both block layouts, and the emitter's own check of the module holds.
 //   - Constants are folded before the passes, and once more for each back end, and the IR still passes the verifier.
 //   - What each back end gets is pruned, and passes the verifier again.
-//   - Every fourth module is also emitted with debug information and disassembled.
+//   - The first two kinds go through the driver (src/api_cli/compiler_driver.npk) with every target, and what it packs
+//     into a bundle can be loaded again.
+//   - Of the others, every fourth module is also emitted with debug information and disassembled.
 // REPORT gets a line of counts, or the seed, the kind and what went wrong. Every EVERY-th compiled module is written
 // to SPV_PREFIX<seed>.<kind>.spv, for spirv-val.
 //
@@ -40,6 +42,7 @@ use "../src/backends/emit_npk_reflection.npk".*;
 use "../src/backends/emit_cpu_simd_fb.npk".*;
 use "../src/backends/cpu_range.npk".*;
 use "../src/backends/spirv_disasm_debug.npk".*;
+use "../src/api_cli/compiler_driver.npk".*;
 use "../src/backends/text_out.npk".{put_int, to_text};
 
 // --- Compiling One Program -------------------------------------------------
@@ -161,14 +164,51 @@ func:front = NpkShaderIR(string:src, DiagList->:dl) {
     pass relay lower(@m, dl);
 };
 
+func:contains = bool(string:text, string:part) never fails {
+    fixed uint8[]:t = string_bytes(text);
+    fixed uint8[]:p = string_bytes(part);
+    int64:i = 0i64;
+    while ((i +% p.len) <= t.len) decreases (t.len - i) {
+        int64:k = 0i64;
+        while ((k < p.len) && (t[i +% (is (k < p.len) : k : 0i64)] == p[is (k < p.len) : k : 0i64])) decreases (p.len - k) { k = k +% 1i64; }
+        if (k >= p.len) { pass true; }
+        i = i +% 1i64;
+    }
+    pass false;
+};
+
+// One source through the driver, to every target it can have; every fourth under the `std` layout, every fourth with
+// debug information. It compiles, or says why not, and its bundle can be read.
 func:compile_text = Outcome(string:src) never fails {
-    DiagList:dl = raw diag_list_new(64i64);
-    Result<NpkShaderIR>:r = front(src, @dl);
-    if (r.is_error) { pass raw refused_or(10i32, @dl); }
-    NpkShaderIR:ir = move(r.value);
-    Result<NIL>:v = verify_ir_module(@ir, SHADER_DEFAULT_LIMITS);
-    if (v.is_error) { pass raw gave(11i32); }
-    pass raw finish(@ir, false, @dl);
+    CompileOptions:o = raw default_compile_options("m");
+    o.targets = TARGET_SPIRV16 | TARGET_NPK_SPV | TARGET_NPK_REFL | TARGET_NPKSHD;
+    if (raw contains(src, "@gui_fragment")) { o.targets = o.targets | TARGET_NPK_CPU_SIMD; }
+    if ((src.len % 4i64) == 1i64) { o.layout = BundleLayout.Std; }
+    if ((src.len % 4i64) == 2i64) { o.debug_info = true; }
+    ShaderSourceSet:set = raw source_set_new();
+    Result<int64>:added = source_set_add(@set, "m", src, o.limits);
+    if (added.is_error) { pass raw gave(39i32); }
+    CompiledShaderBundle:b = raw compile_npksl_to_bundle(@set, "m", @o);
+    if (!b.ok) {
+        if (b.diags.items.count == 0i64) { pass raw gave(10i32); }
+        if (raw contains(b.diags.items[0i64].message, "please report this")) { pass raw gave(11i32); }
+        int64:k = 0i64;
+        while ((k < b.diags.items.count) && (b.diags.items[is (k < b.diags.items.count) : k : 0i64].severity != DiagSeverity.Error)) decreases (b.diags.items.count - k) { k = k +% 1i64; }
+        if (k >= b.diags.items.count) { pass raw gave(12i32); }
+        pass Outcome{ code: REFUSED, words: raw list_init::<uint32>(1i64), why: string_concat(b.diags.items[0i64].message, ""), line: b.diags.items[0i64].line };
+    }
+    Result<NpkshdView>:v = load_npkshd(b.npkshd[0i64...b.npkshd.count]);
+    if (v.is_error) { pass raw gave(13i32); }
+    List<uint32>:words = raw list_init::<uint32>(b.spirv[0i64].words.count);
+    int64:i = 0i64;
+    while (i < b.spirv[0i64].words.count) decreases (b.spirv[0i64].words.count - i) { uint32:w = b.spirv[0i64].words[i]; drop list_push(@words, w); i = i +% 1i64; }
+    if (o.debug_info) {
+        SpirvText:t = raw disassemble_spirv(words[0i64...words.count], SpirvTextStyle.Source);
+        if (t.bad_word >= 0i64) { pass raw gave(14i32); }
+    }
+    // Under the `std` layout spirv-val would need another flag.
+    if (o.layout == BundleLayout.Std) { words = raw list_init::<uint32>(1i64); }
+    pass Outcome{ code: COMPILED, words: move(words), why: "", line: 0i32 };
 };
 
 // --- Text Mutations --------------------------------------------------------
@@ -775,7 +815,7 @@ func:fuzz = int32(cstring[]:argv) {
                 pass 1i32;
             }
             tally[(kind *% 2i64) +% (o.code => int64)] = tally[(kind *% 2i64) +% (o.code => int64)] +% 1i64;
-            if ((o.code == COMPILED) && (every > 0i64) && (((seed *% 5i64) +% kind) % every == 0i64)) {
+            if ((o.code == COMPILED) && (o.words.count > 0i64) && (every > 0i64) && (((seed *% 5i64) +% kind) % every == 0i64)) {
                 List<uint8>:p = raw list_init::<uint8>(256i64);
                 drop say(@p, string_from_bytes(argv[6i64].ptr, argv[6i64].len));
                 drop put_int(@p, seed); drop say(@p, "."); drop say(@p, raw kind_name(kind)); drop say(@p, ".spv");
@@ -862,6 +902,7 @@ func:failsafe = int32(Error:e) {
         (EShdParse)          { exit 230i32; },
         (EShdUnsupported)    { exit 231i32; },
         (EShdTargetDeferred) { exit 232i32; },
+        (EShdBundleCorrupt)  { exit 235i32; },
         (EShdModuleTooLarge) { exit 233i32; },
         (CastRange)          { exit 90i32; },
         (*)                  { exit 99i32; }

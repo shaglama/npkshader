@@ -1,0 +1,276 @@
+// PORT-SHD-11 (WP-SHD-18, AT-SHD-19): the compiler as a function: sources and options in, everything a shader becomes out.
+//
+//   sources -> analysis (shader_analysis.npk: parse, imports, typecheck, integers folded, Passes S2, S3, S1, S4,
+//   pruning, layout) -> for each target a copy with constants folded its way -> SPIR-V, `*_spv.npk`, `*_refl.npk`,
+//   `*_cpu_fb.npk`, `.npkshd`
+//
+// `verify_ir_module` runs after every pass. The library reads and writes no file, and its result depends on nothing but
+// its arguments; the order of the source table does not matter either.
+//
+// Zero C/C++ dependencies, zero floating-point ops, zero recursion, zero wildx.
+mod:compiler_driver;
+
+pub use "./shader_analysis.npk".*;
+pub use "./npkshd_format.npk".*;
+use "../sema_safety/const_fold_q16.npk".{EvalMode};
+use "../sema_safety/layout_solver.npk".{empty_layout_plan};
+use "../backends/emit_npk_reflection.npk".{stage_flag, descriptor_type, gui_owner};
+use "../backends/emit_spirv_1_6.npk".{
+    emit_spirv_1_6_entry_words, emit_spirv_1_6_debug_words, emit_gui_vertex_words, ENTRIES_NOT_GUI
+};
+use "../backends/text_out.npk".{put, put_int, to_text};
+
+pub struct:SpirvModule = {
+    string:constant;            // its name in `*_spv.npk`
+    int32:gui_entry;            // the @gui_fragment it is for (index into `entries`), or -1: it holds all the others
+    List<uint32>:words;
+};
+
+// What was asked for, and empty text or lists for the rest. With `ok` false only `diags` counts.
+pub struct:CompiledShaderBundle = {
+    bool:ok;
+    DiagList:diags;                             // sorted; warnings are there with `ok` true as well
+    List<BundleEntry>:entries;                  // in the order of the source
+    List<SpirvModule>:spirv;                    // the shared module first, then one per @gui_fragment
+    List<uint32>:gui_vertex;                    // the vertex stage a @gui_fragment is paired with
+    List<BundleBinding>:bindings;
+    List<BundlePushConstants>:push_constants;
+    string:spv_module;                          // `*_spv.npk`
+    string:host_module;                         // `*_refl.npk`
+    string:cpu_module;                          // `*_cpu_fb.npk`
+    List<uint8>:npkshd;                         // the `.npkshd` file
+    AnalyzedShader:kernel;                      // with the kernels: what the interpreter runs (WP-SHD-34), folded for the CPU
+};
+
+func:empty_bundle = CompiledShaderBundle(ShaderLimits:lim) never fails {
+    pass CompiledShaderBundle{
+        ok: false, diags: raw diag_list_new(lim.max_diags),
+        entries: raw list_init::<BundleEntry>(2i64), spirv: raw list_init::<SpirvModule>(2i64), gui_vertex: raw list_init::<uint32>(1i64),
+        bindings: raw list_init::<BundleBinding>(4i64), push_constants: raw list_init::<BundlePushConstants>(1i64),
+        spv_module: "", host_module: "", cpu_module: "", npkshd: raw list_init::<uint8>(1i64),
+        kernel: AnalyzedShader{ ir: raw ir_module_init(), plan: raw empty_layout_plan(), host_module: "" }
+    };
+};
+
+// Entry points, bindings and push constants, in Vulkan's numbers.
+func:describe = NIL(CompiledShaderBundle->:out, NpkShaderIR->:ir, ModuleLayoutPlan->:plan) never fails {
+    int64:stages = 0i64;
+    uint32:next_module = 0u32;
+    int64:e = 0i64;
+    while (e < ir.entries.count) decreases (ir.entries.count - e) {
+        if (ir.entries[e].stage != ShaderStage.GuiFragment) { next_module = 1u32; }
+        stages = stages | (raw stage_flag(ir.entries[e].stage));
+        e = e +% 1i64;
+    }
+    e = 0i64;
+    while (e < ir.entries.count) decreases (ir.entries.count - e) {
+        IrEntryPoint:ep = ir.entries[e];
+        bool:gui = (ep.stage == ShaderStage.GuiFragment);
+        drop list_push(@out.entries, BundleEntry{
+            name: string_concat(ir.names[ep.name_idx => int64], ""), stage: ep.stage, spirv_module: is (gui) : next_module : 0u32,
+            wg_x: ep.wg_x, wg_y: ep.wg_y, wg_z: ep.wg_z
+        });
+        if (gui) {
+            next_module = next_module +% 1u32;
+            // `rect_px` and `time_s` (section 2.4 of the blueprint).
+            drop list_push(@out.push_constants, BundlePushConstants{ size_bytes: 12u32, stages: (raw stage_flag(ep.stage)) =>! uint32, entry: e =>! uint32 });
+        }
+        e = e +% 1i64;
+    }
+    int64:gi = 0i64;
+    while (gi < ir.globals.count) decreases (ir.globals.count - gi) {
+        IrGlobal:g = ir.globals[gi];
+        if (g.space == AddressSpace.PushConstant) {
+            drop list_push(@out.push_constants, BundlePushConstants{ size_bytes: plan.globals[gi].size_bytes =>! uint32, stages: stages =>! uint32, entry: EVERY_ENTRY });
+        } else if (g.space != AddressSpace.Workgroup) {
+            int64:owner = raw gui_owner(ir, gi);
+            int64:size = plan.globals[gi].size_bytes;
+            int64:stride = 0i64;
+            int32:sp = plan.globals[gi].struct_plan_idx;
+            if (sp >= 0i32) {
+                if (plan.structs[sp => int64].has_runtime_array) {
+                    size = plan.structs[sp => int64].runtime_array_offset;
+                    stride = plan.structs[sp => int64].runtime_array_stride;
+                }
+            }
+            drop list_push(@out.bindings, BundleBinding{
+                group: g.group, binding: g.binding, descriptor_type: (raw descriptor_type(ir, g)) =>! uint32,
+                stages: is (owner >= 0i64) : ((raw stage_flag(ShaderStage.GuiFragment)) =>! uint32) : (stages =>! uint32),
+                entry: is (owner >= 0i64) : (owner =>! uint32) : EVERY_ENTRY, size_bytes: size, runtime_stride: stride
+            });
+        }
+        gi = gi +% 1i64;
+    }
+    pass NIL;
+};
+
+func:spirv_words = List<uint32>(
+    NpkShaderIR->:gpu, ModuleLayoutPlan->:plan, int64:entry, ShaderSourceSet->:sources, CompileOptions->:opts, DiagList->:diags
+) {
+    if (opts.debug_info) { pass relay emit_spirv_1_6_debug_words(gpu, plan, entry, sources, opts.limits, diags); }
+    pass relay emit_spirv_1_6_entry_words(gpu, plan, entry, opts.limits, diags);
+};
+
+func:write_spirv = NIL(CompiledShaderBundle->:out, AnalyzedShader->:sh, ShaderSourceSet->:sources, CompileOptions->:opts, DiagList->:diags) {
+    NpkShaderIR:gpu = relay ir_for_target(@sh.ir, EvalMode.Gpu, opts.limits);
+    int64:guis = 0i64;
+    int64:e = 0i64;
+    while (e < gpu.entries.count) decreases (gpu.entries.count - e) {
+        if (gpu.entries[e].stage == ShaderStage.GuiFragment) { guis = guis +% 1i64; }
+        e = e +% 1i64;
+    }
+    if (guis < gpu.entries.count) {
+        List<uint32>:w = relay spirv_words(@gpu, @sh.plan, ENTRIES_NOT_GUI, sources, opts, diags);
+        drop list_push(@out.spirv, SpirvModule{ constant: raw spv_constant_name(@gpu, opts, -1i64), gui_entry: -1i32, words: move(w) });
+    }
+    e = 0i64;
+    while (e < gpu.entries.count) decreases (gpu.entries.count - e) {
+        if (gpu.entries[e].stage == ShaderStage.GuiFragment) {
+            List<uint32>:w = relay spirv_words(@gpu, @sh.plan, e, sources, opts, diags);
+            drop list_push(@out.spirv, SpirvModule{ constant: raw spv_constant_name(@gpu, opts, e), gui_entry: e =>! int32, words: move(w) });
+        }
+        e = e +% 1i64;
+    }
+    if (guis > 0i64) { out.gui_vertex = relay emit_gui_vertex_words(opts.limits, diags); }
+    pass NIL;
+};
+
+func:put_words = NIL(List<uint8>->:out, string:name, List<uint32>->:words) never fails {
+    drop put(out, "pub fixed uint32[");
+    drop put_int(out, words.count);
+    drop put(out, "]:");
+    drop put(out, name);
+    drop put(out, " = [\n");
+    int64:n = words.count;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        if ((i % 10i64) == 0i64) { drop put(out, "   "); }
+        drop put(out, " ");
+        drop put_int(out, (<-words)[i] => int64);
+        drop put(out, is ((i +% 1i64) == n) : "u32\n" : (is ((i % 10i64) == 9i64) : "u32,\n" : "u32,"));
+        i = i +% 1i64;
+    }
+    drop put(out, "];\n");
+    pass NIL;
+};
+
+// The `*_spv.npk` module of a compiled shader: every SPIR-V module as a constant array.
+pub func:write_spv_npk_module = string(CompiledShaderBundle->:b, CompileOptions->:opts) {
+    if (!(raw is_module_name(string_concat(opts.base_name, "_spv")))) { fail EShdUnsupported; }
+    List<uint8>:out = raw list_init::<uint8>(16384i64);
+    drop put(@out, "// Generated by npkshader from a shader. Do not edit: change the .npksl source and regenerate.\n");
+    drop put(@out, "// SPIR-V 1.6 for Vulkan ");
+    drop put(@out, is (opts.limits.max_push_constant_bytes > 128i64) : "1.4" : "1.3 and 1.4");
+    drop put(@out, is (opts.layout == BundleLayout.Scalar) : ", blocks in scalar layout: the device needs `scalarBlockLayout`.\nmod:" : ", blocks in std140 and std430 layout.\nmod:");
+    drop put(@out, opts.base_name);
+    drop put(@out, "_spv;\n");
+    int64:m = 0i64;
+    while (m < b.spirv.count) decreases (b.spirv.count - m) {
+        drop put(@out, "\n// Entry points: ");
+        bool:first = true;
+        int64:e = 0i64;
+        while (e < b.entries.count) decreases (b.entries.count - e) {
+            if ((b.entries[e].spirv_module => int64) == m) {
+                if (!first) { drop put(@out, ", "); }
+                first = false;
+                drop put(@out, b.entries[e].name);
+                pick (b.entries[e].stage) {
+                    (ShaderStage.Vertex)      { drop put(@out, " (vertex)"); },
+                    (ShaderStage.Fragment)    { drop put(@out, " (fragment)"); },
+                    (ShaderStage.Compute)     { drop put(@out, " (compute)"); },
+                    (ShaderStage.GuiFragment) { drop put(@out, " (fragment, called `main`; its vertex stage is GUI_VERTEX_SPV)"); }
+                }
+            }
+            e = e +% 1i64;
+        }
+        drop put(@out, ".\n");
+        drop put_words(@out, b.spirv[m].constant, @b.spirv[m].words);
+        m = m +% 1i64;
+    }
+    if (b.gui_vertex.count > 0i64) {
+        drop put(@out, "\n// One triangle that covers the target, called `main`: three vertices, no vertex buffer.\n");
+        drop put_words(@out, "GUI_VERTEX_SPV", @b.gui_vertex);
+    }
+    pass raw to_text(@out);
+};
+
+func:word_section = BundleSection(uint32:kind, List<uint32>->:words) never fails {
+    List<uint8>:b = raw list_init::<uint8>(words.count *% 4i64 +% 1i64);
+    int64:i = 0i64;
+    while (i < words.count) decreases (words.count - i) { drop put_u32(@b, (<-words)[i]); i = i +% 1i64; }
+    pass BundleSection{ kind: kind, bytes: move(b) };
+};
+
+func:text_section = BundleSection(uint32:kind, string:text) never fails {
+    List<uint8>:b = raw list_init::<uint8>(1024i64);
+    drop put(@b, text);
+    pass BundleSection{ kind: kind, bytes: move(b) };
+};
+
+// The `.npkshd` file of a compiled shader: what npkshd_format.npk lists, as far as it was asked for.
+pub func:write_npkshd = List<uint8>(CompiledShaderBundle->:b, CompileOptions->:opts) {
+    List<BundleSection>:sections = raw list_init::<BundleSection>(8i64);
+    int64:i = 0i64;
+    while (i < b.entries.count) decreases (b.entries.count - i) {
+        List<uint8>:row = raw list_init::<uint8>(64i64);
+        drop put_entry(@row, @b.entries[i]);
+        drop list_push(@sections, BundleSection{ kind: SECTION_ENTRY, bytes: move(row) });
+        i = i +% 1i64;
+    }
+    i = 0i64;
+    while (i < b.spirv.count) decreases (b.spirv.count - i) { drop list_push(@sections, raw word_section(SECTION_SPIRV, @b.spirv[i].words)); i = i +% 1i64; }
+    if (b.gui_vertex.count > 0i64) { drop list_push(@sections, raw word_section(SECTION_GUI_VERTEX, @b.gui_vertex)); }
+    if (b.bindings.count > 0i64) {
+        List<uint8>:rows = raw list_init::<uint8>(256i64);
+        i = 0i64;
+        while (i < b.bindings.count) decreases (b.bindings.count - i) { drop put_binding(@rows, b.bindings[i]); i = i +% 1i64; }
+        drop list_push(@sections, BundleSection{ kind: SECTION_BINDINGS, bytes: move(rows) });
+    }
+    if (b.push_constants.count > 0i64) {
+        List<uint8>:rows = raw list_init::<uint8>(64i64);
+        i = 0i64;
+        while (i < b.push_constants.count) decreases (b.push_constants.count - i) { drop put_push_constants(@rows, b.push_constants[i]); i = i +% 1i64; }
+        drop list_push(@sections, BundleSection{ kind: SECTION_PUSH_CONSTANTS, bytes: move(rows) });
+    }
+    if (b.host_module.len > 0i64) { drop list_push(@sections, raw text_section(SECTION_HOST_MODULE, b.host_module)); }
+    if (b.cpu_module.len > 0i64)  { drop list_push(@sections, raw text_section(SECTION_CPU_KERNELS, b.cpu_module)); }
+    uint32:flags = is (opts.layout == BundleLayout.Std) : NPKSHD_LAYOUT_STD : 0u32;
+    if (opts.limits.max_push_constant_bytes <= 128i64) { flags = flags | NPKSHD_PUSH_CAP_128; }
+    pass relay write_npkshd_sections(@sections, flags);
+};
+
+// Everything after the analysis. Nothing here can fail for a reason the author of the shader could change.
+func:write_targets = NIL(CompiledShaderBundle->:out, AnalyzedShader->:sh, ShaderSourceSet->:sources, CompileOptions->:opts, DiagList->:diags) {
+    drop describe(out, @sh.ir, @sh.plan);
+    if (raw has_target(opts, TARGET_SPIRV16 | TARGET_NPK_SPV | TARGET_NPKSHD)) { relay write_spirv(out, sh, sources, opts, diags); }
+    if (raw has_target(opts, TARGET_NPK_CPU_SIMD)) {
+        relay fold_for_target(@sh.ir, EvalMode.Cpu, opts.limits);          // the last one to need it
+        out.cpu_module = relay kernel_text(@sh.ir, opts, diags);
+    }
+    if (raw has_target(opts, TARGET_NPK_REFL)) { out.host_module = string_concat(sh.host_module, ""); }
+    if (raw has_target(opts, TARGET_NPK_SPV))  { out.spv_module = relay write_spv_npk_module(out, opts); }
+    if (raw has_target(opts, TARGET_NPKSHD))   { out.npkshd = relay write_npkshd(out, opts); }
+    pass NIL;
+};
+
+// Compiles `root_module` of `sources`, and what it imports, to the targets of `opts`.
+pub func:compile_npksl_to_bundle = CompiledShaderBundle(ShaderSourceSet->:sources, string:root_module, CompileOptions->:opts) never fails {
+    CompiledShaderBundle:out = raw empty_bundle(opts.limits);
+    DiagList:diags = raw diag_list_new(opts.limits.max_diags);
+    Result<AnalyzedShader>:r = analyze_shader(sources, root_module, opts, @diags);
+    if (r.is_error) { out.diags = move(diags); pass out; }
+    AnalyzedShader:sh = move(r.value);
+    DiagList:own = raw diag_list_new(opts.limits.max_diags);
+    Result<NIL>:w = write_targets(@out, @sh, sources, opts, @own);
+    if (w.is_error || (own.items.count > 0i64)) {
+        string:why = "the compiler broke one of its own rules after the analysis (please report this)";
+        if (own.items.count > 0i64) { why = string_concat(why, string_concat(": ", own.items[0i64].message)); }
+        drop diag_push(@diags, DiagSeverity.Error, DiagCode.EShdIrInvalid, NO_SPAN, why);
+        out.diags = move(diags);
+        pass out;
+    }
+    if (raw has_target(opts, TARGET_NPK_CPU_SIMD)) { out.kernel = move(sh); }
+    out.diags = move(diags);
+    out.ok = true;
+    pass out;
+};

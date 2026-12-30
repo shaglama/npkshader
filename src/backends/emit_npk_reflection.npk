@@ -634,7 +634,7 @@ func:write_host_struct = NIL(
 
 // --- Bindings & Entry Points -----------------------------------------------
 
-func:stage_flag = int64(ShaderStage:st) pure never fails {
+pub func:stage_flag = int64(ShaderStage:st) pure never fails {
     pick (st) {
         (ShaderStage.Vertex)      { pass VK_STAGE_VERTEX; },
         (ShaderStage.Fragment)    { pass VK_STAGE_FRAGMENT; },
@@ -643,7 +643,7 @@ func:stage_flag = int64(ShaderStage:st) pure never fails {
     }
 };
 
-func:descriptor_type = int64(NpkShaderIR->:ir, IrGlobal:g) never fails {
+pub func:descriptor_type = int64(NpkShaderIR->:ir, IrGlobal:g) never fails {
     if (g.space == AddressSpace.Uniform) { pass VK_DESCRIPTOR_UNIFORM_BUFFER; }
     if (g.space != AddressSpace.ResourceHandle) { pass VK_DESCRIPTOR_STORAGE_BUFFER; }
     ShaderTypeKind:k = ir.types.types[g.ty.id => int64].kind;
@@ -660,7 +660,7 @@ func:put_field = NIL(List<uint8>->:out, string:name, int64:v, string:suffix) nev
 };
 
 // The `@gui_fragment` entry point whose parameters global `gi` holds, or -1.
-func:gui_owner = int64(NpkShaderIR->:ir, int64:gi) never fails {
+pub func:gui_owner = int64(NpkShaderIR->:ir, int64:gi) never fails {
     int64:e = 0i64;
     while (e < ir.entries.count) decreases (ir.entries.count - e) {
         if ((ir.entries[e].stage == ShaderStage.GuiFragment) && ((ir.entries[e].gui_params_global.id => int64) == gi)) { pass e; }

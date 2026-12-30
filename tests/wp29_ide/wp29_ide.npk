@@ -145,7 +145,8 @@ func:write_all = int32(AnalyzedShader->:sh, CompileOptions->:o) {
         }
     }
     if (raw has_target(o, TARGET_NPK_CPU_SIMD)) {
-        Result<string>:k = kernel_text(sh, o, @own);
+        NpkShaderIR:cpu = relay ir_for_target(@sh.ir, EvalMode.Cpu, o.limits);
+        Result<string>:k = kernel_text(@cpu, o, @own);
         if (k.is_error) { pass 4i32; }
     }
     pass is (own.items.count == 0i64) : 0i32 : 5i32;

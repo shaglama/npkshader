@@ -2498,7 +2498,11 @@ func:source_section = List<uint32>(SpvEmitter->:em, ShaderSourceSet->:sources) n
     pass names;
 };
 
-// Emits the entry points selected by `only_entry` (-1 = all of them) into one module, with debug
+// `entry_idx` for more than one entry point. Each `@gui_fragment` is called `main`, so a module has one at most.
+pub fixed int64:ENTRIES_ALL = -1i64;
+pub fixed int64:ENTRIES_NOT_GUI = -2i64;
+
+// Emits the entry points selected by `only_entry` (an index or ENTRIES_*) into one module, with debug
 // information if `sources` has any module.
 func:emit_module = List<uint32>(
     NpkShaderIR->:ir, ModuleLayoutPlan->:plan, int64:only_entry, ShaderSourceSet->:sources, ShaderLimits:lim, DiagList->:diags
@@ -2514,7 +2518,7 @@ func:emit_module = List<uint32>(
     int64:en = ir.entries.count;
     int64:ei = 0i64;
     while (ei < en) decreases (en - ei) {
-        if ((only_entry < 0i64) || (only_entry == ei)) {
+        if ((only_entry == ENTRIES_ALL) || (only_entry == ei) || ((only_entry == ENTRIES_NOT_GUI) && (ir.entries[ei].stage != ShaderStage.GuiFragment))) {
             IrEntryPoint:ep = ir.entries[ei];
             string:name = raw entry_name(ir, ep);
             int64:pk = 0i64;
@@ -2609,16 +2613,16 @@ pub func:emit_spirv_1_6_words = List<uint32>(
     pass relay emit_module(ir, plan, -1i64, @none, lim, diags);
 };
 
-// Emits entry point `entry_idx` (an index into `ir.entries`) alone.
+// Emits entry point `entry_idx` (an index into `ir.entries`) alone, or a selection of them (ENTRIES_*).
 pub func:emit_spirv_1_6_entry_words = List<uint32>(
     NpkShaderIR->:ir, ModuleLayoutPlan->:plan, int64:entry_idx, ShaderLimits:lim, DiagList->:diags
 ) {
-    if ((entry_idx < 0i64) || (entry_idx >= ir.entries.count)) { fail EShdIrInvalid; }
+    if ((entry_idx < ENTRIES_NOT_GUI) || (entry_idx >= ir.entries.count)) { fail EShdIrInvalid; }
     ShaderSourceSet:none = raw no_sources();
     pass relay emit_module(ir, plan, entry_idx, @none, lim, diags);
 };
 
-// The same module, or with `entry_idx` -1 the one of every entry point, with debug information:
+// The same with debug information:
 //   - the name of every function, parameter, variable, struct and member (`OpName`, `OpMemberName`);
 //   - the line and column of the source each instruction comes from (`OpLine`);
 //   - the name and text of the source modules those lines lie in (`OpString`, `OpSource`).
@@ -2627,7 +2631,7 @@ pub func:emit_spirv_1_6_entry_words = List<uint32>(
 pub func:emit_spirv_1_6_debug_words = List<uint32>(
     NpkShaderIR->:ir, ModuleLayoutPlan->:plan, int64:entry_idx, ShaderSourceSet->:sources, ShaderLimits:lim, DiagList->:diags
 ) {
-    if ((entry_idx < -1i64) || (entry_idx >= ir.entries.count) || (sources.modules.count == 0i64)) { fail EShdIrInvalid; }
+    if ((entry_idx < ENTRIES_NOT_GUI) || (entry_idx >= ir.entries.count) || (sources.modules.count == 0i64)) { fail EShdIrInvalid; }
     pass relay emit_module(ir, plan, entry_idx, sources, lim, diags);
 };
 

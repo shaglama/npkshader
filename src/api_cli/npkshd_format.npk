@@ -1,0 +1,390 @@
+// PORT-SHD-11 (WP-SHD-18, AT-SHD-19): the `.npkshd` bundle, the tools' cache and interchange form of a compiled shader.
+//
+// Little-endian throughout. Offsets are from the start of the file.
+//
+//    0   8 bytes   "NPKSHD01"
+//    8   u32       format version: 1
+//   12   u32       flags: bit 0 the block layout is `std`, bit 1 the push-constant cap is 128 bytes (Vulkan 1.3)
+//   16   u64       XXH64 of every byte from 24 on; its seed is the flags, so that no bit of the file is unguarded
+//   24   u32       number of sections, 1 to 4,096
+//   28   per section: u32 kind, u32 0, u64 offset, u64 length
+//        then the sections in that order, each at the next multiple of 8, with zeros between them and nothing after
+//
+// Sections, by kind; there is one of kind 1 per entry point and one of kind 2 per SPIR-V module, in order:
+//   1  entry point   u32 stage (0 vertex, 1 fragment, 2 compute, 3 gui_fragment), u32 SPIR-V module (from 0),
+//                    3 x u32 workgroup size, then its name in the shader; in SPIR-V a gui_fragment is called `main`
+//   2  SPIR-V        words
+//   3  SPIR-V of the vertex stage every gui_fragment is paired with
+//   4  bindings      rows of u32 group, binding, VkDescriptorType, VkShaderStageFlags, entry point (from 0) it is for or
+//                    0xFFFFFFFF for all, 0, u64 size in bytes, u64 bytes more per element of a runtime array
+//   5  push constants   rows of u32 bytes, VkShaderStageFlags, entry point or 0xFFFFFFFF, 0
+//   6  host module (`*_refl.npk`)     7  CPU kernels (`*_cpu_fb.npk`)     UTF-8 text
+//
+// `load_npkshd` accepts exactly the files `write_npkshd` can write, so two bundles with the same contents are the same
+// file. Neither traps, whatever the bytes are.
+//
+// Zero C/C++ dependencies, zero floating-point ops, zero recursion, zero wildx.
+mod:npkshd_format;
+
+pub use "../contracts/ast_types.npk".{ShaderStage, EShdBundleCorrupt};
+
+pub fixed uint32:NPKSHD_VERSION = 1u32;
+pub fixed uint32:NPKSHD_LAYOUT_STD = 1u32;
+pub fixed uint32:NPKSHD_PUSH_CAP_128 = 2u32;
+
+pub fixed uint32:SECTION_ENTRY = 1u32;
+pub fixed uint32:SECTION_SPIRV = 2u32;
+pub fixed uint32:SECTION_GUI_VERTEX = 3u32;
+pub fixed uint32:SECTION_BINDINGS = 4u32;
+pub fixed uint32:SECTION_PUSH_CONSTANTS = 5u32;
+pub fixed uint32:SECTION_HOST_MODULE = 6u32;
+pub fixed uint32:SECTION_CPU_KERNELS = 7u32;
+
+fixed int64:HEADER_BYTES = 28i64;
+fixed int64:ROW_BYTES = 24i64;
+fixed int64:MAX_SECTIONS = 4096i64;
+
+// --- XXH64 -----------------------------------------------------------------
+
+// Its five primes, from two halves each: a literal has 63 bits at most.
+fixed uint64:P1 = (2654435761u64 << 32u64) | 2246822535u64;
+fixed uint64:P2 = (3266489917u64 << 32u64) | 668265295u64;
+fixed uint64:P3 = (374761393u64 << 32u64) | 2654435833u64;
+fixed uint64:P4 = (2246822519u64 << 32u64) | 3266489955u64;
+fixed uint64:P5 = (668265263u64 << 32u64) | 374761413u64;
+
+func:rotl = uint64(uint64:x, uint64:r) pure never fails {
+    uint64:n = r & 63u64;
+    if (n == 0u64) { pass x; }
+    pass ((x << n) | (x >> (64u64 -% n)));
+};
+
+func:mix_lane = uint64(uint64:acc, uint64:input) pure never fails {
+    pass ((raw rotl(acc +% (input *% P2), 31u64)) *% P1);
+};
+
+func:merge_lane = uint64(uint64:h, uint64:lane) pure never fails {
+    pass (((h ^ (raw mix_lane(0u64, lane))) *% P1) +% P4);
+};
+
+func:read_u32 = uint32(fixed uint8[]:b, int64:at) never fails {
+    if ((at < 0i64) || (at > (b.len -% 4i64))) { pass 0u32; }
+    pass ((b[at] => uint32) | ((b[at +% 1i64] => uint32) << 8u32) | ((b[at +% 2i64] => uint32) << 16u32) | ((b[at +% 3i64] => uint32) << 24u32));
+};
+
+func:read_u64 = uint64(fixed uint8[]:b, int64:at) never fails {
+    pass (((raw read_u32(b, at)) => uint64) | (((raw read_u32(b, at +% 4i64)) => uint64) << 32u64));
+};
+
+// XXH64 as Yann Collet defines it.
+pub func:xxh64 = uint64(fixed uint8[]:b, uint64:seed) never fails {
+    int64:n = b.len;
+    int64:p = 0i64;
+    uint64:h = seed +% P5;
+    if (n >= 32i64) {
+        uint64:v1 = seed +% P1 +% P2;
+        uint64:v2 = seed +% P2;
+        uint64:v3 = seed;
+        uint64:v4 = seed -% P1;
+        while (p <= (n -% 32i64)) decreases (n - p) {
+            v1 = raw mix_lane(v1, raw read_u64(b, p));
+            v2 = raw mix_lane(v2, raw read_u64(b, p +% 8i64));
+            v3 = raw mix_lane(v3, raw read_u64(b, p +% 16i64));
+            v4 = raw mix_lane(v4, raw read_u64(b, p +% 24i64));
+            p = p +% 32i64;
+        }
+        h = (raw rotl(v1, 1u64)) +% (raw rotl(v2, 7u64)) +% (raw rotl(v3, 12u64)) +% (raw rotl(v4, 18u64));
+        h = raw merge_lane(h, v1);
+        h = raw merge_lane(h, v2);
+        h = raw merge_lane(h, v3);
+        h = raw merge_lane(h, v4);
+    }
+    h = h +% (n =>! uint64);
+    while ((p +% 8i64) <= n) decreases (n - p) {
+        h = h ^ (raw mix_lane(0u64, raw read_u64(b, p)));
+        h = (raw rotl(h, 27u64)) *% P1 +% P4;
+        p = p +% 8i64;
+    }
+    if ((p +% 4i64) <= n) {
+        h = h ^ (((raw read_u32(b, p)) => uint64) *% P1);
+        h = (raw rotl(h, 23u64)) *% P2 +% P3;
+        p = p +% 4i64;
+    }
+    while (p < n) decreases (n - p) {
+        h = h ^ ((b[p] => uint64) *% P5);
+        h = (raw rotl(h, 11u64)) *% P1;
+        p = p +% 1i64;
+    }
+    h = (h ^ (h >> 33u64)) *% P2;
+    h = (h ^ (h >> 29u64)) *% P3;
+    pass (h ^ (h >> 32u64));
+};
+
+// --- Writing ---------------------------------------------------------------
+
+pub struct:BundleSection = {
+    uint32:kind;
+    List<uint8>:bytes;
+};
+
+pub func:put_u32 = NIL(List<uint8>->:out, uint32:v) never fails {
+    drop list_push(out, (v & 255u32) =>! uint8);
+    drop list_push(out, ((v >> 8u32) & 255u32) =>! uint8);
+    drop list_push(out, ((v >> 16u32) & 255u32) =>! uint8);
+    drop list_push(out, (v >> 24u32) =>! uint8);
+    pass NIL;
+};
+
+pub func:put_u64 = NIL(List<uint8>->:out, uint64:v) never fails {
+    drop put_u32(out, (v & 4294967295u64) =>! uint32);
+    drop put_u32(out, (v >> 32u64) =>! uint32);
+    pass NIL;
+};
+
+func:fill_to_8 = NIL(List<uint8>->:out) never fails {
+    int64:left = (0i64 -% out.count) & 7i64;
+    while (left > 0i64) decreases left { left = left -% 1i64; drop list_push(out, 0u8); }
+    pass NIL;
+};
+
+// The file with these sections, in the order given.
+pub func:write_npkshd_sections = List<uint8>(List<BundleSection>->:sections, uint32:flags) {
+    int64:n = sections.count;
+    if ((n < 1i64) || (n > MAX_SECTIONS) || ((flags & (~(NPKSHD_LAYOUT_STD | NPKSHD_PUSH_CAP_128))) != 0u32)) { fail EShdBundleCorrupt; }
+    List<uint8>:body = raw list_init::<uint8>(4096i64);        // from byte 24 on
+    drop put_u32(@body, n =>! uint32);
+    int64:at = HEADER_BYTES +% (n *% ROW_BYTES);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        at = (at +% 7i64) & (~7i64);
+        drop put_u32(@body, (<-sections)[i].kind);
+        drop put_u32(@body, 0u32);
+        drop put_u64(@body, at =>! uint64);
+        drop put_u64(@body, (<-sections)[i].bytes.count =>! uint64);
+        at = at +% (<-sections)[i].bytes.count;
+        i = i +% 1i64;
+    }
+    i = 0i64;
+    while (i < n) decreases (n - i) {
+        drop fill_to_8(@body);                                 // the file is 24 bytes ahead, a multiple of 8
+        int64:m = (<-sections)[i].bytes.count;
+        int64:k = 0i64;
+        while (k < m) decreases (m - k) {
+            uint8:c = (<-sections)[i].bytes[k];
+            drop list_push(@body, c);
+            k = k +% 1i64;
+        }
+        i = i +% 1i64;
+    }
+    fixed uint8[8]:MAGIC = [78u8, 80u8, 75u8, 83u8, 72u8, 68u8, 48u8, 49u8];
+    List<uint8>:out = raw list_init::<uint8>(body.count +% 24i64);
+    i = 0i64;
+    while (i < 8i64) decreases (8i64 - i) { drop list_push(@out, MAGIC[i]); i = i +% 1i64; }
+    drop put_u32(@out, NPKSHD_VERSION);
+    drop put_u32(@out, flags);
+    drop put_u64(@out, raw xxh64(body[0i64...body.count], flags => uint64));
+    i = 0i64;
+    while (i < body.count) decreases (body.count - i) {
+        uint8:c = body[i];
+        drop list_push(@out, c);
+        i = i +% 1i64;
+    }
+    pass out;
+};
+
+// --- Reading ---------------------------------------------------------------
+
+#[derive(Copy)]
+pub struct:SectionRange = {
+    uint32:kind;
+    int64:offset;
+    int64:length;
+};
+
+pub struct:NpkshdView = {
+    uint32:flags;
+    List<SectionRange>:sections;
+};
+
+// Checks a file and tells where its sections are. Fails with EShdBundleCorrupt unless every byte is as written.
+pub func:load_npkshd = NpkshdView(fixed uint8[]:file) {
+    int64:n = file.len;
+    if (n < (HEADER_BYTES +% ROW_BYTES)) { fail EShdBundleCorrupt; }
+    fixed uint8[8]:MAGIC = [78u8, 80u8, 75u8, 83u8, 72u8, 68u8, 48u8, 49u8];
+    int64:i = 0i64;
+    while (i < 8i64) decreases (8i64 - i) { if (file[i] != MAGIC[i]) { fail EShdBundleCorrupt; } i = i +% 1i64; }
+    uint32:flags = raw read_u32(file, 12i64);
+    if (((raw read_u32(file, 8i64)) != NPKSHD_VERSION) || ((flags & (~(NPKSHD_LAYOUT_STD | NPKSHD_PUSH_CAP_128))) != 0u32)) { fail EShdBundleCorrupt; }
+    if ((raw read_u64(file, 16i64)) != (raw xxh64(file[24i64...n], flags => uint64))) { fail EShdBundleCorrupt; }
+
+    int64:count = (raw read_u32(file, 24i64)) => int64;
+    if ((count < 1i64) || (count > MAX_SECTIONS) || ((HEADER_BYTES +% (count *% ROW_BYTES)) > n)) { fail EShdBundleCorrupt; }
+    NpkshdView:view = NpkshdView{ flags: flags, sections: raw list_init::<SectionRange>(count) };
+    int64:at = HEADER_BYTES +% (count *% ROW_BYTES);
+    i = 0i64;
+    while (i < count) decreases (count - i) {
+        int64:row = HEADER_BYTES +% (i *% ROW_BYTES);
+        uint64:offset = raw read_u64(file, row +% 8i64);
+        uint64:length = raw read_u64(file, row +% 16i64);
+        int64:start = (at +% 7i64) & (~7i64);
+        if (((raw read_u32(file, row +% 4i64)) != 0u32) || (offset != (start =>! uint64)) || (length > (n =>! uint64))) { fail EShdBundleCorrupt; }
+        while (at < start) decreases (start - at) {
+            if ((at >= n) || (file[is (at >= n) : 0i64 : at] != 0u8)) { fail EShdBundleCorrupt; }
+            at = at +% 1i64;
+        }
+        int64:len = length =>! int64;
+        drop list_push(@view.sections, SectionRange{ kind: raw read_u32(file, row), offset: start, length: len });
+        at = start +% len;
+        i = i +% 1i64;
+    }
+    if (at != n) { fail EShdBundleCorrupt; }           // which also keeps every section inside the file
+    pass view;
+};
+
+// The section of a kind, counting from 0 among those of that kind; none: offset and length 0 with `kind` 0.
+pub func:npkshd_find = SectionRange(NpkshdView->:view, uint32:kind, int64:nth) never fails {
+    int64:left = nth;
+    int64:i = 0i64;
+    while (i < view.sections.count) decreases (view.sections.count - i) {
+        if (view.sections[i].kind == kind) {
+            if (left == 0i64) { pass view.sections[i]; }
+            left = left -% 1i64;
+        }
+        i = i +% 1i64;
+    }
+    pass SectionRange{ kind: 0u32, offset: 0i64, length: 0i64 };
+};
+
+func:in_file = bool(fixed uint8[]:file, SectionRange:s) never fails {
+    pass ((s.offset >= 0i64) && (s.length >= 0i64) && (s.offset <= file.len) && (s.length <= (file.len -% s.offset)));
+};
+
+// A section of 32-bit words: SPIR-V.
+pub func:npkshd_words = List<uint32>(fixed uint8[]:file, SectionRange:s) {
+    if ((!(raw in_file(file, s))) || ((s.length & 3i64) != 0i64)) { fail EShdBundleCorrupt; }
+    int64:n = s.length / 4i64;
+    List<uint32>:out = raw list_init::<uint32>(is (n > 0i64) : n : 1i64);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) { drop list_push(@out, raw read_u32(file, s.offset +% (i *% 4i64))); i = i +% 1i64; }
+    pass out;
+};
+
+pub func:npkshd_text = string(fixed uint8[]:file, SectionRange:s) {
+    if (!(raw in_file(file, s))) { fail EShdBundleCorrupt; }
+    if (s.length == 0i64) { pass string_concat("", ""); }
+    fixed uint8[]:part = file[s.offset...(s.offset +% s.length)];
+    pass string_concat(string_from_bytes(part.ptr, part.len), "");
+};
+
+pub struct:BundleEntry = {
+    string:name;
+    ShaderStage:stage;
+    uint32:spirv_module;
+    uint32:wg_x;
+    uint32:wg_y;
+    uint32:wg_z;
+};
+
+pub func:npkshd_entry = BundleEntry(fixed uint8[]:file, SectionRange:s) {
+    if ((!(raw in_file(file, s))) || (s.length < 21i64)) { fail EShdBundleCorrupt; }
+    uint32:st = raw read_u32(file, s.offset);
+    if (st > 3u32) { fail EShdBundleCorrupt; }
+    ShaderStage:stage = is (st == 0u32) : ShaderStage.Vertex : (is (st == 1u32) : ShaderStage.Fragment : (is (st == 2u32) : ShaderStage.Compute : ShaderStage.GuiFragment));
+    string:name = relay npkshd_text(file, SectionRange{ kind: s.kind, offset: s.offset +% 20i64, length: s.length -% 20i64 });
+    pass BundleEntry{
+        name: move(name), stage: stage, spirv_module: raw read_u32(file, s.offset +% 4i64),
+        wg_x: raw read_u32(file, s.offset +% 8i64), wg_y: raw read_u32(file, s.offset +% 12i64), wg_z: raw read_u32(file, s.offset +% 16i64)
+    };
+};
+
+pub func:put_entry = NIL(List<uint8>->:out, BundleEntry->:e) never fails {
+    uint32:st = 0u32;
+    pick (e.stage) {
+        (ShaderStage.Vertex)      { st = 0u32; },
+        (ShaderStage.Fragment)    { st = 1u32; },
+        (ShaderStage.Compute)     { st = 2u32; },
+        (ShaderStage.GuiFragment) { st = 3u32; }
+    }
+    drop put_u32(out, st);
+    drop put_u32(out, e.spirv_module);
+    drop put_u32(out, e.wg_x);
+    drop put_u32(out, e.wg_y);
+    drop put_u32(out, e.wg_z);
+    fixed uint8[]:b = string_bytes(e.name);
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) { drop list_push(out, b[i]); i = i +% 1i64; }
+    pass NIL;
+};
+
+pub fixed uint32:EVERY_ENTRY = 4294967295u32;
+
+// A resource binding, in Vulkan's numbers.
+#[derive(Copy)]
+pub struct:BundleBinding = {
+    uint32:group;
+    uint32:binding;
+    uint32:descriptor_type;     // VkDescriptorType
+    uint32:stages;              // VkShaderStageFlags
+    uint32:entry;               // the one entry point it is for, or EVERY_ENTRY
+    int64:size_bytes;
+    int64:runtime_stride;       // bytes per element of a runtime array at its end, or 0
+};
+
+pub func:put_binding = NIL(List<uint8>->:out, BundleBinding:b) never fails {
+    drop put_u32(out, b.group);
+    drop put_u32(out, b.binding);
+    drop put_u32(out, b.descriptor_type);
+    drop put_u32(out, b.stages);
+    drop put_u32(out, b.entry);
+    drop put_u32(out, 0u32);
+    drop put_u64(out, b.size_bytes =>! uint64);
+    drop put_u64(out, b.runtime_stride =>! uint64);
+    pass NIL;
+};
+
+pub func:npkshd_bindings = List<BundleBinding>(fixed uint8[]:file, SectionRange:s) {
+    if ((!(raw in_file(file, s))) || ((s.length % 40i64) != 0i64)) { fail EShdBundleCorrupt; }
+    int64:n = s.length / 40i64;
+    List<BundleBinding>:out = raw list_init::<BundleBinding>(is (n > 0i64) : n : 1i64);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        int64:at = s.offset +% (i *% 40i64);
+        uint64:size = raw read_u64(file, at +% 24i64);
+        uint64:stride = raw read_u64(file, at +% 32i64);
+        if ((size > 4294967295u64) || (stride > 4294967295u64)) { fail EShdBundleCorrupt; }
+        drop list_push(@out, BundleBinding{
+            group: raw read_u32(file, at), binding: raw read_u32(file, at +% 4i64), descriptor_type: raw read_u32(file, at +% 8i64),
+            stages: raw read_u32(file, at +% 12i64), entry: raw read_u32(file, at +% 16i64), size_bytes: size =>! int64, runtime_stride: stride =>! int64
+        });
+        i = i +% 1i64;
+    }
+    pass out;
+};
+
+#[derive(Copy)]
+pub struct:BundlePushConstants = {
+    uint32:size_bytes;
+    uint32:stages;              // VkShaderStageFlags
+    uint32:entry;               // the one entry point they are for, or EVERY_ENTRY
+};
+
+pub func:put_push_constants = NIL(List<uint8>->:out, BundlePushConstants:p) never fails {
+    drop put_u32(out, p.size_bytes);
+    drop put_u32(out, p.stages);
+    drop put_u32(out, p.entry);
+    drop put_u32(out, 0u32);
+    pass NIL;
+};
+
+pub func:npkshd_push_constants = List<BundlePushConstants>(fixed uint8[]:file, SectionRange:s) {
+    if ((!(raw in_file(file, s))) || ((s.length & 15i64) != 0i64)) { fail EShdBundleCorrupt; }
+    int64:n = s.length / 16i64;
+    List<BundlePushConstants>:out = raw list_init::<BundlePushConstants>(is (n > 0i64) : n : 1i64);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        int64:at = s.offset +% (i *% 16i64);
+        drop list_push(@out, BundlePushConstants{ size_bytes: raw read_u32(file, at), stages: raw read_u32(file, at +% 4i64), entry: raw read_u32(file, at +% 8i64) });
+        i = i +% 1i64;
+    }
+    pass out;
+};

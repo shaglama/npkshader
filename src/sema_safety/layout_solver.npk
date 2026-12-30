@@ -110,6 +110,14 @@ pub struct:ModuleLayoutPlan = {
     int64:max_gui_params_bytes_used;
 };
 
+pub func:empty_layout_plan = ModuleLayoutPlan() never fails {
+    pass ModuleLayoutPlan{
+        bundle_layout: BundleLayout.Scalar, structs: raw list_init::<StructLayoutPlan>(1i64), fields: raw list_init::<FieldLayout>(1i64),
+        globals: raw list_init::<GlobalLayoutBinding>(1i64), has_push_constant: false, push_constant_plan_idx: -1i32,
+        push_constant_bytes: 0i64, push_constant_cap: 0i64, max_gui_params_bytes_used: 0i64
+    };
+};
+
 // --- Pure NIKOS-Provable Core Layout Math ----------------------------------
 
 // Rounds non-negative `off` (clamped to [0, LAYOUT_MAX_BYTES]) up to the next multiple of `align` (> 0).

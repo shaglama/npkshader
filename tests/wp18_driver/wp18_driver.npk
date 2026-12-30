@@ -1,0 +1,399 @@
+// WP-SHD-18 (PORT-SHD-11, AT-SHD-19): compiler driver and `.npkshd` bundles.
+//
+//   wp18_driver                                             unit tests
+//   wp18_driver compile OPTIONS OUTDIR FILE.npksl...        compiles each file as the module of its name and writes
+//        OUTDIR/<name>.{log,npkshd}, <name>.<constant>.spv, <name>_{spv,refl,cpu_fb}.npk and <name>.vert.spv.
+//        OPTIONS: s scalar or t std layout, 4 or 3 for the Vulkan version, d for debug information, then the number of
+//        `CompileOptions.targets`, as in `s4d31`
+//   wp18_driver load FILE.npkshd OUT.txt                    what the loader finds in a bundle
+//   wp18_driver damaged SEED COUNT FILE.npkshd...           every bit flipped, every length cut, COUNT section tables made
+//        up: the loader refuses all of the first two, traps at none, and accepts only
+//        what the writer would write
+//   wp18_driver hash FILE SEED OUT.txt                      XXH64 of a file
+mod:wp18_driver;
+
+use "../../src/api_cli/compiler_driver.npk".*;
+use "../../src/backends/text_out.npk".{put, put_int, to_text};
+
+func:text_of = string(cstring:s) never fails {
+    pass string_concat(string_from_bytes(s.ptr, s.len), "");
+};
+
+func:number = int64(cstring:s) never fails {
+    int64:v = 0i64;
+    int64:i = 0i64;
+    while (i < s.len) decreases (s.len - i) {
+        uint8:c = s.ptr[i] =>! uint8;
+        if ((c >= 48u8) && (c <= 57u8)) { v = v *% 10i64 +% ((c => int64) -% 48i64); }
+        i = i +% 1i64;
+    }
+    pass v;
+};
+
+// Little-endian bytes, as `.spv` files store words.
+func:write_words = NIL(cstring:path, List<uint32>->:words) {
+    List<uint8>:b = raw list_init::<uint8>(words.count * 4i64);
+    int64:i = 0i64;
+    while (i < words.count) decreases (words.count - i) {
+        uint32:w = (<-words)[i];
+        drop list_push(@b, (w & 255u32) =>! uint8);
+        drop list_push(@b, ((w >> 8u32) & 255u32) =>! uint8);
+        drop list_push(@b, ((w >> 16u32) & 255u32) =>! uint8);
+        drop list_push(@b, (w >> 24u32) =>! uint8);
+        i = i +% 1i64;
+    }
+    fixed uint8[]:view = b[0i64...b.count];
+    relay write_file(path, string_from_bytes(view.ptr, view.len));
+    pass NIL;
+};
+
+func:write_bytes = NIL(string:path, List<uint8>->:b) {
+    if (b.count == 0i64) { relay write_file(relay to_cstring(path), ""); pass NIL; }
+    fixed uint8[]:view = (<-b)[0i64...b.count];
+    relay write_file(relay to_cstring(path), string_from_bytes(view.ptr, view.len));
+    pass NIL;
+};
+
+func:join3 = string(string:a, string:b, string:c) never fails {
+    pass string_concat(a, string_concat(b, c));
+};
+
+// --- Unit Tests ------------------------------------------------------------
+
+func:test_hash = int32() never fails {
+    fixed uint8[]:none = string_bytes("");
+    if ((raw xxh64(none, 0u64)) != ((4014398263u64 << 32u64) | 1373170073u64)) { pass 10i32; }                          // 0xEF46DB3751D8E999
+    if ((raw xxh64(string_bytes("a"), 0u64)) != ((3528377585u64 << 32u64) | 2844552795u64)) { pass 11i32; }            // 0xD24EC4F1A98C6E5B
+    if ((raw xxh64(string_bytes("abc"), 0u64)) != ((1153182965u64 << 32u64) | 2910259609u64)) { pass 12i32; }          // 0x44BC2CF5AD770999
+    pass 0i32;
+};
+
+func:compiled = CompiledShaderBundle(string:src, uint32:targets) {
+    CompileOptions:o = raw default_compile_options("m");
+    o.targets = targets;
+    ShaderSourceSet:set = raw source_set_new();
+    discard(relay source_set_add(@set, "m", src, o.limits));
+    pass raw compile_npksl_to_bundle(@set, "m", @o);
+};
+
+func:test_bundle = int32() {
+    string:gui = "struct P { k: f32, };\n@gui_fragment fn glow(uv: vec2<f32>, r: vec2<f32>, t: f32, p: P) -> vec4<f32> { return vec4<f32>(uv, p.k, 1.0); }\n";
+    string:mixed = string_concat(gui, "struct S { a: vec4<f32>, n: array<f32>, };\n@group(1) @binding(2) var<storage, read> s: S;\n@compute @workgroup_size(4, 2) fn cs() { let x = s.a.x + s.n[1]; }\n@gui_fragment fn plain(uv: vec2<f32>, r: vec2<f32>, t: f32) -> vec4<f32> { return vec4<f32>(uv, r.x, 1.0); }\n");
+    CompiledShaderBundle:b = relay compiled(mixed, 31u32);
+    if (!b.ok) { pass 20i32; }
+    if ((b.entries.count != 3i64) || (b.spirv.count != 3i64) || (b.gui_vertex.count < 10i64)) { pass 21i32; }
+    // The compute shader's module comes first, whatever the order in the source.
+    if ((b.entries[0i64].spirv_module != 1u32) || (b.entries[1i64].spirv_module != 0u32) || (b.entries[2i64].spirv_module != 2u32)) { pass 22i32; }
+    if ((!(string_equals(b.spirv[0i64].constant, "M_SPV"))) || (!(string_equals(b.spirv[1i64].constant, "GLOW_SPV"))) || (b.spirv[2i64].gui_entry != 2i32)) { pass 23i32; }
+    if (b.bindings.count != 2i64) { pass 24i32; }
+
+    NpkshdView:v = relay load_npkshd(b.npkshd[0i64...b.npkshd.count]);
+    fixed uint8[]:file = b.npkshd[0i64...b.npkshd.count];
+    if ((v.flags != 0u32) || (v.sections.count != 11i64)) { pass 25i32; }
+    BundleEntry:cs = relay npkshd_entry(file, raw npkshd_find(@v, SECTION_ENTRY, 1i64));
+    if ((!(string_equals(cs.name, "cs"))) || (cs.stage != ShaderStage.Compute) || (cs.wg_x != 4u32) || (cs.wg_y != 2u32) || (cs.wg_z != 1u32)) { pass 26i32; }
+    List<uint32>:words = relay npkshd_words(file, raw npkshd_find(@v, SECTION_SPIRV, 2i64));
+    if (words.count != b.spirv[2i64].words.count) { pass 27i32; }
+    int64:i = 0i64;
+    while (i < words.count) decreases (words.count - i) { if (words[i] != b.spirv[2i64].words[i]) { pass 28i32; } i = i +% 1i64; }
+    if (!(string_equals(relay npkshd_text(file, raw npkshd_find(@v, SECTION_CPU_KERNELS, 0i64)), b.cpu_module))) { pass 29i32; }
+    List<BundleBinding>:rows = relay npkshd_bindings(file, raw npkshd_find(@v, SECTION_BINDINGS, 0i64));
+    if ((rows.count != 2i64) || (rows[0i64].entry != 0u32) || (rows[1i64].entry != EVERY_ENTRY) || (rows[1i64].group != 1u32) || (rows[1i64].binding != 2u32)
+        || (rows[1i64].descriptor_type != 7u32) || (rows[1i64].size_bytes != 16i64) || (rows[1i64].runtime_stride != 4i64)) { pass 30i32; }
+    List<BundlePushConstants>:push = relay npkshd_push_constants(file, raw npkshd_find(@v, SECTION_PUSH_CONSTANTS, 0i64));
+    if ((push.count != 2i64) || (push[0i64].size_bytes != 12u32) || (push[1i64].entry != 2u32)) { pass 31i32; }
+    // A section of the wrong kind or none at all is no trap.
+    Result<BundleEntry>:wrong = npkshd_entry(file, raw npkshd_find(@v, 99u32, 0i64));
+    if (!wrong.is_error) { pass 32i32; }
+
+    // A runtime array begins right after the member before it, not where the struct would end.
+    CompileOptions:std_o = raw default_compile_options("m");
+    std_o.layout = BundleLayout.Std;
+    ShaderSourceSet:std_set = raw source_set_new();
+    discard(relay source_set_add(@std_set, "m", "struct S { a: vec4<f32>, m: f32, n: array<f32>, };\n@group(0) @binding(0) var<storage, read> s: S;\n@compute @workgroup_size(1) fn cs() { let x = s.n[0]; }\n", std_o.limits));
+    CompiledShaderBundle:tail = raw compile_npksl_to_bundle(@std_set, "m", @std_o);
+    if ((!tail.ok) || (tail.bindings.count != 1i64)) { pass 38i32; }
+    if ((tail.bindings[0i64].size_bytes != 20i64) || (tail.bindings[0i64].runtime_stride != 4i64)) { pass 38i32; }
+
+    // What is not asked for is not there; warnings do not stop anything; an error does.
+    CompiledShaderBundle:few = relay compiled(gui, 1u32);
+    if ((!few.ok) || (few.npkshd.count != 0i64) || (few.host_module.len != 0i64) || (few.cpu_module.len != 0i64) || (few.spirv.count != 1i64)) { pass 33i32; }
+    CompiledShaderBundle:warned = relay compiled("@gui_fragment fn g(uv: vec2<f32>, r: vec2<f32>, t: f32) -> vec4<f32> { return vec4<f32>(fract(r.x * r.y)); }\n", 9u32);
+    if ((!warned.ok) || (warned.diags.items.count != 1i64) || (warned.kernel.ir.entries.count != 1i64)) { pass 34i32; }
+    CompiledShaderBundle:broken = relay compiled("@compute @workgroup_size(1) fn cs() { let x = 1 + 1.0; }\n", 31u32);
+    if (broken.ok || (broken.diags.items.count != 1i64) || (broken.spirv.count != 0i64)) { pass 35i32; }
+    CompiledShaderBundle:later = relay compiled(gui, 33u32);
+    if (later.ok || (later.diags.items[0i64].code != DiagCode.EShdTargetDeferred)) { pass 36i32; }
+    // Two modules that would be one constant.
+    CompiledShaderBundle:twice = relay compiled("@gui_fragment fn aB(uv: vec2<f32>, r: vec2<f32>, t: f32) -> vec4<f32> { return vec4<f32>(uv, uv); }\n@gui_fragment fn a_b(uv: vec2<f32>, r: vec2<f32>, t: f32) -> vec4<f32> { return vec4<f32>(uv, uv); }\n", 3u32);
+    if (twice.ok || (twice.diags.items.count != 1i64) || (twice.diags.items[0i64].line != 2i32)) { pass 37i32; }
+    pass 0i32;
+};
+
+// --- Files for the Script --------------------------------------------------
+
+func:stem_of = string(string:path) never fails {
+    fixed uint8[]:b = string_bytes(path);
+    int64:from = 0i64;
+    int64:stop = b.len;
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        if (b[i] == 47u8) { from = i +% 1i64; stop = b.len; }
+        if ((b[i] == 46u8) && (stop == b.len)) { stop = i; }
+        i = i +% 1i64;
+    }
+    if (stop <= from) { pass string_concat("m", ""); }
+    fixed uint8[]:part = b[from...stop];
+    pass string_concat(string_from_bytes(part.ptr, part.len), "");
+};
+
+func:compile_files = int32(cstring[]:argv) {
+    string:how_text = raw text_of(argv[2i64]);
+    fixed uint8[]:how = string_bytes(how_text);
+    string:dir = string_concat(raw text_of(argv[3i64]), "/");
+    int32:status = 0i32;
+    int64:i = 4i64;
+    while (i < argv.len) decreases (argv.len - i) {
+        string:name = raw stem_of(raw text_of(argv[i]));
+        CompileOptions:o = raw default_compile_options(name);
+        int64:k = 0i64;
+        uint32:targets = 0u32;
+        while (k < how.len) decreases (how.len - k) {
+            if (how[k] == 116u8) { o.layout = BundleLayout.Std; }
+            if (how[k] == 100u8) { o.debug_info = true; }
+            if ((k == 1i64) && (how[k] == 51u8)) { o.limits.max_push_constant_bytes = 128i64; }
+            if ((k > 1i64) && (how[k] >= 48u8) && (how[k] <= 57u8)) { targets = targets *% 10u32 +% ((how[k] => uint32) -% 48u32); }
+            k = k +% 1i64;
+        }
+        o.targets = targets;
+        ShaderSourceSet:set = raw source_set_new();
+        discard(relay source_set_add(@set, name, relay read_file(argv[i]), o.limits));
+        CompiledShaderBundle:b = raw compile_npksl_to_bundle(@set, name, @o);
+        List<uint8>:log = raw list_init::<uint8>(256i64);
+        k = 0i64;
+        while (k < b.diags.items.count) decreases (b.diags.items.count - k) {
+            drop put_int(@log, b.diags.items[k].line => int64);
+            drop put(@log, " ");
+            drop put(@log, b.diags.items[k].message);
+            drop put(@log, "\n");
+            k = k +% 1i64;
+        }
+        relay write_bytes(raw join3(dir, name, ".log"), @log);
+        if (!b.ok) { status = 3i32; }
+        k = 0i64;
+        while (k < b.spirv.count) decreases (b.spirv.count - k) {
+            relay write_words(relay to_cstring(raw join3(dir, name, raw join3(".", b.spirv[k].constant, ".spv"))), @b.spirv[k].words);
+            k = k +% 1i64;
+        }
+        if (b.gui_vertex.count > 0i64)  { relay write_words(relay to_cstring(raw join3(dir, name, ".vert.spv")), @b.gui_vertex); }
+        if (b.npkshd.count > 0i64)      { relay write_bytes(raw join3(dir, name, ".npkshd"), @b.npkshd); }
+        if (b.spv_module.len > 0i64)  { relay write_file(relay to_cstring(raw join3(dir, o.base_name, "_spv.npk")), b.spv_module); }
+        if (b.host_module.len > 0i64) { relay write_file(relay to_cstring(raw join3(dir, o.base_name, "_refl.npk")), b.host_module); }
+        if (b.cpu_module.len > 0i64)  { relay write_file(relay to_cstring(raw join3(dir, o.base_name, "_cpu_fb.npk")), b.cpu_module); }
+        i = i +% 1i64;
+    }
+    pass status;
+};
+
+func:show_bundle = int32(cstring[]:argv) {
+    string:data = relay read_file(argv[2i64]);
+    fixed uint8[]:file = string_bytes(data);
+    NpkshdView:v = relay load_npkshd(file);
+    List<uint8>:t = raw list_init::<uint8>(1024i64);
+    drop put(@t, "flags ");
+    drop put_int(@t, v.flags => int64);
+    drop put(@t, "\n");
+    int64:i = 0i64;
+    while (i < v.sections.count) decreases (v.sections.count - i) {
+        SectionRange:s = v.sections[i];
+        drop put_int(@t, s.kind => int64);
+        drop put(@t, " ");
+        drop put_int(@t, s.offset);
+        drop put(@t, " ");
+        drop put_int(@t, s.length);
+        if (s.kind == SECTION_ENTRY) {
+            BundleEntry:e = relay npkshd_entry(file, s);
+            drop put(@t, " ");
+            drop put(@t, e.name);
+            drop put(@t, " ");
+            drop put_int(@t, e.spirv_module => int64);
+        }
+        drop put(@t, "\n");
+        i = i +% 1i64;
+    }
+    relay write_file(argv[3i64], raw to_text(@t));
+    pass 0i32;
+};
+
+func:next_random = uint32(uint32->:s) never fails {
+    uint32:x = <-s;
+    x = x ^ (x << 13u32);
+    x = x ^ (x >> 17u32);
+    x = x ^ (x << 5u32);
+    <-s = x;
+    pass x;
+};
+
+// Reads everything there is in a file the loader accepts.
+func:read_all = NIL(fixed uint8[]:file, NpkshdView->:v) never fails {
+    int64:i = 0i64;
+    while (i < v.sections.count) decreases (v.sections.count - i) {
+        SectionRange:s = v.sections[i];
+        Result<BundleEntry>:e = npkshd_entry(file, s);
+        Result<List<uint32>>:w = npkshd_words(file, s);
+        Result<List<BundleBinding>>:b = npkshd_bindings(file, s);
+        Result<List<BundlePushConstants>>:p = npkshd_push_constants(file, s);
+        Result<string>:t = npkshd_text(file, s);
+        if (e.is_error || w.is_error || b.is_error || p.is_error || t.is_error) { i = i +% 1i64; continue; }
+        i = i +% 1i64;
+    }
+    pass NIL;
+};
+
+// Whether writing the sections again gives the file.
+func:is_canonical = bool(fixed uint8[]:file, NpkshdView->:v) {
+    List<BundleSection>:all = raw list_init::<BundleSection>(8i64);
+    int64:i = 0i64;
+    while (i < v.sections.count) decreases (v.sections.count - i) {
+        SectionRange:s = v.sections[i];
+        i = i +% 1i64;
+        if ((s.offset < 0i64) || (s.length < 0i64) || ((s.offset +% s.length) > file.len)) { pass false; }
+        List<uint8>:b = raw list_init::<uint8>(s.length +% 1i64);
+        int64:k = 0i64;
+        while (k < s.length) decreases (s.length - k) { drop list_push(@b, file[s.offset +% k]); k = k +% 1i64; }
+        drop list_push(@all, BundleSection{ kind: s.kind, bytes: move(b) });
+    }
+    List<uint8>:again = relay write_npkshd_sections(@all, v.flags);
+    if (again.count != file.len) { pass false; }
+    i = 0i64;
+    while (i < file.len) decreases (file.len - i) { if (again[i] != file[i]) { pass false; } i = i +% 1i64; }
+    pass true;
+};
+
+func:damage = int32(cstring[]:argv) {
+    uint32:rnd = ((raw number(argv[2i64])) =>! uint32) | 1u32;
+    int64:count = raw number(argv[3i64]);
+    int64:f = 4i64;
+    while (f < argv.len) decreases (argv.len - f) {
+        string:data = relay read_file(argv[f]);
+        f = f +% 1i64;
+        fixed uint8[]:good = string_bytes(data);
+        List<uint8>:b = raw list_init::<uint8>(good.len);
+        int64:i = 0i64;
+        while (i < good.len) decreases (good.len - i) { drop list_push(@b, good[i]); i = i +% 1i64; }
+        NpkshdView:v = relay load_npkshd(b[0i64...b.count]);
+        drop read_all(b[0i64...b.count], @v);
+
+        i = 0i64;
+        while (i < (b.count *% 8i64)) decreases ((b.count *% 8i64) - i) {
+            uint8:bit = 1u8 << ((i % 8i64) =>! uint8);
+            b[i / 8i64] = b[i / 8i64] ^ bit;
+            Result<NpkshdView>:r = load_npkshd(b[0i64...b.count]);
+            if (!r.is_error) { pass 40i32; }
+            b[i / 8i64] = b[i / 8i64] ^ bit;
+            i = i +% 1i64;
+        }
+        i = 0i64;
+        while (i < b.count) decreases (b.count - i) {
+            Result<NpkshdView>:r = load_npkshd(b[0i64...i]);
+            if (!r.is_error) { pass 41i32; }
+            i = i +% 1i64;
+        }
+        drop list_push(@b, 0u8);
+        Result<NpkshdView>:longer = load_npkshd(b[0i64...b.count]);
+        if (!longer.is_error) { pass 42i32; }
+
+        // Section tables that make no sense under a checksum that is right.
+        i = 0i64;
+        while (i < count) decreases (count - i) {
+            i = i +% 1i64;
+            List<uint8>:m = raw list_init::<uint8>(good.len);
+            int64:k = 0i64;
+            while (k < good.len) decreases (good.len - k) { drop list_push(@m, good[k]); k = k +% 1i64; }
+            int64:hits = 1i64 +% (((raw next_random(@rnd)) % 3u32) => int64);
+            while (hits > 0i64) decreases hits {
+                hits = hits -% 1i64;
+                int64:span = is (m.count > 160i64) : 136i64 : (m.count -% 24i64);
+                int64:at = 24i64 +% (((raw next_random(@rnd)) => int64) % span);
+                m[at] = is (((raw next_random(@rnd)) & 1u32) == 0u32) : 255u8 : ((raw next_random(@rnd)) =>! uint8);
+            }
+            uint64:h = raw xxh64(m[24i64...m.count], ((m[12i64] => uint64)));
+            k = 0i64;
+            while (k < 8i64) decreases (8i64 - k) { m[16i64 +% k] = ((h >> ((k *% 8i64) =>! uint64)) & 255u64) =>! uint8; k = k +% 1i64; }
+            Result<NpkshdView>:r = load_npkshd(m[0i64...m.count]);
+            if (!r.is_error) {
+                NpkshdView:odd = move(r.value);
+                drop read_all(m[0i64...m.count], @odd);
+                Result<bool>:same = is_canonical(m[0i64...m.count], @odd);
+                if (same.is_error) { pass 43i32; }
+                if (!same.value) { pass 43i32; }
+            }
+        }
+    }
+    pass 0i32;
+};
+
+func:hash_file = int32(cstring[]:argv) {
+    string:data = relay read_file(argv[2i64]);
+    uint64:h = raw xxh64(string_bytes(data), (raw number(argv[3i64])) =>! uint64);
+    List<uint8>:t = raw list_init::<uint8>(32i64);
+    drop put_int(@t, (h >> 32u64) =>! int64);
+    drop put(@t, " ");
+    drop put_int(@t, (h & 4294967295u64) =>! int64);
+    relay write_file(argv[4i64], raw to_text(@t));
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 4i64) {
+        int32:r0 = raw test_hash();
+        if (r0 != 0i32) { exit r0; }
+        int32:r1 = test_bundle() ?! EShdIrInvalid;
+        exit r1;
+    }
+    string:mode = raw text_of(argv[1i64]);
+    int32:r = 2i32;
+    if (string_equals(mode, "compile"))      { r = compile_files(argv) ?! EShdIrInvalid; }
+    else if (string_equals(mode, "load"))    { r = show_bundle(argv) ?! EShdBundleCorrupt; }
+    else if (string_equals(mode, "damaged")) { r = damage(argv) ?! EShdIrInvalid; }
+    else if (string_equals(mode, "hash"))    { r = hash_file(argv) ?! EShdIrInvalid; }
+    exit r;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (EShdType)           { exit 220i32; },
+        (EShdLimit)          { exit 221i32; },
+        (EShdLayout)         { exit 222i32; },
+        (EShdIrInvalid)      { exit 223i32; },
+        (EShdRecursion)      { exit 224i32; },
+        (EShdPurity)         { exit 225i32; },
+        (EShdLoopBound)      { exit 226i32; },
+        (EShdUniformity)     { exit 227i32; },
+        (EShdImport)         { exit 228i32; },
+        (EShdLex)            { exit 229i32; },
+        (EShdParse)          { exit 230i32; },
+        (EShdUnsupported)    { exit 231i32; },
+        (EShdTargetDeferred) { exit 232i32; },
+        (EShdModuleTooLarge) { exit 233i32; },
+        (EShdBundleCorrupt)  { exit 235i32; },
+        (EShdCpuRange)       { exit 234i32; },
+        (CastRange)          { exit 90i32; },
+        (*)                  { exit 99i32; }
+    }
+    exit 9i32;
+};
