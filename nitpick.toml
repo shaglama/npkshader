@@ -114,6 +114,11 @@ stage = "program"
 path  = "tests/wp23_spirv_disasm"
 
 [[test]]
+name  = "wp24"
+stage = "program"
+path  = "tests/wp24_const_fold"
+
+[[test]]
 name  = "wp33"
 stage = "program"
 path  = "tests/wp33_q16_rt"

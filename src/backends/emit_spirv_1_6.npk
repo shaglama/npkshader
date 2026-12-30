@@ -1959,7 +1959,14 @@ func:emit_inst = NIL(
         (IrOp.ConstBool) { v = raw const_bits(em, ScalarKind.Bool, ins.imm_i32 =>! uint32); is_const = true; },
         (IrOp.ConstI32)  { v = raw const_bits(em, ScalarKind.I32, ins.imm_i32 =>! uint32); is_const = true; },
         (IrOp.ConstU32)  { v = raw const_bits(em, ScalarKind.U32, ins.imm_u32); is_const = true; },
-        (IrOp.ConstF32)  { v = raw const_bits(em, ScalarKind.F32, ins.imm_u32); is_const = true; },
+        (IrOp.ConstF32)  {
+            if ((ins.flags & IR_FLAG_Q16_CONST) != 0u32) {
+                drop emit_err(diags, DiagCode.EShdIrInvalid, ins.span, "a constant folded for the CPU reached the SPIR-V emitter");
+                fail EShdIrInvalid;
+            }
+            v = raw const_bits(em, ScalarKind.F32, ins.imm_u32);
+            is_const = true;
+        },
         (IrOp.ConstZero) { v = raw const_null(em, ty); is_const = true; },
         (IrOp.Param)     { v = relay emit_param(em, ir, plan, ins, ty, diags); },
         (IrOp.LocalLoad) { v = raw val_op(em, OP_LOAD, ty, 1i64, em.local_ids[ins.imm_i32 => int64], 0u32, 0u32, 0u32); },

@@ -25,7 +25,7 @@ mod:cpu_range;
 pub use "../contracts/ast_types.npk".*;
 pub use "../contracts/shader_ir.npk".*;
 use "./block_order.npk".*;
-use "./word_layout.npk".*;
+use "../contracts/word_layout.npk".*;
 use "./text_out.npk".*;
 use "./emit_npk_reflection.npk".{int_from_f32_bits};
 use "../rt/q16_rt.npk".{
@@ -802,7 +802,10 @@ func:run_inst = NIL(RangeRun->:r, NpkShaderIR->:ir, IrInstId:x, DiagList->:diags
         (IrOp.ConstBool) { drop define(r, ir, x, 0i64, raw span(ins.imm_i32 => int64, ins.imm_i32 => int64), false); },
         (IrOp.ConstI32)  { drop define(r, ir, x, 0i64, raw span(ins.imm_i32 => int64, ins.imm_i32 => int64), false); },
         (IrOp.ConstU32)  { drop define(r, ir, x, 0i64, raw span(ins.imm_u32 => int64, ins.imm_u32 => int64), false); },
-        (IrOp.ConstF32)  { drop define(r, ir, x, 0i64, raw span_of_f32_bits(ins.imm_u32), true); },
+        (IrOp.ConstF32)  {
+            bool:is_q16 = ((ins.flags & IR_FLAG_Q16_CONST) != 0u32);
+            drop define(r, ir, x, 0i64, is (is_q16) : (raw span(ins.imm_i32 => int64, ins.imm_i32 => int64)) : (raw span_of_f32_bits(ins.imm_u32)), true);
+        },
         (IrOp.ConstZero) {
             int64:k = 0i64;
             while (k < n) decreases (n - k) { r.cells[at +% k] = raw span(0i64, 0i64); k = k +% 1i64; }

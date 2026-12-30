@@ -1,0 +1,418 @@
+// WP-SHD-24, WP-SHD-34: what one operation of `NpkShaderIR` gives on operands that are known. The constant folder
+// and the IR interpreter share it.
+//
+//   Integers   Only operations without an `f32`: they are the same everywhere.
+//   Gpu        `f32` as IEEE 754 binary32 bits, and only the operations a GPU has no choice about (f32_exact.npk).
+//   Cpu        `f32` as `Q16.16`, and every operation `@gui_fragment` has. The result is what a generated kernel
+//              computes, bit for bit, because both call q16_rt.npk; that is what the choices here follow
+//              (`write_binary`, `write_builtin` and `write_cast` in emit_cpu_simd_fb.npk).
+//
+// A `u32` travels in an `int32` with the same bits, a `bool` is `0` or `-1`. Integer operations are total, as Pass S4
+// makes them.
+//
+// Zero C/C++ dependencies, zero floating-point ops, zero recursion, zero wildx.
+mod:eval_ops;
+
+pub use "../contracts/ast_types.npk".*;
+pub use "../contracts/shader_ir.npk".*;
+use "../rt/q16_rt.npk".*;
+use "./f32_exact.npk".*;
+
+#[derive(Copy)]
+pub enum:EvalMode = { Integers; Gpu; Cpu; };
+
+// A scalar, vector or matrix as words: its components, column by column.
+#[derive(Copy)]
+pub struct:EvalWords = {
+    bool:ok;            // false: not an operation this mode computes
+    int32[16]:w;
+};
+
+#[derive(Copy)]
+struct:EvalWord = { bool:ok; int32:v; };
+
+pub func:eval_nothing = EvalWords() pure never fails {
+    int32[16]:none = [0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32];
+    pass EvalWords{ ok: false, w: none };
+};
+
+func:word = EvalWord(int32:v) pure never fails {
+    pass EvalWord{ ok: true, v: v };
+};
+
+func:no_word = EvalWord() pure never fails {
+    pass EvalWord{ ok: false, v: 0i32 };
+};
+
+func:f32_word = EvalWord(F32Bits:f) pure never fails {
+    pass EvalWord{ ok: f.ok, v: f.bits =>! int32 };
+};
+
+func:truth = EvalWord(bool:v) pure never fails {
+    pass raw word(is (v) : -1i32 : 0i32);
+};
+
+// Components of a value; 0 for a type that is not a scalar, vector or matrix.
+pub func:eval_word_count = int64(ShaderType:t) pure never fails {
+    if (t.kind == ShaderTypeKind.Scalar) { pass 1i64; }
+    if (t.kind == ShaderTypeKind.Vector) { pass (t.lanes => int64); }
+    if (t.kind == ShaderTypeKind.Matrix) { pass ((t.lanes => int64) *% (t.cols => int64)); }
+    pass 0i64;
+};
+
+func:at_word = int32(EvalWords:v, int64:k) pure never fails {
+    pass is ((k >= 0i64) && (k < 16i64)) : v.w[k] : 0i32;
+};
+
+// Component `k`; a scalar is every component of the vector it is combined with.
+func:spread_word = int32(EvalWords:v, int64:count, int64:k) pure never fails {
+    pass raw at_word(v, is (count == 1i64) : 0i64 : k);
+};
+
+func:int_binary = EvalWord(BinaryOp:bop, bool:u, int32:a, int32:b) pure never fails {
+    bool:less = is (u) : ((raw u32_less(a, b)) != 0i32) : (a < b);
+    bool:more = is (u) : ((raw u32_less(b, a)) != 0i32) : (a > b);
+    pick (bop) {
+        (BinaryOp.Add)    { pass raw word(a +% b); },
+        (BinaryOp.Sub)    { pass raw word(a -% b); },
+        (BinaryOp.Mul)    { pass raw word(a *% b); },
+        (BinaryOp.Div)    { pass raw word(is (u) : (raw u32_div(a, b)) : (raw i32_div(a, b))); },
+        (BinaryOp.Mod)    { pass raw word(is (u) : (raw u32_rem(a, b)) : (raw i32_rem(a, b))); },
+        (BinaryOp.BitAnd) { pass raw word(a & b); },
+        (BinaryOp.BitOr)  { pass raw word(a | b); },
+        (BinaryOp.BitXor) { pass raw word(a ^ b); },
+        (BinaryOp.LogAnd) { pass raw word(a & b); },
+        (BinaryOp.LogOr)  { pass raw word(a | b); },
+        (BinaryOp.Shl)    { pass raw word(raw i32_shl(a, b)); },
+        (BinaryOp.Shr)    { pass raw word(is (u) : (raw u32_shr(a, b)) : (raw i32_shr(a, b))); },
+        (BinaryOp.Eq)     { pass raw truth(a == b); },
+        (BinaryOp.Ne)     { pass raw truth(a != b); },
+        (BinaryOp.Lt)     { pass raw truth(less); },
+        (BinaryOp.Gt)     { pass raw truth(more); },
+        (BinaryOp.Le)     { pass raw truth(!more); },
+        (BinaryOp.Ge)     { pass raw truth(!less); }
+    }
+};
+
+func:q16_binary = EvalWord(BinaryOp:bop, int32:a, int32:b) pure never fails {
+    pick (bop) {
+        (BinaryOp.Add) { pass raw word(raw q16_add(a, b)); },
+        (BinaryOp.Sub) { pass raw word(raw q16_sub(a, b)); },
+        (BinaryOp.Mul) { pass raw word(raw q16_mul(a, b)); },
+        (BinaryOp.Div) { pass raw word(raw q16_div(a, b)); },
+        (*)            { pass raw int_binary(bop, false, a, b); }      // `%` and comparisons are those of the integers
+    }
+};
+
+func:gpu_binary = EvalWord(BinaryOp:bop, uint32:a, uint32:b) pure never fails {
+    if ((!(raw f32_is_plain(a))) || (!(raw f32_is_plain(b)))) { pass raw no_word(); }
+    int32:o = raw f32_order(a, b);
+    pick (bop) {
+        (BinaryOp.Add) { pass raw f32_word(raw f32_add(a, b)); },
+        (BinaryOp.Sub) { pass raw f32_word(raw f32_sub(a, b)); },
+        (BinaryOp.Mul) { pass raw f32_word(raw f32_mul(a, b)); },
+        (BinaryOp.Div) { pass raw f32_word(raw f32_div(a, b)); },
+        (BinaryOp.Eq)  { pass raw truth(o == 0i32); },
+        (BinaryOp.Ne)  { pass raw truth(o != 0i32); },
+        (BinaryOp.Lt)  { pass raw truth(o < 0i32); },
+        (BinaryOp.Gt)  { pass raw truth(o > 0i32); },
+        (BinaryOp.Le)  { pass raw truth(o <= 0i32); },
+        (BinaryOp.Ge)  { pass raw truth(o >= 0i32); },
+        (*)            { pass raw no_word(); }                          // `%` is not exact on a GPU
+    }
+};
+
+// `n` products of `a[a0 + k * da]` and `b[b0 + k * db]`, added up.
+func:q16_dot = int32(int64:n, EvalWords:a, int64:a0, int64:da, EvalWords:b, int64:b0, int64:db) pure never fails {
+    int32[4]:x = [0i32, 0i32, 0i32, 0i32];
+    int32[4]:y = [0i32, 0i32, 0i32, 0i32];
+    int64:k = 0i64;
+    while ((k < n) && (k < 4i64)) decreases (4i64 - k) {
+        x[k] = raw at_word(a, a0 +% (k *% da));
+        y[k] = raw at_word(b, b0 +% (k *% db));
+        k = k +% 1i64;
+    }
+    if (n == 2i64) { pass raw q16_dot2(x[0i64], x[1i64], y[0i64], y[1i64]); }
+    if (n == 3i64) { pass raw q16_dot3(x[0i64], x[1i64], x[2i64], y[0i64], y[1i64], y[2i64]); }
+    pass raw q16_dot4(x[0i64], x[1i64], x[2i64], x[3i64], y[0i64], y[1i64], y[2i64], y[3i64]);
+};
+
+pub func:eval_binary = EvalWords(
+    EvalMode:mode, BinaryOp:bop, ShaderType:lt, ShaderType:rt, ShaderType:dt, EvalWords:l, EvalWords:r
+) pure never fails {
+    EvalWords:out = raw eval_nothing();
+    bool:f = (lt.scalar == ScalarKind.F32);
+    if (f && (mode == EvalMode.Integers)) { pass out; }
+    int64:ln = raw eval_word_count(lt);
+    int64:rn = raw eval_word_count(rt);
+    int64:n = raw eval_word_count(dt);
+    if ((ln < 1i64) || (rn < 1i64) || (n < 1i64) || (n > 16i64)) { pass out; }
+    bool:lm = (lt.kind == ShaderTypeKind.Matrix);
+    bool:rm = (rt.kind == ShaderTypeKind.Matrix);
+    bool:lv = (lt.kind == ShaderTypeKind.Vector);
+    bool:rv = (rt.kind == ShaderTypeKind.Vector);
+    bool:dots = (bop == BinaryOp.Mul) && ((lm && rm) || (lm && rv) || (lv && rm));
+    if (dots && (mode != EvalMode.Cpu)) { pass out; }               // sums of products are not exact on a GPU
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) {
+        EvalWord:v = raw no_word();
+        if (dots) {
+            if (lv) {
+                int64:rows = rt.lanes => int64;                      // vector * matrix: with each column
+                v = raw word(raw q16_dot(rows, l, 0i64, 1i64, r, k *% rows, 1i64));
+            } else {
+                int64:rows = is (lt.lanes > 1i32) : (lt.lanes => int64) : 1i64;
+                int64:cols = lt.cols => int64;                       // each row with the vector, or with each column
+                v = raw word(raw q16_dot(cols, l, k % rows, rows, r, (k / rows) *% cols, 1i64));
+            }
+        } else {
+            int32:a = raw spread_word(l, ln, k);
+            int32:b = raw spread_word(r, rn, k);
+            if (!f)                          { v = raw int_binary(bop, lt.scalar == ScalarKind.U32, a, b); }
+            else if (mode == EvalMode.Cpu)   { v = raw q16_binary(bop, a, b); }
+            else                             { v = raw gpu_binary(bop, a =>! uint32, b =>! uint32); }
+        }
+        if (!v.ok) { pass raw eval_nothing(); }
+        if ((k >= 0i64) && (k < 16i64)) { out.w[k] = v.v; }
+        k = k +% 1i64;
+    }
+    out.ok = true;
+    pass out;
+};
+
+pub func:eval_unary = EvalWords(EvalMode:mode, UnaryOp:uop, ShaderType:dt, EvalWords:a) pure never fails {
+    EvalWords:out = raw eval_nothing();
+    bool:f = (dt.scalar == ScalarKind.F32);
+    if (f && (mode == EvalMode.Integers)) { pass out; }
+    int64:n = raw eval_word_count(dt);
+    if ((n < 1i64) || (n > 16i64)) { pass out; }
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) {
+        int32:x = raw at_word(a, k);
+        EvalWord:v = raw word(0i32 -% x);
+        if (uop != UnaryOp.Neg)             { v = raw word(x ^ -1i32); }
+        else if (f && (mode == EvalMode.Cpu)) { v = raw word(raw q16_neg(x)); }
+        else if (f)                         { v = raw f32_word(raw f32_neg(x =>! uint32)); }
+        if (!v.ok) { pass raw eval_nothing(); }
+        if ((k >= 0i64) && (k < 16i64)) { out.w[k] = v.v; }
+        k = k +% 1i64;
+    }
+    out.ok = true;
+    pass out;
+};
+
+func:cast_word = EvalWord(EvalMode:mode, ScalarKind:from, ScalarKind:to, int32:x) pure never fails {
+    bool:cpu = (mode == EvalMode.Cpu);
+    if (from == to) { pass raw word(x); }
+    if (from == ScalarKind.Bool) {
+        if (to == ScalarKind.F32) { pass raw word(x & (is (cpu) : 65536i32 : 1065353216i32)); }
+        pass raw word(x & 1i32);
+    }
+    if (to == ScalarKind.Bool) {
+        if ((from == ScalarKind.F32) && (!cpu)) {
+            if (!(raw f32_is_plain(x =>! uint32))) { pass raw no_word(); }
+            pass raw truth((raw f32_order(x =>! uint32, 0u32)) != 0i32);
+        }
+        pass raw truth(x != 0i32);
+    }
+    if (from == ScalarKind.F32) {
+        if (cpu) { pass raw word(is (to == ScalarKind.I32) : (raw q16_to_i32_trunc(x)) : (raw q16_to_u32_trunc(x))); }
+        // Within the range of the target; Pass S4 decides about the rest.
+        F32Bits:t = raw f32_whole(x =>! uint32, F32Whole.Trunc);
+        if (!t.ok) { pass raw no_word(); }
+        uint32:lo = is (to == ScalarKind.I32) : 3472883712u32 : 0u32;             // -2^31, 0
+        uint32:hi = is (to == ScalarKind.I32) : 1325400064u32 : 1333788672u32;    // 2^31, 2^32
+        if (((raw f32_order(t.bits, lo)) < 0i32) || ((raw f32_order(t.bits, hi)) >= 0i32)) { pass raw no_word(); }
+        if ((t.bits & 2147483647u32) == 0u32) { pass raw word(0i32); }
+        int64:m = ((t.bits & 8388607u32) | 8388608u32) => int64;
+        int64:e = (((t.bits >> 23u32) & 255u32) => int64) -% 150i64;
+        int64:v = 0i64;
+        if ((e >= 0i64) && (e <= 8i64))  { v = m << e; }
+        if ((e < 0i64) && (e >= -23i64)) { v = m >> (0i64 -% e); }
+        if ((t.bits >> 31u32) != 0u32) { v = 0i64 -% v; }
+        pass raw word(((v & 4294967295i64) =>! uint32) =>! int32);
+    }
+    if (to == ScalarKind.F32) {
+        if (cpu) { pass raw word(is (from == ScalarKind.I32) : (raw q16_from_i32_clamped(x)) : (raw q16_from_u32_clamped(x))); }
+        pass raw f32_word(raw f32_from_int(is (from == ScalarKind.I32) : (x => int64) : ((x =>! uint32) => int64)));
+    }
+    pass raw word(x);                                                              // between `i32` and `u32`
+};
+
+pub func:eval_cast = EvalWords(EvalMode:mode, ShaderType:st, ShaderType:dt, EvalWords:a) pure never fails {
+    EvalWords:out = raw eval_nothing();
+    if ((mode == EvalMode.Integers) && ((st.scalar == ScalarKind.F32) || (dt.scalar == ScalarKind.F32))) { pass out; }
+    int64:n = raw eval_word_count(dt);
+    if ((n < 1i64) || (n > 16i64)) { pass out; }
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) {
+        EvalWord:v = raw cast_word(mode, st.scalar, dt.scalar, raw at_word(a, k));
+        if (!v.ok) { pass raw eval_nothing(); }
+        if ((k >= 0i64) && (k < 16i64)) { out.w[k] = v.v; }
+        k = k +% 1i64;
+    }
+    out.ok = true;
+    pass out;
+};
+
+// `no` where the condition is false, `yes` where it is true; one condition for all components, or one for each.
+pub func:eval_select = EvalWords(ShaderType:ct, ShaderType:dt, EvalWords:c, EvalWords:no, EvalWords:yes) pure never fails {
+    EvalWords:out = raw eval_nothing();
+    int64:cn = raw eval_word_count(ct);
+    int64:n = raw eval_word_count(dt);
+    if ((cn < 1i64) || (n < 1i64) || (n > 16i64)) { pass out; }
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) {
+        int32:v = is ((raw spread_word(c, cn, k)) != 0i32) : (raw at_word(yes, k)) : (raw at_word(no, k));
+        if ((k >= 0i64) && (k < 16i64)) { out.w[k] = v; }
+        k = k +% 1i64;
+    }
+    out.ok = true;
+    pass out;
+};
+
+func:int_builtin = EvalWord(BuiltinFunc:bf, bool:u, int32:a, int32:b, int32:c) pure never fails {
+    bool:less = is (u) : ((raw u32_less(a, b)) != 0i32) : (a < b);
+    pick (bf) {
+        (BuiltinFunc.Abs)   { pass raw word(is (u) : a : (raw i32_abs(a))); },
+        (BuiltinFunc.Sign)  { pass raw word(is (a > 0i32) : 1i32 : (is (a < 0i32) : -1i32 : 0i32)); },
+        (BuiltinFunc.Min)   { pass raw word(is (less) : a : b); },
+        (BuiltinFunc.Max)   { pass raw word(is (less) : b : a); },
+        (BuiltinFunc.Clamp) {
+            int32:raised = is (less) : b : a;
+            bool:below = is (u) : ((raw u32_less(raised, c)) != 0i32) : (raised < c);
+            pass raw word(is (below) : raised : c);
+        },
+        (*) { pass raw no_word(); }
+    }
+};
+
+func:q16_builtin = EvalWord(BuiltinFunc:bf, int32:a, int32:b, int32:c) pure never fails {
+    pick (bf) {
+        (BuiltinFunc.Abs)         { pass raw word(raw q16_abs(a)); },
+        (BuiltinFunc.Min)         { pass raw word(raw q16_min(a, b)); },
+        (BuiltinFunc.Max)         { pass raw word(raw q16_max(a, b)); },
+        (BuiltinFunc.Clamp)       { pass raw word(raw q16_clamp(a, b, c)); },
+        (BuiltinFunc.Saturate)    { pass raw word(raw q16_saturate(a)); },
+        (BuiltinFunc.Sign)        { pass raw word(raw q16_sign(a)); },
+        (BuiltinFunc.Floor)       { pass raw word(raw q16_floor(a)); },
+        (BuiltinFunc.Ceil)        { pass raw word(raw q16_ceil(a)); },
+        (BuiltinFunc.Round)       { pass raw word(raw q16_round(a)); },
+        (BuiltinFunc.Trunc)       { pass raw word(raw q16_trunc(a)); },
+        (BuiltinFunc.Fract)       { pass raw word(raw q16_fract(a)); },
+        (BuiltinFunc.Mix)         { pass raw word(raw q16_mix(a, b, c)); },
+        (BuiltinFunc.Step)        { pass raw word(raw q16_step(a, b)); },
+        (BuiltinFunc.Smoothstep)  { pass raw word(raw q16_smoothstep(a, b, c)); },
+        (BuiltinFunc.Sqrt)        { pass raw word(raw q16_sqrt(a)); },
+        (BuiltinFunc.InverseSqrt) { pass raw word(raw q16_inv_sqrt(a)); },
+        (BuiltinFunc.Pow)         { pass raw word(raw q16_pow(a, b)); },
+        (BuiltinFunc.Exp)         { pass raw word(raw q16_exp(a)); },
+        (BuiltinFunc.Exp2)        { pass raw word(raw q16_exp2(a)); },
+        (BuiltinFunc.Log)         { pass raw word(raw q16_log(a)); },
+        (BuiltinFunc.Log2)        { pass raw word(raw q16_log2(a)); },
+        (BuiltinFunc.Sin)         { pass raw word(raw q16_sin(a)); },
+        (BuiltinFunc.Cos)         { pass raw word(raw q16_cos(a)); },
+        (BuiltinFunc.Tan)         { pass raw word(raw q16_tan(a)); },
+        (BuiltinFunc.Atan)        { pass raw word(raw q16_atan(a)); },
+        (BuiltinFunc.Atan2)       { pass raw word(raw q16_atan2(a, b)); },
+        (*)                       { pass raw no_word(); }
+    }
+};
+
+func:gpu_builtin = EvalWord(BuiltinFunc:bf, uint32:a, uint32:b, uint32:c) pure never fails {
+    pick (bf) {
+        (BuiltinFunc.Abs)   { pass raw f32_word(raw f32_abs(a)); },
+        (BuiltinFunc.Min)   { pass raw f32_word(raw f32_pick(a, b, false)); },
+        (BuiltinFunc.Max)   { pass raw f32_word(raw f32_pick(a, b, true)); },
+        (BuiltinFunc.Clamp) {
+            F32Bits:raised = raw f32_pick(a, b, true);
+            if (!raised.ok) { pass raw no_word(); }
+            pass raw f32_word(raw f32_pick(raised.bits, c, false));
+        },
+        (BuiltinFunc.Saturate) {
+            F32Bits:raised = raw f32_pick(a, 0u32, true);
+            if (!raised.ok) { pass raw no_word(); }
+            pass raw f32_word(raw f32_pick(raised.bits, 1065353216u32, false));
+        },
+        (BuiltinFunc.Sign)  { pass raw f32_word(raw f32_sign(a)); },
+        (BuiltinFunc.Floor) { pass raw f32_word(raw f32_whole(a, F32Whole.Floor)); },
+        (BuiltinFunc.Ceil)  { pass raw f32_word(raw f32_whole(a, F32Whole.Ceil)); },
+        (BuiltinFunc.Round) { pass raw f32_word(raw f32_whole(a, F32Whole.Round)); },
+        (BuiltinFunc.Trunc) { pass raw f32_word(raw f32_whole(a, F32Whole.Trunc)); },
+        (BuiltinFunc.Step) {
+            if ((!(raw f32_is_plain(a))) || (!(raw f32_is_plain(b)))) { pass raw no_word(); }
+            pass raw word(is ((raw f32_order(b, a)) < 0i32) : 0i32 : 1065353216i32);
+        },
+        (BuiltinFunc.Sqrt)  { pass raw f32_word(raw f32_sqrt(a)); },
+        (*)                 { pass raw no_word(); }
+    }
+};
+
+// A built-in on up to three arguments, of which the later ones may be one scalar for all components.
+pub func:eval_builtin = EvalWords(
+    EvalMode:mode, BuiltinFunc:bf, ShaderType:at, ShaderType:bt, ShaderType:ct, EvalWords:a, EvalWords:b, EvalWords:c
+) pure never fails {
+    EvalWords:out = raw eval_nothing();
+    int64:n = raw eval_word_count(at);
+    if ((n < 1i64) || (n > 4i64)) { pass out; }
+
+    if ((bf == BuiltinFunc.All) || (bf == BuiltinFunc.Any)) {
+        int32:acc = raw at_word(a, 0i64);
+        int64:k = 1i64;
+        while (k < n) decreases (n - k) {
+            int32:x = raw at_word(a, k);
+            acc = is (bf == BuiltinFunc.All) : (acc & x) : (acc | x);
+            k = k +% 1i64;
+        }
+        out.w[0i64] = acc;
+        out.ok = true;
+        pass out;
+    }
+
+    bool:f = (at.scalar == ScalarKind.F32);
+    if (f && (mode == EvalMode.Integers)) { pass out; }
+    if ((bf == BuiltinFunc.Dot) || (bf == BuiltinFunc.Length) || (bf == BuiltinFunc.Distance) || (bf == BuiltinFunc.Normalize)) {
+        if (mode != EvalMode.Cpu) { pass out; }
+        int32[4]:d = [0i32, 0i32, 0i32, 0i32];
+        int64:k = 0i64;
+        while ((k < n) && (k < 4i64)) decreases (4i64 - k) {
+            d[k] = is (bf == BuiltinFunc.Distance) : (raw q16_sub(raw at_word(a, k), raw at_word(b, k))) : (raw at_word(a, k));
+            k = k +% 1i64;
+        }
+        if (bf == BuiltinFunc.Dot) {
+            if (n < 2i64) { pass out; }
+            out.w[0i64] = raw q16_dot(n, a, 0i64, 1i64, b, 0i64, 1i64);
+        } else if (bf == BuiltinFunc.Normalize) {
+            Q16Vec4:u = raw q16_normalize4(d[0i64], d[1i64], d[2i64], d[3i64]);
+            out.w[0i64] = u.x;
+            out.w[1i64] = is (n > 1i64) : u.y : 0i32;
+            out.w[2i64] = is (n > 2i64) : u.z : 0i32;
+            out.w[3i64] = is (n > 3i64) : u.w : 0i32;
+        } else {
+            if (n == 1i64)      { out.w[0i64] = raw q16_abs(d[0i64]); }
+            else if (n == 2i64) { out.w[0i64] = raw q16_length2(d[0i64], d[1i64]); }
+            else if (n == 3i64) { out.w[0i64] = raw q16_length3(d[0i64], d[1i64], d[2i64]); }
+            else                { out.w[0i64] = raw q16_length4(d[0i64], d[1i64], d[2i64], d[3i64]); }
+        }
+        out.ok = true;
+        pass out;
+    }
+
+    int64:bn = raw eval_word_count(bt);
+    int64:cn = raw eval_word_count(ct);
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) {
+        int32:x = raw at_word(a, k);
+        int32:y = raw spread_word(b, bn, k);
+        int32:z = raw spread_word(c, cn, k);
+        EvalWord:v = raw no_word();
+        if (!f)                        { v = raw int_builtin(bf, at.scalar == ScalarKind.U32, x, y, z); }
+        else if (mode == EvalMode.Cpu) { v = raw q16_builtin(bf, x, y, z); }
+        else                           { v = raw gpu_builtin(bf, x =>! uint32, y =>! uint32, z =>! uint32); }
+        if (!v.ok) { pass raw eval_nothing(); }
+        if ((k >= 0i64) && (k < 16i64)) { out.w[k] = v.v; }
+        k = k +% 1i64;
+    }
+    out.ok = true;
+    pass out;
+};

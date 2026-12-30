@@ -1,0 +1,210 @@
+// WP-SHD-24: IEEE 754 binary32 arithmetic on bit patterns, for folding constants the way a GPU computes them. Only
+// what IEEE 754 defines to the last bit is here: `+ - * /` and `sqrt` rounded to nearest (ties to even), conversions,
+// comparisons, and the operations that are exact.
+//
+// `ok` is false where a host must not decide: a NaN or an infinity, going in or coming out, and a subnormal number,
+// which a GPU may replace by zero.
+//
+// Zero C/C++ dependencies, zero floating-point ops, zero recursion, zero wildx.
+mod:f32_exact;
+
+#[derive(Copy)]
+pub struct:F32Bits = {
+    bool:ok;
+    uint32:bits;
+};
+
+fixed uint32:SIGN_BIT = 2147483648u32;
+fixed uint32:ONE_BITS = 1065353216u32;
+
+func:exactly = F32Bits(uint32:bits) pure never fails {
+    pass F32Bits{ ok: true, bits: bits };
+};
+
+func:not_known = F32Bits() pure never fails {
+    pass F32Bits{ ok: false, bits: 0u32 };
+};
+
+// Zero or a normal number: what can be computed with.
+pub func:f32_is_plain = bool(uint32:bits) pure never fails {
+    uint32:e = (bits >> 23u32) & 255u32;
+    if (e == 255u32) { pass false; }
+    pass ((e != 0u32) || ((bits & 8388607u32) == 0u32));
+};
+
+func:is_zero = bool(uint32:bits) pure never fails {
+    pass ((bits & 2147483647u32) == 0u32);
+};
+
+// Mantissa with its leading 1, and the exponent of its last bit: the magnitude is `mant * 2^exp`.
+func:mantissa = int64(uint32:bits) pure never fails {
+    pass (((bits & 8388607u32) | 8388608u32) => int64);
+};
+
+func:exponent = int64(uint32:bits) pure never fails {
+    pass ((((bits >> 23u32) & 255u32) => int64) -% 150i64);
+};
+
+// Rounds `m * 2^e`, and a little more than that if `sticky`, for `0 < m < 2^62`.
+func:rounded = F32Bits(uint32:sign, int64:m_in, int64:e_in, bool:sticky) pure never fails {
+    int64:m = m_in;
+    int64:e = e_in;
+    if (m <= 0i64) { pass raw not_known(); }
+    // To 26 bits or more, so that the last two and `sticky` decide the rounding ...
+    int64:left = 40i64;
+    while ((m < 33554432i64) && (left > 0i64)) decreases left {
+        left = left -% 1i64;
+        m = m *% 2i64;
+        e = e -% 1i64;
+    }
+    // ... and then to 24, with what is cut off as `lost` and `half`.
+    int64:half = 0i64;
+    bool:rest = sticky;
+    left = 40i64;
+    while ((m >= 16777216i64) && (left > 0i64)) decreases left {
+        left = left -% 1i64;
+        if (half != 0i64) { rest = true; }
+        half = m & 1i64;
+        m = m >> 1i64;
+        e = e +% 1i64;
+    }
+    if ((half != 0i64) && (rest || ((m & 1i64) != 0i64))) { m = m +% 1i64; }
+    if (m == 16777216i64) { m = 8388608i64; e = e +% 1i64; }
+    int64:biased = e +% 150i64;
+    if ((biased < 1i64) || (biased > 254i64) || (m < 8388608i64) || (m > 16777215i64)) { pass raw not_known(); }
+    pass raw exactly(sign | ((biased =>! uint32) << 23u32) | ((m =>! uint32) & 8388607u32));
+};
+
+pub func:f32_neg = F32Bits(uint32:a) pure never fails {
+    if (!(raw f32_is_plain(a))) { pass raw not_known(); }
+    pass raw exactly(a ^ SIGN_BIT);
+};
+
+pub func:f32_abs = F32Bits(uint32:a) pure never fails {
+    if (!(raw f32_is_plain(a))) { pass raw not_known(); }
+    pass raw exactly(a & 2147483647u32);
+};
+
+// -1, 0 or 1 as `a` is below, equal to or above `b`; both plain.
+pub func:f32_order = int32(uint32:a, uint32:b) pure never fails {
+    if ((raw is_zero(a)) && (raw is_zero(b))) { pass 0i32; }
+    int64:x = (a & 2147483647u32) => int64;
+    int64:y = (b & 2147483647u32) => int64;
+    if ((a & SIGN_BIT) != 0u32) { x = 0i64 -% x; }
+    if ((b & SIGN_BIT) != 0u32) { y = 0i64 -% y; }
+    if (x < y) { pass -1i32; }
+    pass is (x > y) : 1i32 : 0i32;
+};
+
+pub func:f32_add = F32Bits(uint32:a, uint32:b) pure never fails {
+    if ((!(raw f32_is_plain(a))) || (!(raw f32_is_plain(b)))) { pass raw not_known(); }
+    if ((raw is_zero(a)) && (raw is_zero(b))) { pass raw exactly(a & b); }      // -0 only from two of them
+    if (raw is_zero(a)) { pass raw exactly(b); }
+    if (raw is_zero(b)) { pass raw exactly(a); }
+    uint32:big = a;
+    uint32:small = b;
+    if ((b & 2147483647u32) > (a & 2147483647u32)) { big = b; small = a; }
+    int64:gap = (raw exponent(big)) -% (raw exponent(small));
+    // The larger one moved up by 36 bits holds every bit of the smaller one, unless that is far below the last bit
+    // that counts, where only its presence matters.
+    int64:m = (raw mantissa(big)) *% 68719476736i64;
+    int64:e = (raw exponent(big)) -% 36i64;
+    bool:same = ((big & SIGN_BIT) == (small & SIGN_BIT));
+    if ((gap < 0i64) || (gap > 36i64)) {
+        if (!same) { m = m -% 1i64; }
+        pass raw rounded(big & SIGN_BIT, m, e, true);
+    }
+    int64:s = (raw mantissa(small)) << (36i64 -% gap);
+    m = is (same) : (m +% s) : (m -% s);
+    if (m == 0i64) { pass raw exactly(0u32); }
+    pass raw rounded(big & SIGN_BIT, m, e, false);
+};
+
+pub func:f32_sub = F32Bits(uint32:a, uint32:b) pure never fails {
+    pass raw f32_add(a, b ^ SIGN_BIT);
+};
+
+pub func:f32_mul = F32Bits(uint32:a, uint32:b) pure never fails {
+    if ((!(raw f32_is_plain(a))) || (!(raw f32_is_plain(b)))) { pass raw not_known(); }
+    uint32:sign = (a ^ b) & SIGN_BIT;
+    if ((raw is_zero(a)) || (raw is_zero(b))) { pass raw exactly(sign); }
+    pass raw rounded(sign, (raw mantissa(a)) *% (raw mantissa(b)), (raw exponent(a)) +% (raw exponent(b)), false);
+};
+
+pub func:f32_div = F32Bits(uint32:a, uint32:b) pure never fails {
+    if ((!(raw f32_is_plain(a))) || (!(raw f32_is_plain(b)))) { pass raw not_known(); }
+    if (raw is_zero(b)) { pass raw not_known(); }
+    uint32:sign = (a ^ b) & SIGN_BIT;
+    if (raw is_zero(a)) { pass raw exactly(sign); }
+    int64:n = (raw mantissa(a)) *% 274877906944i64;                              // 2^38: the quotient has 38 bits or more
+    int64:d = raw mantissa(b);
+    if (d < 1i64) { pass raw not_known(); }
+    pass raw rounded(sign, n / d, (raw exponent(a)) -% (raw exponent(b)) -% 38i64, (n % d) != 0i64);
+};
+
+pub func:f32_sqrt = F32Bits(uint32:a) pure never fails {
+    if (!(raw f32_is_plain(a))) { pass raw not_known(); }
+    if (raw is_zero(a)) { pass raw exactly(a); }
+    if ((a & SIGN_BIT) != 0u32) { pass raw not_known(); }
+    int64:m = (raw mantissa(a)) *% 137438953472i64;                              // 2^37: 61 bits, so that the root has 30
+    int64:e = (raw exponent(a)) -% 37i64;
+    if ((e & 1i64) != 0i64) { m = m >> 1i64; e = e +% 1i64; }                    // the low bits are zero
+    int64:root = 0i64;
+    int64:bit = 31i64;
+    while (bit > 0i64) decreases bit {
+        bit = bit -% 1i64;
+        int64:t = root +% (1i64 << bit);
+        if ((t *% t) <= m) { root = t; }
+    }
+    pass raw rounded(0u32, root, e >> 1i64, (root *% root) != m);
+};
+
+// Rounding to a whole number: toward zero, down, up, or to the nearest (ties to even).
+#[derive(Copy)]
+pub enum:F32Whole = { Trunc; Floor; Ceil; Round; };
+
+pub func:f32_whole = F32Bits(uint32:a, F32Whole:way) pure never fails {
+    if (!(raw f32_is_plain(a))) { pass raw not_known(); }
+    int64:e = raw exponent(a);
+    if ((raw is_zero(a)) || (e >= 0i64)) { pass raw exactly(a); }
+    uint32:sign = a & SIGN_BIT;
+    int64:m = raw mantissa(a);
+    int64:cut = 0i64 -% e;                                                       // bits below the point
+    int64:whole = 0i64;
+    int64:part = 1i64;                                                           // 0: none, 1: below, 2: at, 3: above a half
+    if (cut <= 24i64) {
+        whole = m >> cut;
+        int64:low = m -% (whole << cut);
+        int64:mid = 1i64 << (cut -% 1i64);
+        part = is (low == 0i64) : 0i64 : (is (low < mid) : 1i64 : (is (low == mid) : 2i64 : 3i64));
+    }
+    bool:up = false;
+    if (way == F32Whole.Floor) { up = (part != 0i64) && (sign != 0u32); }
+    if (way == F32Whole.Ceil)  { up = (part != 0i64) && (sign == 0u32); }
+    if (way == F32Whole.Round) { up = (part == 3i64) || ((part == 2i64) && ((whole & 1i64) != 0i64)); }
+    if (up) { whole = whole +% 1i64; }
+    if (whole == 0i64) { pass raw exactly(sign); }
+    pass raw rounded(sign, whole, 0i64, false);
+};
+
+pub func:f32_from_int = F32Bits(int64:v) pure never fails {
+    if (v == 0i64) { pass raw exactly(0u32); }
+    if ((v > 4294967295i64) || (v < -4294967295i64)) { pass raw not_known(); }
+    if (v < 0i64) { pass raw rounded(SIGN_BIT, 0i64 -% v, 0i64, false); }
+    pass raw rounded(0u32, v, 0i64, false);
+};
+
+// The smaller or the larger of two plain numbers. Which zero comes out is left to the GPU.
+pub func:f32_pick = F32Bits(uint32:a, uint32:b, bool:larger) pure never fails {
+    if ((!(raw f32_is_plain(a))) || (!(raw f32_is_plain(b)))) { pass raw not_known(); }
+    if ((raw is_zero(a)) && (raw is_zero(b)) && (a != b)) { pass raw not_known(); }
+    int32:o = raw f32_order(a, b);
+    if (larger) { pass raw exactly(is (o >= 0i32) : a : b); }
+    pass raw exactly(is (o <= 0i32) : a : b);
+};
+
+pub func:f32_sign = F32Bits(uint32:a) pure never fails {
+    if (!(raw f32_is_plain(a))) { pass raw not_known(); }
+    if (raw is_zero(a)) { pass is (a == 0u32) : (raw exactly(a)) : (raw not_known()); }
+    pass raw exactly((a & SIGN_BIT) | ONE_BITS);
+};

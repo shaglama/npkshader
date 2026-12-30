@@ -1,0 +1,404 @@
+// WP-SHD-24 (AT-SHD-20, AT-SHD-25): replaces operations on constants by their result. eval_ops.npk computes it, in the
+// same way for every host, and says what the modes are:
+//
+//   Integers   for the module both back ends start from, before Pass S1. An index or a loop bound such as `2 * N` is
+//              then a constant to the passes.
+//   Gpu        for a copy the SPIR-V emitter gets. A transcendental function stays: no host can say what a GPU gives.
+//   Cpu        for the module the CPU kernel is written from and the interpreter runs, after all passes. A folded value
+//              is the one the kernel would have computed. Such a constant is marked `IR_FLAG_Q16_CONST`, and the
+//              SPIR-V emitter refuses it.
+//
+// Only values change. Instructions whose result is no longer read stay for WP-SHD-25 to remove; both back ends skip
+// them. Branches on a constant stay as well.
+//
+// Zero C/C++ dependencies, zero floating-point ops, zero recursion, zero wildx.
+mod:const_fold_q16;
+
+pub use "./eval_ops.npk".*;
+use "../rt/q16_rt.npk".{q16_from_f32_bits_clamped};
+use "../contracts/word_layout.npk".{type_word_counts, member_word};
+
+#[derive(Copy)]
+pub struct:FoldReport = {
+    int32:folded;           // instructions that became constants
+    int32:indices;          // indices that became constants
+};
+
+fixed int64:MAX_WORDS = 64i64;      // of a value the folder keeps track of: larger constant arrays are read as they are
+
+// Known values: `at[inst]` is where the words of an instruction start in `words`, or NOT_KNOWN.
+struct:Folder = {
+    EvalMode:mode;
+    List<int32>:at;
+    List<int32>:words;
+    List<int64>:sizes;      // per type
+    bool:changed;
+    FoldReport:rep;
+};
+
+fixed int32:NOT_KNOWN = -1i32;
+fixed int64:MAX_ROUNDS = 16i64;
+
+func:is_known = bool(Folder->:fo, IrInstId:x) never fails {
+    pass ((x.id >= 0i32) && ((x.id => int64) < fo.at.count) && (fo.at[x.id => int64] >= 0i32));
+};
+
+func:words_of_type = int64(Folder->:fo, ShaderTypeId:ty) never fails {
+    pass fo.sizes[ty.id => int64];
+};
+
+func:learn = NIL(Folder->:fo, int64:inst, fixed int32[]:value) never fails {
+    int32:start = fo.words.count =>! int32;
+    int64:i = 0i64;
+    while (i < value.len) decreases (value.len - i) {
+        drop list_push(@fo.words, value[i]);
+        i = i +% 1i64;
+    }
+    fo.at[inst] = start;
+    fo.changed = true;
+    pass NIL;
+};
+
+func:learn_one = NIL(Folder->:fo, int64:inst, int32:v) never fails {
+    int32[1]:w = [v];
+    drop learn(fo, inst, w[0i64...1i64]);
+    pass NIL;
+};
+
+// The words of a known value of at most 16.
+func:known_words = EvalWords(Folder->:fo, IrInstId:x, int64:n) never fails {
+    EvalWords:out = raw eval_nothing();
+    int64:start = fo.at[x.id => int64] => int64;
+    int64:k = 0i64;
+    while ((k < n) && (k < 16i64)) decreases (16i64 - k) {
+        out.w[k] = fo.words[start +% k];
+        k = k +% 1i64;
+    }
+    out.ok = true;
+    pass out;
+};
+
+// `n` words of a known value from word `from` on.
+func:learn_part = NIL(Folder->:fo, int64:inst, IrInstId:whole, int64:from, int64:n) never fails {
+    int64:start = (fo.at[whole.id => int64] => int64) +% from;
+    int32:made = fo.words.count =>! int32;
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) {
+        int32:v = fo.words[start +% k];
+        drop list_push(@fo.words, v);
+        k = k +% 1i64;
+    }
+    fo.at[inst] = made;
+    fo.changed = true;
+    pass NIL;
+};
+
+// The values the arguments of a constructor put one after the other; one scalar fills a vector.
+func:learn_construct = NIL(Folder->:fo, NpkShaderIR->:ir, int64:inst, IrInst:ins, int64:n) never fails {
+    int64:es = ins.extra_start => int64;
+    int64:ec = ins.extra_count => int64;
+    int64:k = 0i64;
+    while (k < ec) decreases (ec - k) {
+        if (!(raw is_known(fo, ir.arg_vals[es +% k]))) { pass NIL; }
+        k = k +% 1i64;
+    }
+    int32:made = fo.words.count =>! int32;
+    int64:done = 0i64;
+    k = 0i64;
+    while (k < ec) decreases (ec - k) {
+        IrInstId:x = ir.arg_vals[es +% k];
+        int64:start = fo.at[x.id => int64] => int64;
+        int64:m = raw words_of_type(fo, ir.insts[x.id => int64].ty);
+        int64:j = 0i64;
+        while (j < m) decreases (m - j) {
+            int32:v = fo.words[start +% j];
+            drop list_push(@fo.words, v);
+            j = j +% 1i64;
+        }
+        done = done +% m;
+        k = k +% 1i64;
+    }
+    while (done < n) decreases (n - done) {
+        int32:v = fo.words[made => int64];
+        drop list_push(@fo.words, v);
+        done = done +% 1i64;
+    }
+    fo.at[inst] = made;
+    fo.changed = true;
+    pass NIL;
+};
+
+// Finds the value of an instruction from those of its operands, if they are known.
+func:evaluate = NIL(Folder->:fo, NpkShaderIR->:ir, int64:inst) never fails {
+    IrInst:ins = ir.insts[inst];
+    int64:n = raw words_of_type(fo, ins.ty);
+    if ((n < 1i64) || (n > MAX_WORDS)) { pass NIL; }
+    ShaderType:dt = ir.types.types[ins.ty.id => int64];
+    bool:cpu = (fo.mode == EvalMode.Cpu);
+
+    pick (ins.op) {
+        (IrOp.ConstBool) { drop learn_one(fo, inst, 0i32 -% ins.imm_i32); pass NIL; },
+        (IrOp.ConstI32)  { drop learn_one(fo, inst, ins.imm_i32); pass NIL; },
+        (IrOp.ConstU32)  { drop learn_one(fo, inst, ins.imm_u32 =>! int32); pass NIL; },
+        (IrOp.ConstF32)  {
+            bool:is_q16 = ((ins.flags & IR_FLAG_Q16_CONST) != 0u32);
+            if (cpu)                                         { drop learn_one(fo, inst, is (is_q16) : ins.imm_i32 : (raw q16_from_f32_bits_clamped(ins.imm_u32 =>! int32))); }
+            else if ((fo.mode == EvalMode.Gpu) && (!is_q16)) { drop learn_one(fo, inst, ins.imm_u32 =>! int32); }
+            pass NIL;
+        },
+        (IrOp.ConstZero) {
+            List<int32>:zeros = raw list_init::<int32>(n);
+            while (zeros.count < n) decreases (n - zeros.count) { drop list_push(@zeros, 0i32); }
+            drop learn(fo, inst, zeros[0i64...n]);
+            pass NIL;
+        },
+        (IrOp.Construct) { drop learn_construct(fo, ir, inst, ins, n); pass NIL; },
+        (*) { }
+    }
+
+    if (!(raw is_known(fo, ins.op0)) && (ins.op != IrOp.BuiltinCall)) { pass NIL; }
+    EvalWords:v = raw eval_nothing();
+    ShaderType:none = ir.types.types[TY_VOID.id => int64];
+
+    pick (ins.op) {
+        (IrOp.FieldExtract) {
+            ShaderType:st = ir.types.types[ir.insts[ins.op0.id => int64].ty.id => int64];
+            drop learn_part(fo, inst, ins.op0, raw member_word(ir, @fo.sizes, st, ins.imm_i32 => int64), n);
+            pass NIL;
+        },
+        (IrOp.ElemExtractConst) { drop learn_part(fo, inst, ins.op0, (ins.imm_i32 => int64) *% n, n); pass NIL; },
+        (IrOp.ElemExtract) {
+            if (!(raw is_known(fo, ins.op1))) { pass NIL; }
+            int64:i = (raw known_words(fo, ins.op1, 1i64)).w[0i64] => int64;
+            int64:whole = raw words_of_type(fo, ir.insts[ins.op0.id => int64].ty);
+            // An index out of range is for Pass S1.
+            if ((i >= 0i64) && (((i +% 1i64) *% n) <= whole)) { drop learn_part(fo, inst, ins.op0, i *% n, n); }
+            pass NIL;
+        },
+        (IrOp.Swizzle) {
+            EvalWords:a = raw known_words(fo, ins.op0, raw words_of_type(fo, ir.insts[ins.op0.id => int64].ty));
+            int64:k = 0i64;
+            while ((k < n) && (k < 4i64)) decreases (4i64 - k) {
+                v.w[k] = a.w[((ins.imm_u32 >> ((k *% 2i64) =>! uint32)) & 3u32) => int64];
+                k = k +% 1i64;
+            }
+            v.ok = true;
+        },
+        (IrOp.VectorInsert) {
+            if (!(raw is_known(fo, ins.op1))) { pass NIL; }
+            v = raw known_words(fo, ins.op0, n);
+            int64:lane = ins.imm_i32 => int64;
+            if ((lane >= 0i64) && (lane < 16i64)) { v.w[lane] = (raw known_words(fo, ins.op1, 1i64)).w[0i64]; }
+        },
+        (IrOp.Unary) { v = raw eval_unary(fo.mode, ins.unary_op, dt, raw known_words(fo, ins.op0, n)); },
+        (IrOp.Cast) {
+            ShaderType:st = ir.types.types[ir.insts[ins.op0.id => int64].ty.id => int64];
+            v = raw eval_cast(fo.mode, st, dt, raw known_words(fo, ins.op0, n));
+        },
+        (IrOp.Binary) {
+            if (!(raw is_known(fo, ins.op1))) { pass NIL; }
+            ShaderTypeId:lt = ir.insts[ins.op0.id => int64].ty;
+            ShaderTypeId:rt = ir.insts[ins.op1.id => int64].ty;
+            v = raw eval_binary(
+                fo.mode, ins.binary_op, ir.types.types[lt.id => int64], ir.types.types[rt.id => int64], dt,
+                raw known_words(fo, ins.op0, raw words_of_type(fo, lt)), raw known_words(fo, ins.op1, raw words_of_type(fo, rt))
+            );
+        },
+        (IrOp.Select) {
+            // Of the two values only the chosen one has to be known, when one condition chooses for all components.
+            ShaderTypeId:ct = ir.insts[ins.op0.id => int64].ty;
+            int64:cn = raw words_of_type(fo, ct);
+            EvalWords:c = raw known_words(fo, ins.op0, cn);
+            if (cn == 1i64) {
+                IrInstId:chosen = is (c.w[0i64] != 0i32) : ins.op2 : ins.op1;
+                if (raw is_known(fo, chosen)) { drop learn_part(fo, inst, chosen, 0i64, n); }
+                pass NIL;
+            }
+            if ((!(raw is_known(fo, ins.op1))) || (!(raw is_known(fo, ins.op2)))) { pass NIL; }
+            v = raw eval_select(ir.types.types[ct.id => int64], dt, c, raw known_words(fo, ins.op1, n), raw known_words(fo, ins.op2, n));
+        },
+        (IrOp.BuiltinCall) {
+            int64:es = ins.extra_start => int64;
+            int64:ec = ins.extra_count => int64;
+            if ((ec < 1i64) || (ec > 3i64)) { pass NIL; }
+            EvalWords[3]:args = [v, v, v];
+            ShaderType[3]:types = [none, none, none];
+            int64:k = 0i64;
+            while (k < ec) decreases (ec - k) {
+                IrInstId:x = ir.arg_vals[es +% k];
+                if (!(raw is_known(fo, x))) { pass NIL; }
+                ShaderTypeId:at = ir.insts[x.id => int64].ty;
+                int64:an = raw words_of_type(fo, at);
+                if (an > 16i64) { pass NIL; }
+                args[k] = raw known_words(fo, x, an);
+                types[k] = ir.types.types[at.id => int64];
+                k = k +% 1i64;
+            }
+            v = raw eval_builtin(fo.mode, ins.builtin_fn, types[0i64], types[1i64], types[2i64], args[0i64], args[1i64], args[2i64]);
+        },
+        (*) { }
+    }
+    if (v.ok && (n <= 16i64)) { drop learn(fo, inst, v.w[0i64...n]); }
+    pass NIL;
+};
+
+func:constant = IrInst(EvalMode:mode, ScalarKind:sk, int32:v, SourceSpan:span) never fails {
+    IrInst:c = raw ir_blank_inst(IrOp.ConstI32, raw type_scalar_id(sk), span);
+    pick (sk) {
+        (ScalarKind.Bool) { c.op = IrOp.ConstBool; c.imm_i32 = v & 1i32; },
+        (ScalarKind.I32)  { c.imm_i32 = v; },
+        (ScalarKind.U32)  { c.op = IrOp.ConstU32; c.imm_u32 = v =>! uint32; },
+        (ScalarKind.F32) {
+            c.op = IrOp.ConstF32;
+            if (mode == EvalMode.Cpu) { c.imm_i32 = v; c.flags = IR_FLAG_Q16_CONST; } else { c.imm_u32 = v =>! uint32; }
+        }
+    }
+    pass c;
+};
+
+// Puts `c` in the place of instruction `inst`, which keeps its number.
+func:replace = NIL(NpkShaderIR->:ir, int64:inst, IrInst:c) never fails {
+    IrInst:node = c;
+    IrInst:was = ir.insts[inst];
+    node.parent_block = was.parent_block;
+    node.prev_inst = was.prev_inst;
+    node.next_inst = was.next_inst;
+    ir.insts[inst] = node;
+    pass NIL;
+};
+
+// Writes a known scalar or vector as constants. Values of other types stay as they are: what is taken out of them is
+// known all the same.
+func:rewrite = NIL(Folder->:fo, NpkShaderIR->:ir, int64:inst, ShaderLimits:lim) {
+    IrInst:ins = ir.insts[inst];
+    if ((ins.op == IrOp.ConstBool) || (ins.op == IrOp.ConstI32) || (ins.op == IrOp.ConstU32) || (ins.op == IrOp.ConstF32)
+        || (ins.op == IrOp.ConstZero) || (ins.op == IrOp.Construct)) {
+        pass NIL;
+    }
+    ShaderType:t = ir.types.types[ins.ty.id => int64];
+    int64:n = raw words_of_type(fo, ins.ty);
+    if (((t.kind != ShaderTypeKind.Scalar) && (t.kind != ShaderTypeKind.Vector)) || (n < 1i64) || (n > 4i64)) { pass NIL; }
+    if ((ir.insts.count +% n) > lim.max_ir_nodes) { pass NIL; }
+    EvalWords:v = raw known_words(fo, IrInstId{ id: inst =>! int32 }, n);
+    fo.rep.folded = fo.rep.folded +% 1i32;
+    if (t.kind == ShaderTypeKind.Scalar) {
+        drop replace(ir, inst, raw constant(fo.mode, t.scalar, v.w[0i64], ins.span));
+        pass NIL;
+    }
+    bool:zero = true;
+    bool:splat = true;
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) {
+        if (v.w[k] != 0i32) { zero = false; }
+        if (v.w[k] != v.w[0i64]) { splat = false; }
+        k = k +% 1i64;
+    }
+    if (zero) {
+        drop replace(ir, inst, raw ir_blank_inst(IrOp.ConstZero, ins.ty, ins.span));
+        pass NIL;
+    }
+    int64:parts = is (splat) : 1i64 : n;
+    IrInstId[4]:args = [NO_IR_INST, NO_IR_INST, NO_IR_INST, NO_IR_INST];
+    k = 0i64;
+    while (k < parts) decreases (parts - k) {
+        args[k] = relay ir_inst_insert_before(ir, IrInstId{ id: inst =>! int32 }, raw constant(fo.mode, t.scalar, v.w[k], ins.span), lim);
+        drop list_push(@fo.at, NOT_KNOWN);
+        drop learn_one(fo, args[k].id => int64, v.w[k]);
+        k = k +% 1i64;
+    }
+    IrInst:c = raw ir_blank_inst(IrOp.Construct, ins.ty, ins.span);
+    c.extra_start = relay ir_append_args(ir, args[0i64...parts], lim);
+    c.extra_count = parts =>! int32;
+    drop replace(ir, inst, c);
+    pass NIL;
+};
+
+// An index of an access chain or of a value that turned out to be a constant in range becomes one.
+func:fold_indices = NIL(Folder->:fo, NpkShaderIR->:ir, int64:inst) {
+    IrInst:ins = ir.insts[inst];
+    if ((ins.op == IrOp.ElemExtract) && (raw is_known(fo, ins.op1))) {
+        int32:i = (raw known_words(fo, ins.op1, 1i64)).w[0i64];
+        ShaderType:bt = ir.types.types[ir.insts[ins.op0.id => int64].ty.id => int64];
+        int32:len = is (bt.kind == ShaderTypeKind.Vector) : bt.lanes : (is (bt.kind == ShaderTypeKind.Matrix) : bt.cols : bt.arr_len);
+        if ((i >= 0i32) && (i < len)) {
+            IrInst:c = raw ir_blank_inst(IrOp.ElemExtractConst, ins.ty, ins.span);
+            c.op0 = ins.op0;
+            c.imm_i32 = i;
+            drop replace(ir, inst, c);
+            fo.rep.indices = fo.rep.indices +% 1i32;
+            fo.changed = true;
+        }
+        pass NIL;
+    }
+
+    ShaderTypeId:cur = NO_TYPE;
+    if (ins.op == IrOp.LocalElemStore) { cur = ir.locals[ins.imm_i32 => int64].ty; }
+    else if ((ins.op == IrOp.GlobalElemLoad) || (ins.op == IrOp.GlobalElemStore) || (ins.op == IrOp.AtomicOp)) { cur = ir.globals[ins.imm_i32 => int64].ty; }
+    else { pass NIL; }
+    int64:n = ins.extra_count => int64;
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) {
+        int64:at = (ins.extra_start => int64) +% k;
+        IrIndexStep:st = ir.index_steps[at];
+        ShaderType:t = ir.types.types[cur.id => int64];
+        if ((!st.is_const) && (raw is_known(fo, st.dyn_idx))) {
+            int32:i = (raw known_words(fo, st.dyn_idx, 1i64)).w[0i64];
+            int32:len = 0i32;                      // of a runtime array: not known here
+            if (t.kind == ShaderTypeKind.Vector)     { len = t.lanes; }
+            if (t.kind == ShaderTypeKind.Matrix)     { len = t.cols; }
+            if (t.kind == ShaderTypeKind.FixedArray) { len = t.arr_len; }
+            if ((i >= 0i32) && (i < len)) {
+                ir.index_steps[at] = IrIndexStep{ is_const: true, const_idx: i, dyn_idx: NO_IR_INST };
+                fo.rep.indices = fo.rep.indices +% 1i32;
+            }
+        }
+        if (t.kind == ShaderTypeKind.Struct) {
+            cur = ir.types.fields[(ir.types.structs[t.struct_idx => int64].field_start => int64) +% (st.const_idx => int64)].ty;
+        }
+        else if (t.kind == ShaderTypeKind.Matrix) { cur = relay type_vec_id(ScalarKind.F32, t.lanes); }
+        else if (t.kind == ShaderTypeKind.Vector) { cur = raw type_scalar_id(t.scalar); }
+        else { cur = t.elem_type; }
+        k = k +% 1i64;
+    }
+    pass NIL;
+};
+
+// Folds what it can in every function. The module must have passed `verify_ir_module`, and does so afterwards.
+pub func:fold_constants = FoldReport(NpkShaderIR->:ir, EvalMode:mode, ShaderLimits:lim) {
+    if (!(raw shader_limits_valid(lim))) { fail EShdLimit; }
+    Folder:fo = Folder{
+        mode: mode,
+        at: raw list_init::<int32>(is (ir.insts.count > 0i64) : ir.insts.count : 1i64),
+        words: raw list_init::<int32>(256i64),
+        sizes: raw type_word_counts(ir, MAX_WORDS),
+        changed: true,
+        rep: FoldReport{ folded: 0i32, indices: 0i32 }
+    };
+    while (fo.at.count < ir.insts.count) decreases (ir.insts.count - fo.at.count) { drop list_push(@fo.at, NOT_KNOWN); }
+
+    // Inside a block, operands come before their use, and blocks mostly come before those they dominate: the first
+    // round finds nearly everything, and the one after it nothing.
+    int64:rounds = MAX_ROUNDS;
+    while ((rounds > 0i64) && fo.changed) decreases rounds {
+        rounds = rounds -% 1i64;
+        fo.changed = false;
+        int64:nb = ir.blocks.count;
+        int64:b = 0i64;
+        while (b < nb) decreases (nb - b) {
+            IrInstId:cur = ir.blocks[b].inst_head;
+            int64:left = lim.max_ir_nodes +% 1i64;
+            while ((cur.id >= 0i32) && (left > 0i64)) decreases left {
+                left = left -% 1i64;
+                int64:i = cur.id => int64;
+                if (fo.at[i] < 0i32) {
+                    drop evaluate(@fo, ir, i);
+                    if (fo.at[i] >= 0i32) { relay rewrite(@fo, ir, i, lim); }
+                    else { relay fold_indices(@fo, ir, i); }
+                }
+                cur = ir.insts[i].next_inst;
+            }
+            b = b +% 1i64;
+        }
+    }
+    pass fo.rep;
+};

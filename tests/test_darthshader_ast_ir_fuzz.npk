@@ -18,6 +18,7 @@
 //   - A program is compiled, or refused with a diagnostic (hostile IR: with any error).
 //   - The IR passes `verify_ir_module` after every pass.
 //   - What was accepted is emitted, in both block layouts, and the emitter's own check of the module holds.
+//   - Constants are folded before the passes, and once more for each back end, and the IR still passes the verifier.
 //   - Every fourth module is also emitted with debug information and disassembled.
 // REPORT gets a line of counts, or the seed, the kind and what went wrong. Every EVERY-th compiled module is written
 // to SPV_PREFIX<seed>.<kind>.spv, for spirv-val.
@@ -31,6 +32,7 @@ use "../src/sema_safety/typechecker.npk".*;
 use "../src/sema_safety/uniformity_loops.npk".*;
 use "../src/sema_safety/bounds_arith_sanitize.npk".*;
 use "../src/sema_safety/layout_solver.npk".*;
+use "../src/sema_safety/const_fold_q16.npk".*;
 use "../src/backends/emit_spirv_1_6.npk".*;
 use "../src/backends/emit_npk_reflection.npk".*;
 use "../src/backends/emit_cpu_simd_fb.npk".*;
@@ -70,9 +72,18 @@ func:is_gui = bool(NpkShaderIR->:ir) never fails {
     pass (ir.entries.count > 0i64);
 };
 
+// The folder never fails, whatever it is given that passed the verifier, and the verifier passes its result.
+func:folding_breaks = bool(NpkShaderIR->:ir, EvalMode:mode, ShaderLimits:lim) never fails {
+    Result<FoldReport>:f = fold_constants(ir, mode, lim);
+    if (f.is_error) { pass true; }
+    Result<NIL>:v = verify_ir_module(ir, lim);
+    pass v.is_error;
+};
+
 // Everything after the typechecker. With `hostile`, the IR need not make sense: an error needs no diagnostic.
 func:finish = Outcome(NpkShaderIR->:ir, bool:hostile, DiagList->:dl) never fails {
     ShaderLimits:lim = SHADER_DEFAULT_LIMITS;
+    if (raw folding_breaks(ir, EvalMode.Integers, lim)) { pass raw gave(33i32); }
     Result<PassS2S3Report>:p23 = verify_uniformity_and_loops(ir, lim, dl);
     if (p23.is_error) { pass is (hostile) : (raw gave(REFUSED)) : (raw refused_or(20i32, dl)); }
     Result<NIL>:v1 = verify_ir_module(ir, lim);
@@ -85,7 +96,9 @@ func:finish = Outcome(NpkShaderIR->:ir, bool:hostile, DiagList->:dl) never fails
     Result<ModuleLayoutPlan>:scalar = solve_module_layouts(ir, BundleLayout.Scalar, lim, dl);
     if (scalar.is_error) { pass is (hostile) : (raw gave(REFUSED)) : (raw refused_or(24i32, dl)); }
     ModuleLayoutPlan:plan = move(scalar.value);
-    Result<List<uint32>>:spv = emit_spirv_1_6_words(ir, @plan, lim, dl);
+    NpkShaderIR:gpu = raw ir_copy(ir);
+    if (raw folding_breaks(@gpu, EvalMode.Gpu, lim)) { pass raw gave(34i32); }
+    Result<List<uint32>>:spv = emit_spirv_1_6_words(@gpu, @plan, lim, dl);
     if (spv.is_error) { pass is (hostile) : (raw gave(REFUSED)) : (raw refused_or(25i32, dl)); }
     List<uint32>:words = move(spv.value);
     if ((words.count % 4i64) == 0i64) {
@@ -115,6 +128,9 @@ func:finish = Outcome(NpkShaderIR->:ir, bool:hostile, DiagList->:dl) never fails
         DiagList:warnings = raw diag_list_new(64i64);
         Result<CpuRangeReport>:rep = check_cpu_range(ir, false, @warnings);
         if (rep.is_error && (!hostile)) { pass raw gave(30i32); }
+        if (raw folding_breaks(ir, EvalMode.Cpu, lim)) { pass raw gave(35i32); }
+        Result<string>:folded = emit_nitpick_cpu_simd_tile_npk(ir, "m_cpu_fb", "./q16_rt.npk", "./m_refl.npk", lim, dl);
+        if (folded.is_error && (!hostile)) { pass raw refused_or(36i32, dl); }
     }
     pass Outcome{ code: COMPILED, words: move(words), why: "", line: 0i32 };
 };

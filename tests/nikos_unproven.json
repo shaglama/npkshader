@@ -28,5 +28,11 @@
       "interval"
     ],
     "unproven": {}
+  },
+  "wp24_const_fold": {
+    "domains": [
+      "interval"
+    ],
+    "unproven": {}
   }
 }

@@ -30,7 +30,7 @@ mod:emit_cpu_simd_fb;
 pub use "../contracts/ast_types.npk".*;
 pub use "../contracts/shader_ir.npk".*;
 use "./block_order.npk".*;
-use "./word_layout.npk".*;
+use "../contracts/word_layout.npk".*;
 use "./text_out.npk".*;
 use "./emit_npk_reflection.npk".{pascal_name, host_member_name, is_module_name, is_import_path};
 use "../rt/q16_rt.npk".{q16_from_f32_bits_clamped};
@@ -1237,7 +1237,9 @@ func:write_inst = NIL(KernelWriter->:w, NpkShaderIR->:ir, IrInstId:x, int32:m, D
         (IrOp.ConstBool) { v = raw one_const(w, 0i32 -% ins.imm_i32); },
         (IrOp.ConstI32)  { v = raw one_const(w, ins.imm_i32); },
         (IrOp.ConstU32)  { v = raw one_const(w, ins.imm_u32 =>! int32); },
-        (IrOp.ConstF32)  { v = raw one_const(w, raw q16_from_f32_bits_clamped(ins.imm_u32 =>! int32)); },
+        (IrOp.ConstF32)  {
+            v = raw one_const(w, is ((ins.flags & IR_FLAG_Q16_CONST) != 0u32) : ins.imm_i32 : (raw q16_from_f32_bits_clamped(ins.imm_u32 =>! int32)));
+        },
         (IrOp.ConstZero) {
             int64:n = raw words_of(w, ins.ty);
             if (raw is_big(ir, ins.ty)) {

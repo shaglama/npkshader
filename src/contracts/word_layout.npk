@@ -1,12 +1,12 @@
-// Shared by the CPU side (WP-SHD-15, WP-SHD-34): a value as consecutive 32-bit words. Scalars are one word, a
-// vector its components, a matrix its columns, an array its elements, a struct its members in declaration
-// order, all without padding. `<Name>ParamsQ16` (PORT-SHD-09) has the same order.
+// Shared by the constant folder and the CPU side (WP-SHD-15, WP-SHD-24, WP-SHD-34): a value as consecutive 32-bit
+// words. Scalars are one word, a vector its components, a matrix its columns, an array its elements, a struct its
+// members in declaration order, all without padding. `<Name>ParamsQ16` (PORT-SHD-09) has the same order.
 //
 // Zero C/C++ dependencies, zero floating-point ops, zero recursion, zero wildx.
 mod:word_layout;
 
-pub use "../contracts/ast_types.npk".*;
-pub use "../contracts/shader_ir.npk".*;
+pub use "./ast_types.npk".*;
+pub use "./shader_ir.npk".*;
 
 // Words per value of every type of the arena, at most `cap + 1`. A type the CPU side has no values of gets 0.
 pub func:type_word_counts = List<int64>(NpkShaderIR->:ir, int64:cap) never fails {

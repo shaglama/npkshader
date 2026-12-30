@@ -26,6 +26,7 @@ pub fixed uint32:IR_FLAG_BOUNDS_CLAMPED = 1u32;   // Pass S1 bounds clamp applie
 pub fixed uint32:IR_FLAG_DIV_SANITIZED  = 2u32;   // Pass S4 div/mod/shift/cast sanitized
 pub fixed uint32:IR_FLAG_UNIFORM_VALUE  = 4u32;   // Pass S3 proven uniform
 pub fixed uint32:IR_FLAG_GUI_PINNED     = 8u32;   // Pass S4 @gui_fragment domain-pinned
+pub fixed uint32:IR_FLAG_Q16_CONST      = 16u32;  // ConstF32 folded for the CPU: `imm_i32` is the value in Q16.16
 
 // --- Strictly Sum-Typed SSA Opcodes & Terminators --------------------------
 
@@ -228,6 +229,47 @@ pub func:ir_module_init = NpkShaderIR() never fails {
         arg_vals: raw list_init::<IrInstId>(32i64),
         index_steps: raw list_init::<IrIndexStep>(16i64),
         switch_cases: raw list_init::<IrSwitchCase>(8i64)
+    };
+};
+
+func:copy_list<T: Copy> = List<T>(List<T>->:from) never fails {
+    int64:n = from.count;
+    List<T>:out = raw list_init::<T>(is (n > 0i64) : n : 1i64);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        T:v = (<-from)[i];
+        drop list_push(@out, v);
+        i = i +% 1i64;
+    }
+    pass out;
+};
+
+// A module of its own with the same contents, for a pass whose result only one back end may see.
+pub func:ir_copy = NpkShaderIR(NpkShaderIR->:ir) never fails {
+    int64:n = ir.names.count;
+    List<string>:names = raw list_init::<string>(is (n > 0i64) : n : 1i64);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        drop list_push(@names, string_concat(ir.names[i], ""));
+        i = i +% 1i64;
+    }
+    pass NpkShaderIR{
+        types: TypeArena{
+            types: raw copy_list::<ShaderType>(@ir.types.types),
+            structs: raw copy_list::<StructTypeMeta>(@ir.types.structs),
+            fields: raw copy_list::<StructFieldMeta>(@ir.types.fields)
+        },
+        names: move(names),
+        globals: raw copy_list::<IrGlobal>(@ir.globals),
+        entries: raw copy_list::<IrEntryPoint>(@ir.entries),
+        funcs: raw copy_list::<IrFunc>(@ir.funcs),
+        params: raw copy_list::<IrParam>(@ir.params),
+        locals: raw copy_list::<IrLocal>(@ir.locals),
+        blocks: raw copy_list::<IrBlock>(@ir.blocks),
+        insts: raw copy_list::<IrInst>(@ir.insts),
+        arg_vals: raw copy_list::<IrInstId>(@ir.arg_vals),
+        index_steps: raw copy_list::<IrIndexStep>(@ir.index_steps),
+        switch_cases: raw copy_list::<IrSwitchCase>(@ir.switch_cases)
     };
 };
 
@@ -1058,6 +1100,8 @@ func:verify_one_inst = NIL(
         fail EShdIrInvalid;
     }
 
+    if (((ins.flags & IR_FLAG_Q16_CONST) != 0u32) && (ins.op != IrOp.ConstF32)) { fail EShdIrInvalid; }
+
     pick (ins.op) {
         (IrOp.ConstBool) {
             if ((ins.ty.id != TY_BOOL.id) || ((ins.imm_i32 != 0i32) && (ins.imm_i32 != 1i32))) { fail EShdIrInvalid; }
@@ -1070,6 +1114,9 @@ func:verify_one_inst = NIL(
         },
         (IrOp.ConstF32) {
             if (ins.ty.id != TY_F32.id) { fail EShdIrInvalid; }
+            // One of the two forms, so that a back end that reads the wrong one is found out.
+            bool:is_q16 = ((ins.flags & IR_FLAG_Q16_CONST) != 0u32);
+            if ((is_q16 && (ins.imm_u32 != 0u32)) || ((!is_q16) && (ins.imm_i32 != 0i32))) { fail EShdIrInvalid; }
         },
         (IrOp.ConstZero) {
             if ((dst_t.kind == ShaderTypeKind.Void) || (dst_t.kind == ShaderTypeKind.RuntimeArray)
