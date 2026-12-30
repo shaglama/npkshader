@@ -1,0 +1,791 @@
+// WP-SHD-02 (PORT-SHD-02, AT-SHD-02): Arena-indexed NpkShaderIR builder, O(1) pass
+// mutation, inter-pass `verify_ir_module` (SSA dominance, structured merge blocks,
+// call-graph acyclicity, CVE-2026-14423 exact type rules), and NIKOS proof harness.
+mod:wp02_shader_ir;
+
+use "../../src/contracts/shader_ir.npk".*;
+
+func:err_tag = int32(Error:e) never fails {
+    pick (e) {
+        (EShdUnsupported)    { pass 1i32; },
+        (EShdLex)            { pass 2i32; },
+        (EShdParse)          { pass 3i32; },
+        (EShdImport)         { pass 4i32; },
+        (EShdType)           { pass 5i32; },
+        (EShdRecursion)      { pass 6i32; },
+        (EShdPurity)         { pass 7i32; },
+        (EShdUniformity)     { pass 8i32; },
+        (EShdLoopBound)      { pass 9i32; },
+        (EShdLimit)          { pass 10i32; },
+        (EShdLayout)         { pass 11i32; },
+        (EShdIrInvalid)      { pass 12i32; },
+        (EShdModuleTooLarge) { pass 13i32; },
+        (EShdTargetDeferred) { pass 14i32; },
+        (EShdCpuRange)       { pass 15i32; },
+        (EShdKernelSpan)     { pass 16i32; },
+        (EShdBundleCorrupt)  { pass 17i32; },
+        (EShdCheckMismatch)  { pass 18i32; },
+        (*)                  { pass 99i32; }
+    }
+};
+
+func:st_scalar = ShaderType(ScalarKind:sc) pure never fails {
+    pass ShaderType{
+        kind: ShaderTypeKind.Scalar, scalar: sc, lanes: 1i32, cols: 1i32,
+        elem_type: NO_TYPE, arr_len: 0i32, struct_idx: -1i32,
+        tex_sample: TextureSampleKind.SampleF32, tex_fmt: StorageTexFormat.Rgba8Unorm
+    };
+};
+
+func:st_vec = ShaderType(ScalarKind:sc, int32:lanes) pure never fails {
+    pass ShaderType{
+        kind: ShaderTypeKind.Vector, scalar: sc, lanes: lanes, cols: 1i32,
+        elem_type: NO_TYPE, arr_len: 0i32, struct_idx: -1i32,
+        tex_sample: TextureSampleKind.SampleF32, tex_fmt: StorageTexFormat.Rgba8Unorm
+    };
+};
+
+func:st_mat = ShaderType(int32:cols, int32:rows) pure never fails {
+    pass ShaderType{
+        kind: ShaderTypeKind.Matrix, scalar: ScalarKind.F32, lanes: rows, cols: cols,
+        elem_type: NO_TYPE, arr_len: 0i32, struct_idx: -1i32,
+        tex_sample: TextureSampleKind.SampleF32, tex_fmt: StorageTexFormat.Rgba8Unorm
+    };
+};
+
+// Loop-free NIKOS proof harness over all pure IR type-verification predicates.
+pub func:nikos_proof_harness = int32() never fails {
+    ShaderType:t_bool = raw st_scalar(ScalarKind.Bool);
+    ShaderType:t_i32  = raw st_scalar(ScalarKind.I32);
+    ShaderType:t_u32  = raw st_scalar(ScalarKind.U32);
+    ShaderType:t_f32  = raw st_scalar(ScalarKind.F32);
+    ShaderType:t_v3f  = raw st_vec(ScalarKind.F32, 3i32);
+    ShaderType:t_v4f  = raw st_vec(ScalarKind.F32, 4i32);
+    ShaderType:t_v3b  = raw st_vec(ScalarKind.Bool, 3i32);
+    ShaderType:t_m34  = raw st_mat(3i32, 4i32);
+    ShaderType:t_m43  = raw st_mat(4i32, 3i32);
+    ShaderType:t_m44  = raw st_mat(4i32, 4i32);
+
+    if (!(raw verify_unary_types(UnaryOp.Neg, t_f32, t_f32))) { pass 1i32; }
+    if (raw verify_unary_types(UnaryOp.Neg, t_u32, t_u32)) { pass 2i32; }
+    if (!(raw verify_unary_types(UnaryOp.Not, t_v3b, t_v3b))) { pass 3i32; }
+    if (raw verify_unary_types(UnaryOp.BitNot, t_f32, t_f32)) { pass 4i32; }
+    if (!(raw verify_unary_types(UnaryOp.BitNot, t_i32, t_i32))) { pass 4i32; }
+
+    if (!(raw verify_binary_types(BinaryOp.Add, t_f32, t_f32, t_f32))) { pass 5i32; }
+    if (!(raw verify_binary_types(BinaryOp.Sub, t_m44, t_m44, t_m44))) { pass 5i32; }
+    if (raw verify_binary_types(BinaryOp.Add, t_i32, t_f32, t_f32)) { pass 6i32; }
+    if (raw verify_binary_types(BinaryOp.Add, t_i32, t_f32, t_i32)) { pass 6i32; }
+    if (!(raw verify_binary_types(BinaryOp.Mul, t_m34, t_v3f, t_v4f))) { pass 7i32; }
+    if (!(raw verify_binary_types(BinaryOp.Mul, t_v4f, t_m34, t_v3f))) { pass 7i32; }
+    if (!(raw verify_binary_types(BinaryOp.Mul, t_v3f, t_f32, t_v3f))) { pass 7i32; }
+    if (!(raw verify_binary_types(BinaryOp.Mul, t_m34, t_m43, t_m44))) { pass 8i32; }
+    if (raw verify_binary_types(BinaryOp.Mul, t_m34, t_v4f, t_v4f)) { pass 9i32; }
+    if (!(raw verify_binary_types(BinaryOp.Div, t_f32, t_f32, t_f32))) { pass 9i32; }
+    if (!(raw verify_binary_types(BinaryOp.Mod, t_i32, t_i32, t_i32))) { pass 9i32; }
+    if (!(raw verify_binary_types(BinaryOp.BitAnd, t_u32, t_u32, t_u32))) { pass 9i32; }
+    if (!(raw verify_binary_types(BinaryOp.BitOr, t_u32, t_u32, t_u32))) { pass 9i32; }
+    if (!(raw verify_binary_types(BinaryOp.BitXor, t_i32, t_i32, t_i32))) { pass 9i32; }
+    if (!(raw verify_binary_types(BinaryOp.Shl, t_i32, t_u32, t_i32))) { pass 10i32; }
+    if (!(raw verify_binary_types(BinaryOp.Shr, t_u32, t_u32, t_u32))) { pass 10i32; }
+    if (raw verify_binary_types(BinaryOp.Shl, t_i32, t_i32, t_i32)) { pass 11i32; }
+    if (!(raw verify_binary_types(BinaryOp.Eq, t_v3b, t_v3b, t_v3b))) { pass 11i32; }
+    if (!(raw verify_binary_types(BinaryOp.Ne, t_i32, t_i32, t_bool))) { pass 11i32; }
+    if (!(raw verify_binary_types(BinaryOp.Lt, t_v3f, t_v3f, t_v3b))) { pass 12i32; }
+    if (!(raw verify_binary_types(BinaryOp.Le, t_i32, t_i32, t_bool))) { pass 12i32; }
+    if (!(raw verify_binary_types(BinaryOp.Gt, t_u32, t_u32, t_bool))) { pass 12i32; }
+    if (!(raw verify_binary_types(BinaryOp.Ge, t_f32, t_f32, t_bool))) { pass 12i32; }
+    if (!(raw verify_binary_types(BinaryOp.LogAnd, t_bool, t_bool, t_bool))) { pass 13i32; }
+    if (!(raw verify_binary_types(BinaryOp.LogOr, t_bool, t_bool, t_bool))) { pass 13i32; }
+    if (raw verify_binary_types(BinaryOp.LogAnd, t_v3b, t_v3b, t_v3b)) { pass 13i32; }
+
+    if (!(raw verify_cast_types(t_i32, t_f32))) { pass 14i32; }
+    if (raw verify_cast_types(t_v3f, t_v4f)) { pass 15i32; }
+    if (!(raw verify_select_types(t_v3b, t_v3f, t_v3f, t_v3f))) { pass 16i32; }
+    if (!(raw verify_select_types(t_bool, t_v3f, t_v3f, t_v3f))) { pass 17i32; }
+    if (raw verify_select_types(t_i32, t_f32, t_f32, t_f32)) { pass 18i32; }
+
+    IrInst:bi = raw ir_blank_inst(IrOp.ConstI32, TY_I32, NO_SPAN);
+    if ((bi.op != IrOp.ConstI32) || (bi.ty.id != TY_I32.id) || (!bi.alive)) { pass 19i32; }
+    pass 0i32;
+};
+
+func:make_f = StructFieldMeta(int32:nm, ShaderTypeId:ty) pure never fails {
+    pass StructFieldMeta{
+        name_idx: nm, ty: ty,
+        has_range: false, range_lo_bits: 0u32, range_hi_bits: 0u32,
+        has_location: false, location: 0i32,
+        builtin: BuiltinKind.None, interp: InterpMode.Perspective,
+        has_blend_src: false, blend_src: 0i32,
+        span: NO_SPAN
+    };
+};
+
+// Test 1: Rich valid module with Uniform/Storage/PushConstant, helper call, If/Switch/BoundedLoop,
+// aggregate chains, O(1) insert_before & remove -> verify_ir_module PASSES!
+func:test_valid_full_module = int32() {
+    ShaderLimits:lim = SHADER_DEFAULT_LIMITS;
+    NpkShaderIR:ir = raw ir_module_init();
+
+    int32:nm_u = raw ir_intern_name(@ir, "Uniforms");
+    int32:nm_s = raw ir_intern_name(@ir, "StorageBuf");
+    int32:nm_p = raw ir_intern_name(@ir, "PushData");
+    int32:nm_helper = raw ir_intern_name(@ir, "add_one");
+    int32:nm_main = raw ir_intern_name(@ir, "cs_main");
+    if ((raw ir_intern_name(@ir, "cs_main")) != nm_main) { pass 20i32; }
+
+    StructFieldMeta[1]:uf = [raw make_f(nm_u, TY_F32)];
+    ShaderTypeId:ut = relay type_register_struct(@ir.types, nm_u, uf[0i64...1i64], NO_SPAN, lim);
+    ShaderTypeId:rta = relay type_intern_runtime_array(@ir.types, TY_U32, lim);
+    StructFieldMeta[2]:sf = [raw make_f(0i32, TY_U32), raw make_f(1i32, rta)];
+    ShaderTypeId:st = relay type_register_struct(@ir.types, nm_s, sf[0i64...2i64], NO_SPAN, lim);
+    StructFieldMeta[1]:pf = [raw make_f(0i32, TY_U32)];
+    ShaderTypeId:pt = relay type_register_struct(@ir.types, nm_p, pf[0i64...1i64], NO_SPAN, lim);
+
+    IrGlobalId:g_uni = relay ir_add_global(@ir, IrGlobal{
+        name_idx: nm_u, space: AddressSpace.Uniform, ty: ut,
+        has_binding: true, group: 0u32, binding: 0u32, is_push_constant: false, span: NO_SPAN
+    }, lim);
+    IrGlobalId:g_sto = relay ir_add_global(@ir, IrGlobal{
+        name_idx: nm_s, space: AddressSpace.StorageReadWrite, ty: st,
+        has_binding: true, group: 0u32, binding: 1u32, is_push_constant: false, span: NO_SPAN
+    }, lim);
+    IrGlobalId:g_pc = relay ir_add_global(@ir, IrGlobal{
+        name_idx: nm_p, space: AddressSpace.PushConstant, ty: pt,
+        has_binding: false, group: 0u32, binding: 0u32, is_push_constant: true, span: NO_SPAN
+    }, lim);
+    if ((g_uni.id < 0i32) || (g_pc.id < 0i32)) { pass 22i32; }
+
+    // Helper func: add_one(v: u32) -> u32
+    IrFuncId:f_h = relay ir_add_func(@ir, nm_helper, TY_U32, NO_SPAN, lim);
+    int32:ph_idx = relay ir_func_add_param(@ir, f_h, IrParam{
+        name_idx: 0i32, ty: TY_U32, has_location: false, location: 0i32,
+        builtin: BuiltinKind.None, interp: InterpMode.Perspective,
+        has_blend_src: false, blend_src: 0i32, span: NO_SPAN
+    }, lim);
+    if (ph_idx != 0i32) { pass 23i32; }
+    IrBlockId:b_h = relay ir_func_add_block(@ir, f_h, lim);
+
+    IrInst:ih_p = raw ir_blank_inst(IrOp.Param, TY_U32, NO_SPAN);
+    ih_p.imm_i32 = 0i32;
+    IrInstId:v_p = relay ir_block_append_inst(@ir, b_h, ih_p, lim);
+
+    IrInst:ih_1 = raw ir_blank_inst(IrOp.ConstU32, TY_U32, NO_SPAN);
+    ih_1.imm_u32 = 1u32;
+    IrInstId:v_1 = relay ir_block_append_inst(@ir, b_h, ih_1, lim);
+
+    IrInst:ih_add = raw ir_blank_inst(IrOp.Binary, TY_U32, NO_SPAN);
+    ih_add.binary_op = BinaryOp.Add;
+    ih_add.op0 = v_p;
+    ih_add.op1 = v_1;
+    IrInstId:v_add = relay ir_block_append_inst(@ir, b_h, ih_add, lim);
+
+    // O(1) insert_before + remove (Pass S1/S4 + DCE pattern)
+    IrInst:ih_dead = raw ir_blank_inst(IrOp.ConstU32, TY_U32, NO_SPAN);
+    ih_dead.imm_u32 = 999u32;
+    IrInstId:v_dead = relay ir_inst_insert_before(@ir, v_add, ih_dead, lim);
+    relay ir_inst_remove(@ir, v_dead);
+    relay ir_set_term_return(@ir, b_h, v_add, NO_SPAN);
+
+    // Compute entry: cs_main() -> void with If / BoundedLoop / Switch
+    IrFuncId:f_m = relay ir_add_func(@ir, nm_main, TY_VOID, NO_SPAN, lim);
+    IrLocalId:l_acc = relay ir_func_add_local(@ir, f_m, IrLocal{
+        name_idx: 0i32, ty: TY_U32, is_immutable: false, span: NO_SPAN
+    }, lim);
+
+    IrBlockId:b_entry = relay ir_func_add_block(@ir, f_m, lim);
+    IrBlockId:b_then  = relay ir_func_add_block(@ir, f_m, lim);
+    IrBlockId:b_else  = relay ir_func_add_block(@ir, f_m, lim);
+    IrBlockId:b_imrg  = relay ir_func_add_block(@ir, f_m, lim);
+    IrBlockId:b_lhdr  = relay ir_func_add_block(@ir, f_m, lim);
+    IrBlockId:b_lbody = relay ir_func_add_block(@ir, f_m, lim);
+    IrBlockId:b_lcont = relay ir_func_add_block(@ir, f_m, lim);
+    IrBlockId:b_lmrg  = relay ir_func_add_block(@ir, f_m, lim);
+    IrBlockId:b_swc0  = relay ir_func_add_block(@ir, f_m, lim);
+    IrBlockId:b_swdef = relay ir_func_add_block(@ir, f_m, lim);
+    IrBlockId:b_swmrg = relay ir_func_add_block(@ir, f_m, lim);
+
+    IrInst:i_len = raw ir_blank_inst(IrOp.ArrayLength, TY_U32, NO_SPAN);
+    i_len.imm_i32 = g_sto.id;
+    IrInstId:v_len = relay ir_block_append_inst(@ir, b_entry, i_len, lim);
+
+    IrInst:i_z = raw ir_blank_inst(IrOp.ConstU32, TY_U32, NO_SPAN);
+    i_z.imm_u32 = 0u32;
+    IrInstId:v_z = relay ir_block_append_inst(@ir, b_entry, i_z, lim);
+
+    IrInst:i_st0 = raw ir_blank_inst(IrOp.LocalStore, TY_VOID, NO_SPAN);
+    i_st0.imm_i32 = l_acc.id;
+    i_st0.op0 = v_z;
+    IrInstId:v_st0 = relay ir_block_append_inst(@ir, b_entry, i_st0, lim);
+    if (v_st0.id < 0i32) { pass 28i32; }
+
+    IrInst:i_cmp = raw ir_blank_inst(IrOp.Binary, TY_BOOL, NO_SPAN);
+    i_cmp.binary_op = BinaryOp.Gt;
+    i_cmp.op0 = v_len;
+    i_cmp.op1 = v_z;
+    IrInstId:v_cmp = relay ir_block_append_inst(@ir, b_entry, i_cmp, lim);
+    relay ir_set_term_cond(@ir, b_entry, v_cmp, b_then, b_else, b_imrg, NO_SPAN);
+
+    IrInstId[1]:cargs = [v_z];
+    int32:a_off = relay ir_append_args(@ir, cargs[0i64...1i64], lim);
+    IrInst:i_call = raw ir_blank_inst(IrOp.Call, TY_U32, NO_SPAN);
+    i_call.imm_i32 = f_h.id;
+    i_call.extra_start = a_off;
+    i_call.extra_count = 1i32;
+    IrInstId:v_res = relay ir_block_append_inst(@ir, b_then, i_call, lim);
+
+    IrIndexStep[2]:gsteps = [
+        IrIndexStep{ is_const: true, const_idx: 1i32, dyn_idx: NO_IR_INST },
+        IrIndexStep{ is_const: false, const_idx: 0i32, dyn_idx: v_z }
+    ];
+    int32:s_off = relay ir_append_index_steps(@ir, gsteps[0i64...2i64], lim);
+    IrInst:i_gws = raw ir_blank_inst(IrOp.GlobalElemStore, TY_VOID, NO_SPAN);
+    i_gws.imm_i32 = g_sto.id;
+    i_gws.op0 = v_res;
+    i_gws.extra_start = s_off;
+    i_gws.extra_count = 2i32;
+    i_gws.flags = IR_FLAG_BOUNDS_CLAMPED;
+    IrInstId:v_gws = relay ir_block_append_inst(@ir, b_then, i_gws, lim);
+    if (v_gws.id < 0i32) { pass 29i32; }
+    relay ir_set_term_branch(@ir, b_then, b_imrg, NO_SPAN);
+    relay ir_set_term_branch(@ir, b_else, b_imrg, NO_SPAN);
+
+    relay ir_set_term_branch(@ir, b_imrg, b_lhdr, NO_SPAN);
+    relay ir_set_term_loop(@ir, b_lhdr, b_lbody, b_lcont, b_lmrg, true, 64i32, true, NO_SPAN);
+    // Early-break inside loop body (so b_lcont does NOT dominate b_lmrg; latch uses NO_IR_BLOCK merge)
+    IrInst:i_brk = raw ir_blank_inst(IrOp.ConstBool, TY_BOOL, NO_SPAN);
+    i_brk.imm_i32 = 0i32;
+    IrInstId:v_brk = relay ir_block_append_inst(@ir, b_lbody, i_brk, lim);
+    relay ir_set_term_cond(@ir, b_lbody, v_brk, b_lmrg, b_lcont, b_lcont, NO_SPAN);
+    IrInst:i_b = raw ir_blank_inst(IrOp.ConstBool, TY_BOOL, NO_SPAN);
+    i_b.imm_i32 = 0i32;
+    IrInstId:v_b = relay ir_block_append_inst(@ir, b_lcont, i_b, lim);
+    relay ir_set_term_cond(@ir, b_lcont, v_b, b_lhdr, b_lmrg, NO_IR_BLOCK, NO_SPAN);
+
+    IrInst:i_ld = raw ir_blank_inst(IrOp.LocalLoad, TY_U32, NO_SPAN);
+    i_ld.imm_i32 = l_acc.id;
+    IrInstId:v_ld = relay ir_block_append_inst(@ir, b_lmrg, i_ld, lim);
+    IrSwitchCase[1]:swcs = [IrSwitchCase{ val_bits: 0i32, target: b_swc0 }];
+    relay ir_set_term_switch(@ir, b_lmrg, v_ld, b_swdef, b_swmrg, swcs[0i64...1i64], NO_SPAN, lim);
+    relay ir_set_term_branch(@ir, b_swc0, b_swmrg, NO_SPAN);
+    relay ir_set_term_branch(@ir, b_swdef, b_swmrg, NO_SPAN);
+    relay ir_set_term_return(@ir, b_swmrg, NO_IR_INST, NO_SPAN);
+
+    relay ir_add_entry_point(@ir, IrEntryPoint{
+        func_id: f_m, stage: ShaderStage.Compute, name_idx: nm_main,
+        wg_x: 16u32, wg_y: 16u32, wg_z: 1u32, gui_params_global: NO_IR_GLOBAL, span: NO_SPAN
+    }, lim);
+
+    Result<NIL>:ver = verify_ir_module(@ir, lim);
+    if (ver.is_error) { pass (100i32 + (raw err_tag(ver.err))); }
+    pass 0i32;
+};
+
+// Test 2: SSA dominance failures & structured merge/loop CFG violations.
+func:test_ssa_dominance_and_merge = int32() {
+    ShaderLimits:lim = SHADER_DEFAULT_LIMITS;
+
+    // 2a. Use-before-def inside the same block -> EShdIrInvalid
+    {
+        NpkShaderIR:ir = raw ir_module_init();
+        IrFuncId:f = relay ir_add_func(@ir, 0i32, TY_I32, NO_SPAN, lim);
+        IrBlockId:b = relay ir_func_add_block(@ir, f, lim);
+        IrInst:i_add = raw ir_blank_inst(IrOp.Binary, TY_I32, NO_SPAN);
+        i_add.binary_op = BinaryOp.Add;
+        i_add.op0 = IrInstId{ id: 1i32 };
+        i_add.op1 = IrInstId{ id: 1i32 };
+        IrInstId:v0 = relay ir_block_append_inst(@ir, b, i_add, lim);
+        IrInst:i_c = raw ir_blank_inst(IrOp.ConstI32, TY_I32, NO_SPAN);
+        i_c.imm_i32 = 7i32;
+        IrInstId:v1 = relay ir_block_append_inst(@ir, b, i_c, lim);
+        if (v1.id != 1i32) { pass 40i32; }
+        relay ir_set_term_return(@ir, b, v0, NO_SPAN);
+        Result<NIL>:ver = verify_ir_module(@ir, lim);
+        if (!ver.is_error) { pass 41i32; }
+        if ((raw err_tag(ver.err)) != 12i32) { pass 41i32; }
+    }
+
+    // 2b. Cross-branch non-dominating use (defined in `then`, returned in `merge`) -> EShdIrInvalid
+    {
+        NpkShaderIR:ir = raw ir_module_init();
+        IrFuncId:f = relay ir_add_func(@ir, 0i32, TY_I32, NO_SPAN, lim);
+        IrBlockId:b_en = relay ir_func_add_block(@ir, f, lim);
+        IrBlockId:b_th = relay ir_func_add_block(@ir, f, lim);
+        IrBlockId:b_el = relay ir_func_add_block(@ir, f, lim);
+        IrBlockId:b_mg = relay ir_func_add_block(@ir, f, lim);
+        IrInst:ic = raw ir_blank_inst(IrOp.ConstBool, TY_BOOL, NO_SPAN);
+        ic.imm_i32 = 1i32;
+        IrInstId:vc = relay ir_block_append_inst(@ir, b_en, ic, lim);
+        relay ir_set_term_cond(@ir, b_en, vc, b_th, b_el, b_mg, NO_SPAN);
+        IrInst:ix = raw ir_blank_inst(IrOp.ConstI32, TY_I32, NO_SPAN);
+        ix.imm_i32 = 42i32;
+        IrInstId:vx = relay ir_block_append_inst(@ir, b_th, ix, lim);
+        relay ir_set_term_branch(@ir, b_th, b_mg, NO_SPAN);
+        relay ir_set_term_branch(@ir, b_el, b_mg, NO_SPAN);
+        relay ir_set_term_return(@ir, b_mg, vx, NO_SPAN);
+        Result<NIL>:ver = verify_ir_module(@ir, lim);
+        if (!ver.is_error) { pass 43i32; }
+        if ((raw err_tag(ver.err)) != 12i32) { pass 43i32; }
+    }
+
+    // 2c. Non-dominated selection merge block (distinct merge block, still not dominated) -> EShdIrInvalid
+    {
+        NpkShaderIR:ir = raw ir_module_init();
+        IrFuncId:f = relay ir_add_func(@ir, 0i32, TY_VOID, NO_SPAN, lim);
+        IrBlockId:b_en  = relay ir_func_add_block(@ir, f, lim);
+        IrBlockId:b_sel = relay ir_func_add_block(@ir, f, lim);
+        IrBlockId:b_alt = relay ir_func_add_block(@ir, f, lim);
+        IrBlockId:b_th  = relay ir_func_add_block(@ir, f, lim);
+        IrBlockId:b_m1  = relay ir_func_add_block(@ir, f, lim);
+        IrBlockId:b_m2  = relay ir_func_add_block(@ir, f, lim);
+        IrInst:ic = raw ir_blank_inst(IrOp.ConstBool, TY_BOOL, NO_SPAN);
+        ic.imm_i32 = 1i32;
+        IrInstId:vc = relay ir_block_append_inst(@ir, b_en, ic, lim);
+        // b_en's merge is b_m2; b_alt jumps directly into b_m1, so b_sel does NOT dominate b_m1!
+        relay ir_set_term_cond(@ir, b_en, vc, b_sel, b_alt, b_m2, NO_SPAN);
+        relay ir_set_term_cond(@ir, b_sel, vc, b_th, b_m1, b_m1, NO_SPAN);
+        relay ir_set_term_branch(@ir, b_alt, b_m1, NO_SPAN);
+        relay ir_set_term_branch(@ir, b_th, b_m1, NO_SPAN);
+        relay ir_set_term_branch(@ir, b_m1, b_m2, NO_SPAN);
+        relay ir_set_term_return(@ir, b_m2, NO_IR_INST, NO_SPAN);
+        Result<NIL>:ver = verify_ir_module(@ir, lim);
+        if (!ver.is_error) { pass 45i32; }
+        if ((raw err_tag(ver.err)) != 12i32) { pass 45i32; }
+    }
+
+    // 2c2. Two selection headers sharing the same merge block (both dominate bm!) -> EShdIrInvalid
+    {
+        NpkShaderIR:ir = raw ir_module_init();
+        IrFuncId:f = relay ir_add_func(@ir, 0i32, TY_VOID, NO_SPAN, lim);
+        IrBlockId:b0   = relay ir_func_add_block(@ir, f, lim);
+        IrBlockId:b1   = relay ir_func_add_block(@ir, f, lim);
+        IrBlockId:bret = relay ir_func_add_block(@ir, f, lim);
+        IrBlockId:b2   = relay ir_func_add_block(@ir, f, lim);
+        IrBlockId:bm   = relay ir_func_add_block(@ir, f, lim);
+        IrInst:ic = raw ir_blank_inst(IrOp.ConstBool, TY_BOOL, NO_SPAN);
+        ic.imm_i32 = 1i32;
+        IrInstId:vc = relay ir_block_append_inst(@ir, b0, ic, lim);
+        // b0 dominates b1 and b1 dominates bm, so both b0 and b1 dominate bm,
+        // yet sharing bm as OpSelectionMerge violates SPIR-V structured CFG!
+        relay ir_set_term_cond(@ir, b0, vc, b1, bret, bm, NO_SPAN);
+        relay ir_set_term_return(@ir, bret, NO_IR_INST, NO_SPAN);
+        relay ir_set_term_cond(@ir, b1, vc, b2, bm, bm, NO_SPAN);
+        relay ir_set_term_branch(@ir, b2, bm, NO_SPAN);
+        relay ir_set_term_return(@ir, bm, NO_IR_INST, NO_SPAN);
+        Result<NIL>:ver = verify_ir_module(@ir, lim);
+        if (!ver.is_error) { pass 46i32; }
+        if ((raw err_tag(ver.err)) != 12i32) { pass 46i32; }
+    }
+
+    // 2d. Broken loop continue block (does not branch back to header) -> EShdIrInvalid
+    {
+        NpkShaderIR:ir = raw ir_module_init();
+        IrFuncId:f = relay ir_add_func(@ir, 0i32, TY_VOID, NO_SPAN, lim);
+        IrBlockId:b_h = relay ir_func_add_block(@ir, f, lim);
+        IrBlockId:b_b = relay ir_func_add_block(@ir, f, lim);
+        IrBlockId:b_c = relay ir_func_add_block(@ir, f, lim);
+        IrBlockId:b_m = relay ir_func_add_block(@ir, f, lim);
+        relay ir_set_term_loop(@ir, b_h, b_b, b_c, b_m, true, 10i32, true, NO_SPAN);
+        relay ir_set_term_branch(@ir, b_b, b_c, NO_SPAN);
+        relay ir_set_term_branch(@ir, b_c, b_m, NO_SPAN);
+        relay ir_set_term_return(@ir, b_m, NO_IR_INST, NO_SPAN);
+        Result<NIL>:ver = verify_ir_module(@ir, lim);
+        if (!ver.is_error) { pass 47i32; }
+        if ((raw err_tag(ver.err)) != 12i32) { pass 47i32; }
+    }
+
+    // 2e. Block with TermUnset -> EShdIrInvalid
+    {
+        NpkShaderIR:ir = raw ir_module_init();
+        IrFuncId:f = relay ir_add_func(@ir, 0i32, TY_VOID, NO_SPAN, lim);
+        IrBlockId:b = relay ir_func_add_block(@ir, f, lim);
+        if (b.id < 0i32) { pass 48i32; }
+        Result<NIL>:ver = verify_ir_module(@ir, lim);
+        if (!ver.is_error) { pass 49i32; }
+        if ((raw err_tag(ver.err)) != 12i32) { pass 49i32; }
+    }
+    pass 0i32;
+};
+
+// Test 3: CVE-2026-14423 type confusion, read-only store, recursion, @gui_fragment purity, limits.
+func:test_type_confusion_recursion_purity = int32() {
+    ShaderLimits:lim = SHADER_DEFAULT_LIMITS;
+
+    // 3a. Implicit i32 + f32 type confusion (both -> f32 and -> i32) -> EShdIrInvalid
+    {
+        NpkShaderIR:ir = raw ir_module_init();
+        IrFuncId:f = relay ir_add_func(@ir, 0i32, TY_F32, NO_SPAN, lim);
+        IrBlockId:b = relay ir_func_add_block(@ir, f, lim);
+        IrInstId:vi = relay ir_block_append_inst(@ir, b, raw ir_blank_inst(IrOp.ConstI32, TY_I32, NO_SPAN), lim);
+        IrInstId:vf = relay ir_block_append_inst(@ir, b, raw ir_blank_inst(IrOp.ConstF32, TY_F32, NO_SPAN), lim);
+        IrInst:bad = raw ir_blank_inst(IrOp.Binary, TY_F32, NO_SPAN);
+        bad.binary_op = BinaryOp.Add;
+        bad.op0 = vi;
+        bad.op1 = vf;
+        IrInstId:vb = relay ir_block_append_inst(@ir, b, bad, lim);
+        relay ir_set_term_return(@ir, b, vb, NO_SPAN);
+        Result<NIL>:ver = verify_ir_module(@ir, lim);
+        if (!ver.is_error) { pass 51i32; }
+        if ((raw err_tag(ver.err)) != 12i32) { pass 51i32; }
+    }
+    {
+        NpkShaderIR:ir = raw ir_module_init();
+        IrFuncId:f = relay ir_add_func(@ir, 0i32, TY_I32, NO_SPAN, lim);
+        IrBlockId:b = relay ir_func_add_block(@ir, f, lim);
+        IrInstId:vi = relay ir_block_append_inst(@ir, b, raw ir_blank_inst(IrOp.ConstI32, TY_I32, NO_SPAN), lim);
+        IrInstId:vf = relay ir_block_append_inst(@ir, b, raw ir_blank_inst(IrOp.ConstF32, TY_F32, NO_SPAN), lim);
+        IrInst:bad = raw ir_blank_inst(IrOp.Binary, TY_I32, NO_SPAN);
+        bad.binary_op = BinaryOp.Add;
+        bad.op0 = vi;
+        bad.op1 = vf;
+        IrInstId:vb = relay ir_block_append_inst(@ir, b, bad, lim);
+        relay ir_set_term_return(@ir, b, vb, NO_SPAN);
+        Result<NIL>:ver = verify_ir_module(@ir, lim);
+        if (!ver.is_error) { pass 51i32; }
+        if ((raw err_tag(ver.err)) != 12i32) { pass 51i32; }
+    }
+
+    // 3b. Writing to read-only Uniform global -> EShdIrInvalid
+    {
+        NpkShaderIR:ir = raw ir_module_init();
+        StructFieldMeta[1]:uf = [raw make_f(0i32, TY_F32)];
+        ShaderTypeId:ut = relay type_register_struct(@ir.types, 0i32, uf[0i64...1i64], NO_SPAN, lim);
+        IrGlobalId:gu = relay ir_add_global(@ir, IrGlobal{
+            name_idx: 0i32, space: AddressSpace.Uniform, ty: ut,
+            has_binding: true, group: 0u32, binding: 0u32, is_push_constant: false, span: NO_SPAN
+        }, lim);
+        IrFuncId:f = relay ir_add_func(@ir, 0i32, TY_VOID, NO_SPAN, lim);
+        IrBlockId:b = relay ir_func_add_block(@ir, f, lim);
+        IrInstId:vf = relay ir_block_append_inst(@ir, b, raw ir_blank_inst(IrOp.ConstF32, TY_F32, NO_SPAN), lim);
+        IrIndexStep[1]:st = [IrIndexStep{ is_const: true, const_idx: 0i32, dyn_idx: NO_IR_INST }];
+        int32:soff = relay ir_append_index_steps(@ir, st[0i64...1i64], lim);
+        IrInst:gw = raw ir_blank_inst(IrOp.GlobalElemStore, TY_VOID, NO_SPAN);
+        gw.imm_i32 = gu.id;
+        gw.op0 = vf;
+        gw.extra_start = soff;
+        gw.extra_count = 1i32;
+        IrInstId:vw = relay ir_block_append_inst(@ir, b, gw, lim);
+        if (vw.id < 0i32) { pass 52i32; }
+        relay ir_set_term_return(@ir, b, NO_IR_INST, NO_SPAN);
+        Result<NIL>:ver = verify_ir_module(@ir, lim);
+        if (!ver.is_error) { pass 53i32; }
+        if ((raw err_tag(ver.err)) != 12i32) { pass 53i32; }
+    }
+
+    // 3c. Mutual recursion A -> B -> A -> EShdRecursion
+    {
+        NpkShaderIR:ir = raw ir_module_init();
+        IrFuncId:fa = relay ir_add_func(@ir, 0i32, TY_VOID, NO_SPAN, lim);
+        IrBlockId:ba = relay ir_func_add_block(@ir, fa, lim);
+        IrFuncId:fb = relay ir_add_func(@ir, 1i32, TY_VOID, NO_SPAN, lim);
+        IrBlockId:bb = relay ir_func_add_block(@ir, fb, lim);
+        IrInst:ca = raw ir_blank_inst(IrOp.Call, TY_VOID, NO_SPAN);
+        ca.imm_i32 = fb.id;
+        IrInst:cb = raw ir_blank_inst(IrOp.Call, TY_VOID, NO_SPAN);
+        cb.imm_i32 = fa.id;
+        IrInstId:ia = relay ir_block_append_inst(@ir, ba, ca, lim);
+        IrInstId:ib = relay ir_block_append_inst(@ir, bb, cb, lim);
+        if ((ia.id < 0i32) || (ib.id < 0i32)) { pass 54i32; }
+        relay ir_set_term_return(@ir, ba, NO_IR_INST, NO_SPAN);
+        relay ir_set_term_return(@ir, bb, NO_IR_INST, NO_SPAN);
+        Result<NIL>:ver = verify_ir_module(@ir, lim);
+        if (!ver.is_error) { pass 55i32; }
+        if ((raw err_tag(ver.err)) != 6i32) { pass 55i32; }
+    }
+
+    // 3d. @gui_fragment calling helper that uses Dpdx -> EShdPurity
+    {
+        NpkShaderIR:ir = raw ir_module_init();
+        IrFuncId:fh = relay ir_add_func(@ir, 0i32, TY_F32, NO_SPAN, lim);
+        IrBlockId:bh = relay ir_func_add_block(@ir, fh, lim);
+        IrInstId:vf = relay ir_block_append_inst(@ir, bh, raw ir_blank_inst(IrOp.ConstF32, TY_F32, NO_SPAN), lim);
+        IrInstId[1]:a0 = [vf];
+        int32:aoff = relay ir_append_args(@ir, a0[0i64...1i64], lim);
+        IrInst:bi = raw ir_blank_inst(IrOp.BuiltinCall, TY_F32, NO_SPAN);
+        bi.builtin_fn = BuiltinFunc.Dpdx;
+        bi.extra_start = aoff;
+        bi.extra_count = 1i32;
+        IrInstId:vd = relay ir_block_append_inst(@ir, bh, bi, lim);
+        relay ir_set_term_return(@ir, bh, vd, NO_SPAN);
+
+        IrFuncId:fg = relay ir_add_func(@ir, 1i32, TY_VOID, NO_SPAN, lim);
+        IrBlockId:bg = relay ir_func_add_block(@ir, fg, lim);
+        IrInst:cg = raw ir_blank_inst(IrOp.Call, TY_F32, NO_SPAN);
+        cg.imm_i32 = fh.id;
+        IrInstId:vg = relay ir_block_append_inst(@ir, bg, cg, lim);
+        if (vg.id < 0i32) { pass 56i32; }
+        relay ir_set_term_return(@ir, bg, NO_IR_INST, NO_SPAN);
+        relay ir_add_entry_point(@ir, IrEntryPoint{
+            func_id: fg, stage: ShaderStage.GuiFragment, name_idx: 1i32,
+            wg_x: 0u32, wg_y: 0u32, wg_z: 0u32, gui_params_global: NO_IR_GLOBAL, span: NO_SPAN
+        }, lim);
+        Result<NIL>:ver = verify_ir_module(@ir, lim);
+        if (!ver.is_error) { pass 57i32; }
+        if ((raw err_tag(ver.err)) != 7i32) { pass 57i32; }
+    }
+
+    // 3e. @gui_fragment discard -> EShdPurity
+    {
+        NpkShaderIR:ir = raw ir_module_init();
+        IrFuncId:f = relay ir_add_func(@ir, 0i32, TY_VOID, NO_SPAN, lim);
+        IrBlockId:b = relay ir_func_add_block(@ir, f, lim);
+        relay ir_set_term_discard(@ir, b, NO_SPAN);
+        relay ir_add_entry_point(@ir, IrEntryPoint{
+            func_id: f, stage: ShaderStage.GuiFragment, name_idx: 0i32,
+            wg_x: 0u32, wg_y: 0u32, wg_z: 0u32, gui_params_global: NO_IR_GLOBAL, span: NO_SPAN
+        }, lim);
+        Result<NIL>:ver = verify_ir_module(@ir, lim);
+        if (!ver.is_error) { pass 59i32; }
+        if ((raw err_tag(ver.err)) != 7i32) { pass 59i32; }
+    }
+
+    // 3f. Compute wg 17*17*1 = 289 > 256 -> EShdLimit
+    {
+        NpkShaderIR:ir = raw ir_module_init();
+        IrFuncId:f = relay ir_add_func(@ir, 0i32, TY_VOID, NO_SPAN, lim);
+        IrBlockId:b = relay ir_func_add_block(@ir, f, lim);
+        relay ir_set_term_return(@ir, b, NO_IR_INST, NO_SPAN);
+        relay ir_add_entry_point(@ir, IrEntryPoint{
+            func_id: f, stage: ShaderStage.Compute, name_idx: 0i32,
+            wg_x: 17u32, wg_y: 17u32, wg_z: 1u32, gui_params_global: NO_IR_GLOBAL, span: NO_SPAN
+        }, lim);
+        Result<NIL>:ver = verify_ir_module(@ir, lim);
+        if (!ver.is_error) { pass 61i32; }
+        if ((raw err_tag(ver.err)) != 10i32) { pass 61i32; }
+    }
+
+    // 3g. Swizzle OOB lane 3 on vec2<f32> -> EShdIrInvalid
+    {
+        NpkShaderIR:ir = raw ir_module_init();
+        IrFuncId:f = relay ir_add_func(@ir, 0i32, TY_VEC2_F32, NO_SPAN, lim);
+        IrBlockId:b = relay ir_func_add_block(@ir, f, lim);
+        IrInstId:vz = relay ir_block_append_inst(@ir, b, raw ir_blank_inst(IrOp.ConstZero, TY_VEC2_F32, NO_SPAN), lim);
+        IrInst:sw = raw ir_blank_inst(IrOp.Swizzle, TY_VEC2_F32, NO_SPAN);
+        sw.op0 = vz;
+        sw.imm_u32 = 12u32;
+        IrInstId:vsw = relay ir_block_append_inst(@ir, b, sw, lim);
+        relay ir_set_term_return(@ir, b, vsw, NO_SPAN);
+        Result<NIL>:ver = verify_ir_module(@ir, lim);
+        if (!ver.is_error) { pass 63i32; }
+        if ((raw err_tag(ver.err)) != 12i32) { pass 63i32; }
+    }
+
+    // 3h. Duplicate switch case value -> EShdIrInvalid
+    {
+        NpkShaderIR:ir = raw ir_module_init();
+        IrFuncId:f = relay ir_add_func(@ir, 0i32, TY_VOID, NO_SPAN, lim);
+        IrBlockId:b0 = relay ir_func_add_block(@ir, f, lim);
+        IrBlockId:b1 = relay ir_func_add_block(@ir, f, lim);
+        IrBlockId:bm = relay ir_func_add_block(@ir, f, lim);
+        IrInstId:vi = relay ir_block_append_inst(@ir, b0, raw ir_blank_inst(IrOp.ConstI32, TY_I32, NO_SPAN), lim);
+        IrSwitchCase[2]:dup = [
+            IrSwitchCase{ val_bits: 5i32, target: b1 },
+            IrSwitchCase{ val_bits: 5i32, target: b1 }
+        ];
+        relay ir_set_term_switch(@ir, b0, vi, bm, bm, dup[0i64...2i64], NO_SPAN, lim);
+        relay ir_set_term_branch(@ir, b1, bm, NO_SPAN);
+        relay ir_set_term_return(@ir, bm, NO_IR_INST, NO_SPAN);
+        Result<NIL>:ver = verify_ir_module(@ir, lim);
+        if (!ver.is_error) { pass 65i32; }
+        if ((raw err_tag(ver.err)) != 12i32) { pass 65i32; }
+    }
+
+    // 3i. Using a dead (removed) SSA value -> EShdIrInvalid
+    {
+        NpkShaderIR:ir = raw ir_module_init();
+        IrFuncId:f = relay ir_add_func(@ir, 0i32, TY_I32, NO_SPAN, lim);
+        IrBlockId:b = relay ir_func_add_block(@ir, f, lim);
+        IrInstId:vd = relay ir_block_append_inst(@ir, b, raw ir_blank_inst(IrOp.ConstI32, TY_I32, NO_SPAN), lim);
+        relay ir_inst_remove(@ir, vd);
+        relay ir_set_term_return(@ir, b, vd, NO_SPAN);
+        Result<NIL>:ver = verify_ir_module(@ir, lim);
+        if (!ver.is_error) { pass 67i32; }
+        if ((raw err_tag(ver.err)) != 12i32) { pass 67i32; }
+    }
+
+    // 3j. TermCondBranch with non-bool condition (i32) -> EShdIrInvalid
+    {
+        NpkShaderIR:ir = raw ir_module_init();
+        IrFuncId:f = relay ir_add_func(@ir, 0i32, TY_VOID, NO_SPAN, lim);
+        IrBlockId:b0 = relay ir_func_add_block(@ir, f, lim);
+        IrBlockId:bm = relay ir_func_add_block(@ir, f, lim);
+        IrInstId:vi = relay ir_block_append_inst(@ir, b0, raw ir_blank_inst(IrOp.ConstI32, TY_I32, NO_SPAN), lim);
+        relay ir_set_term_cond(@ir, b0, vi, bm, bm, bm, NO_SPAN);
+        relay ir_set_term_return(@ir, bm, NO_IR_INST, NO_SPAN);
+        Result<NIL>:ver = verify_ir_module(@ir, lim);
+        if (!ver.is_error) { pass 68i32; }
+        if ((raw err_tag(ver.err)) != 12i32) { pass 68i32; }
+    }
+
+    // 3k. LocalStore type mismatch (f32 into u32 local) -> EShdIrInvalid
+    {
+        NpkShaderIR:ir = raw ir_module_init();
+        IrFuncId:f = relay ir_add_func(@ir, 0i32, TY_VOID, NO_SPAN, lim);
+        IrLocalId:loc = relay ir_func_add_local(@ir, f, IrLocal{
+            name_idx: 0i32, ty: TY_U32, is_immutable: false, span: NO_SPAN
+        }, lim);
+        IrBlockId:b = relay ir_func_add_block(@ir, f, lim);
+        IrInstId:vf = relay ir_block_append_inst(@ir, b, raw ir_blank_inst(IrOp.ConstF32, TY_F32, NO_SPAN), lim);
+        IrInst:st = raw ir_blank_inst(IrOp.LocalStore, TY_VOID, NO_SPAN);
+        st.imm_i32 = loc.id;
+        st.op0 = vf;
+        IrInstId:vs = relay ir_block_append_inst(@ir, b, st, lim);
+        if (vs.id < 0i32) { pass 69i32; }
+        relay ir_set_term_return(@ir, b, NO_IR_INST, NO_SPAN);
+        Result<NIL>:ver = verify_ir_module(@ir, lim);
+        if (!ver.is_error) { pass 69i32; }
+        if ((raw err_tag(ver.err)) != 12i32) { pass 69i32; }
+    }
+
+    // 3l. Call with wrong argument type (f32 to u32 param) -> EShdIrInvalid
+    {
+        NpkShaderIR:ir = raw ir_module_init();
+        IrFuncId:fc = relay ir_add_func(@ir, 0i32, TY_VOID, NO_SPAN, lim);
+        int32:pi = relay ir_func_add_param(@ir, fc, IrParam{
+            name_idx: 0i32, ty: TY_U32, has_location: false, location: 0i32,
+            builtin: BuiltinKind.None, interp: InterpMode.Perspective,
+            has_blend_src: false, blend_src: 0i32, span: NO_SPAN
+        }, lim);
+        if (pi != 0i32) { pass 70i32; }
+        IrBlockId:bc = relay ir_func_add_block(@ir, fc, lim);
+        relay ir_set_term_return(@ir, bc, NO_IR_INST, NO_SPAN);
+        IrFuncId:fm = relay ir_add_func(@ir, 1i32, TY_VOID, NO_SPAN, lim);
+        IrBlockId:bm = relay ir_func_add_block(@ir, fm, lim);
+        IrInstId:vf = relay ir_block_append_inst(@ir, bm, raw ir_blank_inst(IrOp.ConstF32, TY_F32, NO_SPAN), lim);
+        IrInstId[1]:args = [vf];
+        int32:aoff = relay ir_append_args(@ir, args[0i64...1i64], lim);
+        IrInst:ci = raw ir_blank_inst(IrOp.Call, TY_VOID, NO_SPAN);
+        ci.imm_i32 = fc.id;
+        ci.extra_start = aoff;
+        ci.extra_count = 1i32;
+        IrInstId:vc = relay ir_block_append_inst(@ir, bm, ci, lim);
+        if (vc.id < 0i32) { pass 70i32; }
+        relay ir_set_term_return(@ir, bm, NO_IR_INST, NO_SPAN);
+        Result<NIL>:ver = verify_ir_module(@ir, lim);
+        if (!ver.is_error) { pass 70i32; }
+        if ((raw err_tag(ver.err)) != 12i32) { pass 70i32; }
+    }
+
+    // 3m. Acyclic call chain of depth 17 (> max_call_depth = 16) -> EShdRecursion
+    {
+        NpkShaderIR:ir = raw ir_module_init();
+        int32:n = 0i32;
+        while (n < 18i32) decreases (18i32 - n) {
+            IrFuncId:fn = relay ir_add_func(@ir, n, TY_VOID, NO_SPAN, lim);
+            IrBlockId:bk = relay ir_func_add_block(@ir, fn, lim);
+            if (n > 0i32) {
+                IrInst:ci = raw ir_blank_inst(IrOp.Call, TY_VOID, NO_SPAN);
+                ci.imm_i32 = n -% 1i32;
+                IrInstId:vc = relay ir_block_append_inst(@ir, bk, ci, lim);
+                if (vc.id < 0i32) { pass 71i32; }
+            }
+            relay ir_set_term_return(@ir, bk, NO_IR_INST, NO_SPAN);
+            n = n +% 1i32;
+        }
+        Result<NIL>:ver = verify_ir_module(@ir, lim);
+        if (!ver.is_error) { pass 71i32; }
+        if ((raw err_tag(ver.err)) != 6i32) { pass 71i32; }
+    }
+
+    // 3n. @gui_fragment writing to a StorageReadWrite global -> EShdPurity
+    {
+        NpkShaderIR:ir = raw ir_module_init();
+        StructFieldMeta[1]:sf = [raw make_f(0i32, TY_U32)];
+        ShaderTypeId:st = relay type_register_struct(@ir.types, 0i32, sf[0i64...1i64], NO_SPAN, lim);
+        IrGlobalId:gs = relay ir_add_global(@ir, IrGlobal{
+            name_idx: 0i32, space: AddressSpace.StorageReadWrite, ty: st,
+            has_binding: true, group: 0u32, binding: 0u32, is_push_constant: false, span: NO_SPAN
+        }, lim);
+        IrFuncId:f = relay ir_add_func(@ir, 0i32, TY_VOID, NO_SPAN, lim);
+        IrBlockId:b = relay ir_func_add_block(@ir, f, lim);
+        IrInstId:vz = relay ir_block_append_inst(@ir, b, raw ir_blank_inst(IrOp.ConstU32, TY_U32, NO_SPAN), lim);
+        IrIndexStep[1]:steps = [IrIndexStep{ is_const: true, const_idx: 0i32, dyn_idx: NO_IR_INST }];
+        int32:soff = relay ir_append_index_steps(@ir, steps[0i64...1i64], lim);
+        IrInst:gw = raw ir_blank_inst(IrOp.GlobalElemStore, TY_VOID, NO_SPAN);
+        gw.imm_i32 = gs.id;
+        gw.op0 = vz;
+        gw.extra_start = soff;
+        gw.extra_count = 1i32;
+        IrInstId:vw = relay ir_block_append_inst(@ir, b, gw, lim);
+        if (vw.id < 0i32) { pass 72i32; }
+        relay ir_set_term_return(@ir, b, NO_IR_INST, NO_SPAN);
+        relay ir_add_entry_point(@ir, IrEntryPoint{
+            func_id: f, stage: ShaderStage.GuiFragment, name_idx: 0i32,
+            wg_x: 0u32, wg_y: 0u32, wg_z: 0u32, gui_params_global: NO_IR_GLOBAL, span: NO_SPAN
+        }, lim);
+        Result<NIL>:ver = verify_ir_module(@ir, lim);
+        if (!ver.is_error) { pass 72i32; }
+        if ((raw err_tag(ver.err)) != 7i32) { pass 72i32; }
+    }
+
+    // 3o. Untyped instruction (NO_TYPE) inside an unreachable block -> EShdIrInvalid (0 untyped nodes)
+    {
+        NpkShaderIR:ir = raw ir_module_init();
+        IrFuncId:f = relay ir_add_func(@ir, 0i32, TY_VOID, NO_SPAN, lim);
+        IrBlockId:b0 = relay ir_func_add_block(@ir, f, lim);
+        IrBlockId:bu = relay ir_func_add_block(@ir, f, lim);
+        relay ir_set_term_return(@ir, b0, NO_IR_INST, NO_SPAN);
+        IrInstId:bad = relay ir_block_append_inst(@ir, bu, raw ir_blank_inst(IrOp.ConstI32, NO_TYPE, NO_SPAN), lim);
+        if (bad.id < 0i32) { pass 73i32; }
+        relay ir_set_term_unreachable(@ir, bu, NO_SPAN);
+        Result<NIL>:ver = verify_ir_module(@ir, lim);
+        if (!ver.is_error) { pass 73i32; }
+        if ((raw err_tag(ver.err)) != 12i32) { pass 73i32; }
+    }
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 0i64) { exit 2i32; }
+    int32:rc = raw nikos_proof_harness();
+    if (rc != 0i32) { exit rc; }
+    Result<int32>:r1 = test_valid_full_module();
+    if (r1.is_error) { exit (120i32 + (raw err_tag(r1.err))); }
+    if (r1.value != 0i32) { exit r1.value; }
+    Result<int32>:r2 = test_ssa_dominance_and_merge();
+    if (r2.is_error) { exit (140i32 + (raw err_tag(r2.err))); }
+    if (r2.value != 0i32) { exit r2.value; }
+    Result<int32>:r3 = test_type_confusion_recursion_purity();
+    if (r3.is_error) { exit (160i32 + (raw err_tag(r3.err))); }
+    if (r3.value != 0i32) { exit r3.value; }
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (EShdUnsupported)    { exit 71i32; },
+        (EShdLex)            { exit 72i32; },
+        (EShdParse)          { exit 73i32; },
+        (EShdImport)         { exit 74i32; },
+        (EShdType)           { exit 75i32; },
+        (EShdRecursion)      { exit 76i32; },
+        (EShdPurity)         { exit 77i32; },
+        (EShdUniformity)     { exit 78i32; },
+        (EShdLoopBound)      { exit 79i32; },
+        (EShdLimit)          { exit 80i32; },
+        (EShdLayout)         { exit 81i32; },
+        (EShdIrInvalid)      { exit 82i32; },
+        (EShdModuleTooLarge) { exit 83i32; },
+        (EShdTargetDeferred) { exit 84i32; },
+        (EShdCpuRange)       { exit 85i32; },
+        (EShdKernelSpan)     { exit 86i32; },
+        (EShdBundleCorrupt)  { exit 87i32; },
+        (EShdCheckMismatch)  { exit 88i32; },
+        (OutOfBounds)        { exit 94i32; },
+        (IntOverflow)        { exit 93i32; },
+        (DivByZero)          { exit 97i32; },
+        (DivOverflow)        { exit 98i32; },
+        (ShiftRange)         { exit 115i32; },
+        (LimitViolated)      { exit 109i32; },
+        (DecreasesViolated)  { exit 108i32; },
+        (HeapOom)            { exit 92i32; },
+        (HeapBadRequest)     { exit 91i32; },
+        (StackExhausted)     { exit 106i32; },
+        (MachineFault)       { exit 107i32; },
+        (Unreachable)        { exit 95i32; },
+        (WildLeak)           { exit 96i32; },
+        (DriverLeak)         { exit 103i32; },
+        (*)                  { exit 99i32; }
+    }
+    exit 9i32;
+};

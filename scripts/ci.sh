@@ -24,13 +24,14 @@ run_step() {
     "$@"
 }
 
-TOTAL=2
+TOTAL=3
 if (( has_nikos )); then
     run_step 1 "$TOTAL" "Phase-0 seed (AT-SHD-03)" bash scripts/verify_seed.sh --require-nikos
 else
     run_step 1 "$TOTAL" "Phase-0 seed (NIKOS skipped)" bash scripts/verify_seed.sh
 fi
 run_step 2 "$TOTAL" "WP-SHD-01 contracts & AT-SHD-01" python3 -B tests/wp01_ast_types/wp01_ast_types.py
+run_step 3 "$TOTAL" "WP-SHD-02 NpkShaderIR & verify_ir_module (AT-SHD-02)" python3 -B tests/wp02_shader_ir/wp02_shader_ir.py
 
 if (( has_nikos )); then
     echo "[ci] $TOTAL/$TOTAL GATES GREEN"

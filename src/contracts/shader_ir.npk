@@ -1,0 +1,1789 @@
+// PORT-SHD-02 (WP-SHD-02, AT-SHD-02): Arena-indexed, strictly sum-typed NpkShaderIR
+// (IrFunc, structured IrBlock with OpSelectionMerge/OpLoopMerge invariants, SSA IrInst)
+// and inter-pass `verify_ir_module` validating SSA dominance, structured merge blocks,
+// call-graph acyclicity, and exact operand types (defeating CVE-2026-14423 type confusion).
+mod:shader_ir;
+
+pub use "./ast_types.npk".*;
+
+// --- Arena Handle IDs ------------------------------------------------------
+
+#[derive(Copy)] pub struct:IrFuncId   = { int32:id; };
+#[derive(Copy)] pub struct:IrBlockId  = { int32:id; };
+#[derive(Copy)] pub struct:IrInstId   = { int32:id; };
+#[derive(Copy)] pub struct:IrLocalId  = { int32:id; };
+#[derive(Copy)] pub struct:IrGlobalId = { int32:id; };
+
+pub fixed IrFuncId:NO_IR_FUNC     = IrFuncId{ id: -1i32 };
+pub fixed IrBlockId:NO_IR_BLOCK   = IrBlockId{ id: -1i32 };
+pub fixed IrInstId:NO_IR_INST     = IrInstId{ id: -1i32 };
+pub fixed IrLocalId:NO_IR_LOCAL   = IrLocalId{ id: -1i32 };
+pub fixed IrGlobalId:NO_IR_GLOBAL = IrGlobalId{ id: -1i32 };
+
+// --- Safety Annotation Bitflags on IrInst ----------------------------------
+
+pub fixed uint32:IR_FLAG_BOUNDS_CLAMPED = 1u32;   // Pass S1 bounds clamp applied
+pub fixed uint32:IR_FLAG_DIV_SANITIZED  = 2u32;   // Pass S4 div/mod/shift/cast sanitized
+pub fixed uint32:IR_FLAG_UNIFORM_VALUE  = 4u32;   // Pass S3 proven uniform
+pub fixed uint32:IR_FLAG_GUI_PINNED     = 8u32;   // Pass S4 @gui_fragment domain-pinned
+
+// --- Strictly Sum-Typed SSA Opcodes & Terminators --------------------------
+
+#[derive(Copy)]
+pub enum:IrOp = {
+    // Constants
+    ConstBool;
+    ConstI32;
+    ConstU32;
+    ConstF32;
+    ConstZero;
+    // Parameters, Locals (function-entry variables), and Globals
+    Param;
+    LocalLoad;
+    LocalStore;
+    GlobalLoad;
+    GlobalStore;
+    // Structured Aggregate & Indexed Access (zero raw pointers)
+    FieldExtract;
+    ElemExtract;
+    ElemExtractConst;
+    Swizzle;
+    VectorInsert;
+    Construct;
+    LocalElemStore;
+    GlobalElemLoad;
+    GlobalElemStore;
+    ArrayLength;
+    // Arithmetic, Bitwise, Comparison, Logic, Casts, Select
+    Unary;
+    Binary;
+    Cast;
+    Select;
+    // Calls & Built-Ins
+    Call;
+    BuiltinCall;
+    AtomicOp;
+};
+
+#[derive(Copy)]
+pub enum:IrTermKind = {
+    TermUnset;
+    TermBranch;
+    TermCondBranch;
+    TermSwitch;
+    TermLoop;
+    TermReturn;
+    TermDiscard;
+    TermUnreachable;
+};
+
+// One index step inside an access chain (LocalElemStore / GlobalElemLoad / GlobalElemStore / AtomicOp).
+#[derive(Copy)]
+pub struct:IrIndexStep = {
+    bool:is_const;
+    int32:const_idx;
+    IrInstId:dyn_idx;
+};
+
+#[derive(Copy)]
+pub struct:IrSwitchCase = {
+    int32:val_bits;
+    IrBlockId:target;
+};
+
+// Flat arena SSA instruction. Intrusive doubly-linked within its parent IrBlock so
+// Passes S1, S2, S4 and DCE insert/remove instructions in O(1) without shifting arenas.
+#[derive(Copy)]
+pub struct:IrInst = {
+    IrOp:op;
+    ShaderTypeId:ty;
+    IrBlockId:parent_block;
+    IrInstId:prev_inst;
+    IrInstId:next_inst;
+    IrInstId:op0;
+    IrInstId:op1;
+    IrInstId:op2;
+    int32:imm_i32;
+    uint32:imm_u32;
+    UnaryOp:unary_op;
+    BinaryOp:binary_op;
+    BuiltinFunc:builtin_fn;
+    int32:extra_start;       // range in ir.arg_vals (Construct/Call/BuiltinCall) or ir.index_steps
+    int32:extra_count;
+    uint32:flags;            // IR_FLAG_*
+    bool:alive;
+    SourceSpan:span;
+};
+
+#[derive(Copy)]
+pub struct:IrBlock = {
+    IrFuncId:parent_func;
+    IrInstId:inst_head;
+    IrInstId:inst_tail;
+    int32:inst_count;
+    IrTermKind:term_kind;
+    IrInstId:term_val;       // TermCondBranch cond / TermSwitch selector / TermReturn value
+    IrBlockId:target0;       // TermBranch target / TermCondBranch then / TermSwitch default / TermLoop body
+    IrBlockId:target1;       // TermCondBranch else / TermLoop continue
+    IrBlockId:merge_blk;     // TermCondBranch / TermSwitch / TermLoop merge block
+    int32:case_start;        // TermSwitch cases in ir.switch_cases
+    int32:case_count;
+    bool:has_max_trips;      // TermLoop Pass S2 bound metadata
+    int32:max_trips;
+    bool:is_canonical_loop;
+    SourceSpan:term_span;
+};
+
+#[derive(Copy)]
+pub struct:IrParam = {
+    int32:name_idx;
+    ShaderTypeId:ty;
+    bool:has_location;
+    int32:location;
+    BuiltinKind:builtin;
+    InterpMode:interp;
+    bool:has_blend_src;
+    int32:blend_src;
+    SourceSpan:span;
+};
+
+#[derive(Copy)]
+pub struct:IrLocal = {
+    int32:name_idx;
+    ShaderTypeId:ty;
+    bool:is_immutable;
+    SourceSpan:span;
+};
+
+#[derive(Copy)]
+pub struct:IrGlobal = {
+    int32:name_idx;
+    AddressSpace:space;
+    ShaderTypeId:ty;
+    bool:has_binding;
+    uint32:group;
+    uint32:binding;
+    bool:is_push_constant;
+    SourceSpan:span;
+};
+
+#[derive(Copy)]
+pub struct:IrFunc = {
+    int32:name_idx;
+    ShaderTypeId:ret_type;
+    bool:ret_has_location;
+    int32:ret_location;
+    BuiltinKind:ret_builtin;
+    int32:param_start;
+    int32:param_count;
+    int32:local_start;
+    int32:local_count;
+    int32:block_start;
+    int32:block_count;
+    bool:is_entry;
+    ShaderStage:entry_stage;
+    SourceSpan:span;
+};
+
+#[derive(Copy)]
+pub struct:IrEntryPoint = {
+    IrFuncId:func_id;
+    ShaderStage:stage;
+    int32:name_idx;
+    uint32:wg_x;
+    uint32:wg_y;
+    uint32:wg_z;
+    IrGlobalId:gui_params_global;
+    SourceSpan:span;
+};
+
+pub struct:NpkShaderIR = {
+    TypeArena:types;
+    List<string>:names;
+    List<IrGlobal>:globals;
+    List<IrEntryPoint>:entries;
+    List<IrFunc>:funcs;
+    List<IrParam>:params;
+    List<IrLocal>:locals;
+    List<IrBlock>:blocks;
+    List<IrInst>:insts;
+    List<IrInstId>:arg_vals;
+    List<IrIndexStep>:index_steps;
+    List<IrSwitchCase>:switch_cases;
+};
+
+// --- IR Construction & Mutation Helpers ------------------------------------
+
+pub func:ir_module_init = NpkShaderIR() never fails {
+    pass NpkShaderIR{
+        types: raw type_arena_init(),
+        names: raw list_init::<string>(16i64),
+        globals: raw list_init::<IrGlobal>(8i64),
+        entries: raw list_init::<IrEntryPoint>(4i64),
+        funcs: raw list_init::<IrFunc>(4i64),
+        params: raw list_init::<IrParam>(16i64),
+        locals: raw list_init::<IrLocal>(16i64),
+        blocks: raw list_init::<IrBlock>(16i64),
+        insts: raw list_init::<IrInst>(64i64),
+        arg_vals: raw list_init::<IrInstId>(32i64),
+        index_steps: raw list_init::<IrIndexStep>(16i64),
+        switch_cases: raw list_init::<IrSwitchCase>(8i64)
+    };
+};
+
+pub func:ir_intern_name = int32(NpkShaderIR->:ir, string:text) never fails {
+    int64:n = ir.names.count;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        if (string_equals(ir.names[i], text)) { pass (i =>! int32); }
+        i = i +% 1i64;
+    }
+    drop list_push(@ir.names, string_concat(text, ""));
+    pass (n =>! int32);
+};
+
+pub func:ir_add_global = IrGlobalId(NpkShaderIR->:ir, IrGlobal:g, ShaderLimits:lim) {
+    if (ir.globals.count >= lim.max_ir_nodes) { fail EShdLimit; }
+    int32:idx = ir.globals.count =>! int32;
+    drop list_push(@ir.globals, g);
+    pass IrGlobalId{ id: idx };
+};
+
+pub func:ir_add_func = IrFuncId(
+    NpkShaderIR->:ir, int32:name_idx, ShaderTypeId:ret_type, SourceSpan:span, ShaderLimits:lim
+) {
+    if (ir.funcs.count >= lim.max_ir_nodes) { fail EShdLimit; }
+    int32:fid = ir.funcs.count =>! int32;
+    drop list_push(@ir.funcs, IrFunc{
+        name_idx: name_idx,
+        ret_type: ret_type,
+        ret_has_location: false,
+        ret_location: 0i32,
+        ret_builtin: BuiltinKind.None,
+        param_start: ir.params.count =>! int32,
+        param_count: 0i32,
+        local_start: ir.locals.count =>! int32,
+        local_count: 0i32,
+        block_start: ir.blocks.count =>! int32,
+        block_count: 0i32,
+        is_entry: false,
+        entry_stage: ShaderStage.Fragment,
+        span: span
+    });
+    pass IrFuncId{ id: fid };
+};
+
+pub func:ir_func_add_param = int32(
+    NpkShaderIR->:ir, IrFuncId:fid, IrParam:pm, ShaderLimits:lim
+) {
+    int64:fi = fid.id => int64;
+    if ((fi < 0i64) || (fi >= ir.funcs.count)) { fail EShdIrInvalid; }
+    if (ir.params.count >= lim.max_ir_nodes) { fail EShdLimit; }
+    // Params for a function must be appended contiguously while building the function.
+    int64:expected = (ir.funcs[fi].param_start => int64) +% (ir.funcs[fi].param_count => int64);
+    if (ir.params.count != expected) { fail EShdIrInvalid; }
+    int32:pidx = ir.funcs[fi].param_count;
+    drop list_push(@ir.params, pm);
+    ir.funcs[fi].param_count = pidx +% 1i32;
+    pass pidx;
+};
+
+pub func:ir_func_add_local = IrLocalId(
+    NpkShaderIR->:ir, IrFuncId:fid, IrLocal:loc, ShaderLimits:lim
+) {
+    int64:fi = fid.id => int64;
+    if ((fi < 0i64) || (fi >= ir.funcs.count)) { fail EShdIrInvalid; }
+    if (ir.locals.count >= lim.max_ir_nodes) { fail EShdLimit; }
+    int64:expected = (ir.funcs[fi].local_start => int64) +% (ir.funcs[fi].local_count => int64);
+    if (ir.locals.count != expected) { fail EShdIrInvalid; }
+    int32:lidx = ir.locals.count =>! int32;
+    drop list_push(@ir.locals, loc);
+    ir.funcs[fi].local_count = ir.funcs[fi].local_count +% 1i32;
+    pass IrLocalId{ id: lidx };
+};
+
+pub func:ir_func_add_block = IrBlockId(
+    NpkShaderIR->:ir, IrFuncId:fid, ShaderLimits:lim
+) {
+    int64:fi = fid.id => int64;
+    if ((fi < 0i64) || (fi >= ir.funcs.count)) { fail EShdIrInvalid; }
+    if (ir.blocks.count >= lim.max_ir_nodes) { fail EShdLimit; }
+    int64:expected = (ir.funcs[fi].block_start => int64) +% (ir.funcs[fi].block_count => int64);
+    if (ir.blocks.count != expected) { fail EShdIrInvalid; }
+    int32:bid = ir.blocks.count =>! int32;
+    drop list_push(@ir.blocks, IrBlock{
+        parent_func: fid,
+        inst_head: NO_IR_INST,
+        inst_tail: NO_IR_INST,
+        inst_count: 0i32,
+        term_kind: IrTermKind.TermUnset,
+        term_val: NO_IR_INST,
+        target0: NO_IR_BLOCK,
+        target1: NO_IR_BLOCK,
+        merge_blk: NO_IR_BLOCK,
+        case_start: 0i32,
+        case_count: 0i32,
+        has_max_trips: false,
+        max_trips: 0i32,
+        is_canonical_loop: false,
+        term_span: NO_SPAN
+    });
+    ir.funcs[fi].block_count = ir.funcs[fi].block_count +% 1i32;
+    pass IrBlockId{ id: bid };
+};
+
+pub func:ir_add_entry_point = NIL(
+    NpkShaderIR->:ir, IrEntryPoint:ep, ShaderLimits:lim
+) {
+    int64:fi = ep.func_id.id => int64;
+    if ((fi < 0i64) || (fi >= ir.funcs.count)) { fail EShdIrInvalid; }
+    if (ir.entries.count >= lim.max_ir_nodes) { fail EShdLimit; }
+    ir.funcs[fi].is_entry = true;
+    ir.funcs[fi].entry_stage = ep.stage;
+    drop list_push(@ir.entries, ep);
+    pass NIL;
+};
+
+pub func:ir_blank_inst = IrInst(IrOp:op, ShaderTypeId:ty, SourceSpan:span) pure never fails {
+    pass IrInst{
+        op: op,
+        ty: ty,
+        parent_block: NO_IR_BLOCK,
+        prev_inst: NO_IR_INST,
+        next_inst: NO_IR_INST,
+        op0: NO_IR_INST,
+        op1: NO_IR_INST,
+        op2: NO_IR_INST,
+        imm_i32: 0i32,
+        imm_u32: 0u32,
+        unary_op: UnaryOp.Neg,
+        binary_op: BinaryOp.Add,
+        builtin_fn: BuiltinFunc.Abs,
+        extra_start: 0i32,
+        extra_count: 0i32,
+        flags: 0u32,
+        alive: true,
+        span: span
+    };
+};
+
+// Appends a new instruction to the end of `bid`, enforcing lim.max_ir_nodes.
+pub func:ir_block_append_inst = IrInstId(
+    NpkShaderIR->:ir, IrBlockId:bid, IrInst:inst, ShaderLimits:lim
+) {
+    int64:bi = bid.id => int64;
+    if ((bi < 0i64) || (bi >= ir.blocks.count)) { fail EShdIrInvalid; }
+    if (ir.insts.count >= lim.max_ir_nodes) { fail EShdLimit; }
+    IrInst:node = inst;
+    node.parent_block = bid;
+    node.prev_inst = ir.blocks[bi].inst_tail;
+    node.next_inst = NO_IR_INST;
+    node.alive = true;
+
+    IrInstId:iid = IrInstId{ id: ir.insts.count =>! int32 };
+    drop list_push(@ir.insts, node);
+
+    IrInstId:old_tail = ir.blocks[bi].inst_tail;
+    if (old_tail.id < 0i32) {
+        ir.blocks[bi].inst_head = iid;
+    } else {
+        ir.insts[old_tail.id => int64].next_inst = iid;
+    }
+    ir.blocks[bi].inst_tail = iid;
+    ir.blocks[bi].inst_count = ir.blocks[bi].inst_count +% 1i32;
+    pass iid;
+};
+
+// Inserts a new instruction immediately before `anchor` in O(1) (for Passes S1/S2/S4).
+pub func:ir_inst_insert_before = IrInstId(
+    NpkShaderIR->:ir, IrInstId:anchor, IrInst:inst, ShaderLimits:lim
+) {
+    int64:ai = anchor.id => int64;
+    if ((ai < 0i64) || (ai >= ir.insts.count)) { fail EShdIrInvalid; }
+    if (!(ir.insts[ai].alive)) { fail EShdIrInvalid; }
+    IrBlockId:bid = ir.insts[ai].parent_block;
+    int64:bi = bid.id => int64;
+    if ((bi < 0i64) || (bi >= ir.blocks.count)) { fail EShdIrInvalid; }
+    if (ir.insts.count >= lim.max_ir_nodes) { fail EShdLimit; }
+
+    IrInstId:prev = ir.insts[ai].prev_inst;
+    IrInst:node = inst;
+    node.parent_block = bid;
+    node.prev_inst = prev;
+    node.next_inst = anchor;
+    node.alive = true;
+
+    IrInstId:iid = IrInstId{ id: ir.insts.count =>! int32 };
+    drop list_push(@ir.insts, node);
+
+    if (prev.id < 0i32) {
+        ir.blocks[bi].inst_head = iid;
+    } else {
+        ir.insts[prev.id => int64].next_inst = iid;
+    }
+    ir.insts[ai].prev_inst = iid;
+    ir.blocks[bi].inst_count = ir.blocks[bi].inst_count +% 1i32;
+    pass iid;
+};
+
+// Unlinks an instruction from its parent block in O(1) (for DCE / constant folding).
+pub func:ir_inst_remove = NIL(NpkShaderIR->:ir, IrInstId:target) {
+    int64:ti = target.id => int64;
+    if ((ti < 0i64) || (ti >= ir.insts.count)) { fail EShdIrInvalid; }
+    if (!(ir.insts[ti].alive)) { fail EShdIrInvalid; }
+    IrBlockId:bid = ir.insts[ti].parent_block;
+    int64:bi = bid.id => int64;
+    if ((bi < 0i64) || (bi >= ir.blocks.count)) { fail EShdIrInvalid; }
+
+    IrInstId:prev = ir.insts[ti].prev_inst;
+    IrInstId:nxt = ir.insts[ti].next_inst;
+    if (prev.id < 0i32) {
+        ir.blocks[bi].inst_head = nxt;
+    } else {
+        ir.insts[prev.id => int64].next_inst = nxt;
+    }
+    if (nxt.id < 0i32) {
+        ir.blocks[bi].inst_tail = prev;
+    } else {
+        ir.insts[nxt.id => int64].prev_inst = prev;
+    }
+    ir.insts[ti].prev_inst = NO_IR_INST;
+    ir.insts[ti].next_inst = NO_IR_INST;
+    ir.insts[ti].parent_block = NO_IR_BLOCK;
+    ir.insts[ti].alive = false;
+    ir.blocks[bi].inst_count = ir.blocks[bi].inst_count -% 1i32;
+    pass NIL;
+};
+
+pub func:ir_append_args = int32(
+    NpkShaderIR->:ir, fixed IrInstId[]:vals, ShaderLimits:lim
+) {
+    if ((ir.arg_vals.count +% vals.len) > (lim.max_ir_nodes * 4i64)) { fail EShdLimit; }
+    int32:start = ir.arg_vals.count =>! int32;
+    int64:i = 0i64;
+    while (i < vals.len) decreases (vals.len - i) {
+        drop list_push(@ir.arg_vals, vals[i]);
+        i = i +% 1i64;
+    }
+    pass start;
+};
+
+pub func:ir_append_index_steps = int32(
+    NpkShaderIR->:ir, fixed IrIndexStep[]:steps, ShaderLimits:lim
+) {
+    if ((ir.index_steps.count +% steps.len) > (lim.max_ir_nodes * 4i64)) { fail EShdLimit; }
+    int32:start = ir.index_steps.count =>! int32;
+    int64:i = 0i64;
+    while (i < steps.len) decreases (steps.len - i) {
+        drop list_push(@ir.index_steps, steps[i]);
+        i = i +% 1i64;
+    }
+    pass start;
+};
+
+pub func:ir_set_term_branch = NIL(
+    NpkShaderIR->:ir, IrBlockId:bid, IrBlockId:tgt, SourceSpan:span
+) {
+    int64:bi = bid.id => int64;
+    if ((bi < 0i64) || (bi >= ir.blocks.count)) { fail EShdIrInvalid; }
+    ir.blocks[bi].term_kind = IrTermKind.TermBranch;
+    ir.blocks[bi].target0 = tgt;
+    ir.blocks[bi].target1 = NO_IR_BLOCK;
+    ir.blocks[bi].merge_blk = NO_IR_BLOCK;
+    ir.blocks[bi].term_val = NO_IR_INST;
+    ir.blocks[bi].term_span = span;
+    pass NIL;
+};
+
+pub func:ir_set_term_cond = NIL(
+    NpkShaderIR->:ir, IrBlockId:bid, IrInstId:cond,
+    IrBlockId:then_blk, IrBlockId:else_blk, IrBlockId:merge_blk, SourceSpan:span
+) {
+    int64:bi = bid.id => int64;
+    if ((bi < 0i64) || (bi >= ir.blocks.count)) { fail EShdIrInvalid; }
+    ir.blocks[bi].term_kind = IrTermKind.TermCondBranch;
+    ir.blocks[bi].term_val = cond;
+    ir.blocks[bi].target0 = then_blk;
+    ir.blocks[bi].target1 = else_blk;
+    ir.blocks[bi].merge_blk = merge_blk;
+    ir.blocks[bi].term_span = span;
+    pass NIL;
+};
+
+pub func:ir_set_term_switch = NIL(
+    NpkShaderIR->:ir, IrBlockId:bid, IrInstId:selector,
+    IrBlockId:default_blk, IrBlockId:merge_blk, fixed IrSwitchCase[]:cases,
+    SourceSpan:span, ShaderLimits:lim
+) {
+    int64:bi = bid.id => int64;
+    if ((bi < 0i64) || (bi >= ir.blocks.count)) { fail EShdIrInvalid; }
+    if ((ir.switch_cases.count +% cases.len) > lim.max_ir_nodes) { fail EShdLimit; }
+    int32:cstart = ir.switch_cases.count =>! int32;
+    int64:i = 0i64;
+    while (i < cases.len) decreases (cases.len - i) {
+        drop list_push(@ir.switch_cases, cases[i]);
+        i = i +% 1i64;
+    }
+    ir.blocks[bi].term_kind = IrTermKind.TermSwitch;
+    ir.blocks[bi].term_val = selector;
+    ir.blocks[bi].target0 = default_blk;
+    ir.blocks[bi].target1 = NO_IR_BLOCK;
+    ir.blocks[bi].merge_blk = merge_blk;
+    ir.blocks[bi].case_start = cstart;
+    ir.blocks[bi].case_count = cases.len =>! int32;
+    ir.blocks[bi].term_span = span;
+    pass NIL;
+};
+
+pub func:ir_set_term_loop = NIL(
+    NpkShaderIR->:ir, IrBlockId:bid, IrBlockId:body_blk, IrBlockId:continue_blk,
+    IrBlockId:merge_blk, bool:has_bound, int32:max_trips, bool:is_canon, SourceSpan:span
+) {
+    int64:bi = bid.id => int64;
+    if ((bi < 0i64) || (bi >= ir.blocks.count)) { fail EShdIrInvalid; }
+    ir.blocks[bi].term_kind = IrTermKind.TermLoop;
+    ir.blocks[bi].term_val = NO_IR_INST;
+    ir.blocks[bi].target0 = body_blk;
+    ir.blocks[bi].target1 = continue_blk;
+    ir.blocks[bi].merge_blk = merge_blk;
+    ir.blocks[bi].has_max_trips = has_bound;
+    ir.blocks[bi].max_trips = max_trips;
+    ir.blocks[bi].is_canonical_loop = is_canon;
+    ir.blocks[bi].term_span = span;
+    pass NIL;
+};
+
+pub func:ir_set_term_return = NIL(
+    NpkShaderIR->:ir, IrBlockId:bid, IrInstId:ret_val, SourceSpan:span
+) {
+    int64:bi = bid.id => int64;
+    if ((bi < 0i64) || (bi >= ir.blocks.count)) { fail EShdIrInvalid; }
+    ir.blocks[bi].term_kind = IrTermKind.TermReturn;
+    ir.blocks[bi].term_val = ret_val;
+    ir.blocks[bi].target0 = NO_IR_BLOCK;
+    ir.blocks[bi].target1 = NO_IR_BLOCK;
+    ir.blocks[bi].merge_blk = NO_IR_BLOCK;
+    ir.blocks[bi].term_span = span;
+    pass NIL;
+};
+
+pub func:ir_set_term_discard = NIL(
+    NpkShaderIR->:ir, IrBlockId:bid, SourceSpan:span
+) {
+    int64:bi = bid.id => int64;
+    if ((bi < 0i64) || (bi >= ir.blocks.count)) { fail EShdIrInvalid; }
+    ir.blocks[bi].term_kind = IrTermKind.TermDiscard;
+    ir.blocks[bi].term_val = NO_IR_INST;
+    ir.blocks[bi].target0 = NO_IR_BLOCK;
+    ir.blocks[bi].target1 = NO_IR_BLOCK;
+    ir.blocks[bi].merge_blk = NO_IR_BLOCK;
+    ir.blocks[bi].term_span = span;
+    pass NIL;
+};
+
+pub func:ir_set_term_unreachable = NIL(
+    NpkShaderIR->:ir, IrBlockId:bid, SourceSpan:span
+) {
+    int64:bi = bid.id => int64;
+    if ((bi < 0i64) || (bi >= ir.blocks.count)) { fail EShdIrInvalid; }
+    ir.blocks[bi].term_kind = IrTermKind.TermUnreachable;
+    ir.blocks[bi].term_val = NO_IR_INST;
+    ir.blocks[bi].target0 = NO_IR_BLOCK;
+    ir.blocks[bi].target1 = NO_IR_BLOCK;
+    ir.blocks[bi].merge_blk = NO_IR_BLOCK;
+    ir.blocks[bi].term_span = span;
+    pass NIL;
+};
+
+// ===========================================================================
+// Inter-Pass Verifier (`verify_ir_module`, AT-SHD-02, CVE-2026-14423 Defense)
+// ===========================================================================
+
+func:filled_i32 = List<int32>(int64:n, int32:val) never fails {
+    List<int32>:lst = raw list_init::<int32>(is (n > 0i64) : n : 1i64);
+    while (lst.count < n) decreases (n - lst.count) { drop list_push(@lst, val); }
+    pass lst;
+};
+
+func:blk_in_func = bool(IrFunc:f, IrBlockId:bid) pure never fails {
+    int64:lo = f.block_start => int64;
+    int64:hi = lo +% (f.block_count => int64);
+    int64:b = bid.id => int64;
+    pass ((b >= lo) && (b < hi));
+};
+
+func:is_int_scalar = bool(ShaderType:t) pure never fails {
+    pass ((t.kind == ShaderTypeKind.Scalar)
+        && ((t.scalar == ScalarKind.I32) || (t.scalar == ScalarKind.U32)));
+};
+
+func:is_int_scalar_or_vec = bool(ShaderType:t) pure never fails {
+    if ((t.kind != ShaderTypeKind.Scalar) && (t.kind != ShaderTypeKind.Vector)) { pass false; }
+    pass ((t.scalar == ScalarKind.I32) || (t.scalar == ScalarKind.U32));
+};
+
+func:is_numeric_scalar_or_vec = bool(ShaderType:t) pure never fails {
+    if ((t.kind != ShaderTypeKind.Scalar) && (t.kind != ShaderTypeKind.Vector)) { pass false; }
+    pass (t.scalar != ScalarKind.Bool);
+};
+
+func:is_bool_scalar_or_vec = bool(ShaderType:t) pure never fails {
+    if ((t.kind != ShaderTypeKind.Scalar) && (t.kind != ShaderTypeKind.Vector)) { pass false; }
+    pass (t.scalar == ScalarKind.Bool);
+};
+
+func:type_lanes = int32(ShaderType:t) pure never fails {
+    if (t.kind == ShaderTypeKind.Scalar) { pass 1i32; }
+    if (t.kind == ShaderTypeKind.Vector) { pass t.lanes; }
+    pass 0i32;
+};
+
+// Pure type-rule checker for `IrOp.Unary` (exported for direct NIKOS proof too).
+pub func:verify_unary_types = bool(UnaryOp:uop, ShaderType:src, ShaderType:dst) pure never fails {
+    if ((src.kind != dst.kind) || (src.scalar != dst.scalar) || (src.lanes != dst.lanes)) { pass false; }
+    pick (uop) {
+        (UnaryOp.Neg) {
+            if ((src.kind != ShaderTypeKind.Scalar) && (src.kind != ShaderTypeKind.Vector)) { pass false; }
+            pass ((src.scalar == ScalarKind.I32) || (src.scalar == ScalarKind.F32));
+        },
+        (UnaryOp.Not) {
+            pass (raw is_bool_scalar_or_vec(src));
+        },
+        (UnaryOp.BitNot) {
+            pass (raw is_int_scalar_or_vec(src));
+        }
+    }
+};
+
+// Pure type-rule checker for `IrOp.Binary` (strict zero-implicit-conversion WGSL rules;
+// scalar-vector splats for Add/Sub/Div/Mod are materialized via `Construct` during lowering,
+// matching SPIR-V 1.6).
+pub func:verify_binary_types = bool(
+    BinaryOp:bop, ShaderType:lhs, ShaderType:rhs, ShaderType:dst
+) pure never fails {
+    pick (bop) {
+        (BinaryOp.Add) {
+            if ((lhs.kind == ShaderTypeKind.Matrix) && (rhs.kind == ShaderTypeKind.Matrix)) {
+                pass ((lhs.cols == rhs.cols) && (lhs.lanes == rhs.lanes)
+                    && (dst.kind == ShaderTypeKind.Matrix) && (dst.cols == lhs.cols) && (dst.lanes == lhs.lanes));
+            }
+            if (!(raw is_numeric_scalar_or_vec(lhs))) { pass false; }
+            pass ((lhs.kind == rhs.kind) && (lhs.scalar == rhs.scalar) && (lhs.lanes == rhs.lanes)
+                && (dst.kind == lhs.kind) && (dst.scalar == lhs.scalar) && (dst.lanes == lhs.lanes));
+        },
+        (BinaryOp.Sub) {
+            if ((lhs.kind == ShaderTypeKind.Matrix) && (rhs.kind == ShaderTypeKind.Matrix)) {
+                pass ((lhs.cols == rhs.cols) && (lhs.lanes == rhs.lanes)
+                    && (dst.kind == ShaderTypeKind.Matrix) && (dst.cols == lhs.cols) && (dst.lanes == lhs.lanes));
+            }
+            if (!(raw is_numeric_scalar_or_vec(lhs))) { pass false; }
+            pass ((lhs.kind == rhs.kind) && (lhs.scalar == rhs.scalar) && (lhs.lanes == rhs.lanes)
+                && (dst.kind == lhs.kind) && (dst.scalar == lhs.scalar) && (dst.lanes == lhs.lanes));
+        },
+        (BinaryOp.Mul) {
+            // Same numeric scalar/vec
+            if ((raw is_numeric_scalar_or_vec(lhs)) && (lhs.kind == rhs.kind)
+                && (lhs.scalar == rhs.scalar) && (lhs.lanes == rhs.lanes)) {
+                pass ((dst.kind == lhs.kind) && (dst.scalar == lhs.scalar) && (dst.lanes == lhs.lanes));
+            }
+            // Vector * Scalar or Scalar * Vector of same numeric scalar kind
+            if ((lhs.kind == ShaderTypeKind.Vector) && (rhs.kind == ShaderTypeKind.Scalar)
+                && (lhs.scalar != ScalarKind.Bool) && (lhs.scalar == rhs.scalar)) {
+                pass ((dst.kind == ShaderTypeKind.Vector) && (dst.scalar == lhs.scalar) && (dst.lanes == lhs.lanes));
+            }
+            if ((lhs.kind == ShaderTypeKind.Scalar) && (rhs.kind == ShaderTypeKind.Vector)
+                && (lhs.scalar != ScalarKind.Bool) && (lhs.scalar == rhs.scalar)) {
+                pass ((dst.kind == ShaderTypeKind.Vector) && (dst.scalar == rhs.scalar) && (dst.lanes == rhs.lanes));
+            }
+            // Matrix * f32 or f32 * Matrix
+            if ((lhs.kind == ShaderTypeKind.Matrix) && (rhs.kind == ShaderTypeKind.Scalar)
+                && (rhs.scalar == ScalarKind.F32)) {
+                pass ((dst.kind == ShaderTypeKind.Matrix) && (dst.cols == lhs.cols) && (dst.lanes == lhs.lanes));
+            }
+            if ((lhs.kind == ShaderTypeKind.Scalar) && (lhs.scalar == ScalarKind.F32)
+                && (rhs.kind == ShaderTypeKind.Matrix)) {
+                pass ((dst.kind == ShaderTypeKind.Matrix) && (dst.cols == rhs.cols) && (dst.lanes == rhs.lanes));
+            }
+            // matCxR * vecC -> vecR
+            if ((lhs.kind == ShaderTypeKind.Matrix) && (rhs.kind == ShaderTypeKind.Vector)
+                && (rhs.scalar == ScalarKind.F32) && (rhs.lanes == lhs.cols)) {
+                pass ((dst.kind == ShaderTypeKind.Vector) && (dst.scalar == ScalarKind.F32) && (dst.lanes == lhs.lanes));
+            }
+            // vecR * matCxR -> vecC
+            if ((lhs.kind == ShaderTypeKind.Vector) && (lhs.scalar == ScalarKind.F32)
+                && (rhs.kind == ShaderTypeKind.Matrix) && (lhs.lanes == rhs.lanes)) {
+                pass ((dst.kind == ShaderTypeKind.Vector) && (dst.scalar == ScalarKind.F32) && (dst.lanes == rhs.cols));
+            }
+            // matKxR * matCxK -> matCxR
+            if ((lhs.kind == ShaderTypeKind.Matrix) && (rhs.kind == ShaderTypeKind.Matrix)
+                && (lhs.cols == rhs.lanes)) {
+                pass ((dst.kind == ShaderTypeKind.Matrix) && (dst.cols == rhs.cols) && (dst.lanes == lhs.lanes));
+            }
+            pass false;
+        },
+        (BinaryOp.Div) {
+            if (!(raw is_numeric_scalar_or_vec(lhs))) { pass false; }
+            pass ((lhs.kind == rhs.kind) && (lhs.scalar == rhs.scalar) && (lhs.lanes == rhs.lanes)
+                && (dst.kind == lhs.kind) && (dst.scalar == lhs.scalar) && (dst.lanes == lhs.lanes));
+        },
+        (BinaryOp.Mod) {
+            if (!(raw is_numeric_scalar_or_vec(lhs))) { pass false; }
+            pass ((lhs.kind == rhs.kind) && (lhs.scalar == rhs.scalar) && (lhs.lanes == rhs.lanes)
+                && (dst.kind == lhs.kind) && (dst.scalar == lhs.scalar) && (dst.lanes == lhs.lanes));
+        },
+        (BinaryOp.BitAnd) {
+            if (!(raw is_int_scalar_or_vec(lhs))) { pass false; }
+            pass ((lhs.kind == rhs.kind) && (lhs.scalar == rhs.scalar) && (lhs.lanes == rhs.lanes)
+                && (dst.kind == lhs.kind) && (dst.scalar == lhs.scalar) && (dst.lanes == lhs.lanes));
+        },
+        (BinaryOp.BitOr) {
+            if (!(raw is_int_scalar_or_vec(lhs))) { pass false; }
+            pass ((lhs.kind == rhs.kind) && (lhs.scalar == rhs.scalar) && (lhs.lanes == rhs.lanes)
+                && (dst.kind == lhs.kind) && (dst.scalar == lhs.scalar) && (dst.lanes == lhs.lanes));
+        },
+        (BinaryOp.BitXor) {
+            if (!(raw is_int_scalar_or_vec(lhs))) { pass false; }
+            pass ((lhs.kind == rhs.kind) && (lhs.scalar == rhs.scalar) && (lhs.lanes == rhs.lanes)
+                && (dst.kind == lhs.kind) && (dst.scalar == lhs.scalar) && (dst.lanes == lhs.lanes));
+        },
+        (BinaryOp.Shl) {
+            // WGSL: LHS is i32/u32 scalar/vec, RHS is u32 scalar/vec with matching lanes
+            if (!(raw is_int_scalar_or_vec(lhs))) { pass false; }
+            pass ((rhs.kind == lhs.kind) && (rhs.scalar == ScalarKind.U32) && (rhs.lanes == lhs.lanes)
+                && (dst.kind == lhs.kind) && (dst.scalar == lhs.scalar) && (dst.lanes == lhs.lanes));
+        },
+        (BinaryOp.Shr) {
+            if (!(raw is_int_scalar_or_vec(lhs))) { pass false; }
+            pass ((rhs.kind == lhs.kind) && (rhs.scalar == ScalarKind.U32) && (rhs.lanes == lhs.lanes)
+                && (dst.kind == lhs.kind) && (dst.scalar == lhs.scalar) && (dst.lanes == lhs.lanes));
+        },
+        (BinaryOp.Eq) {
+            if ((lhs.kind != ShaderTypeKind.Scalar) && (lhs.kind != ShaderTypeKind.Vector)) { pass false; }
+            pass ((lhs.kind == rhs.kind) && (lhs.scalar == rhs.scalar) && (lhs.lanes == rhs.lanes)
+                && (dst.kind == lhs.kind) && (dst.scalar == ScalarKind.Bool) && (dst.lanes == lhs.lanes));
+        },
+        (BinaryOp.Ne) {
+            if ((lhs.kind != ShaderTypeKind.Scalar) && (lhs.kind != ShaderTypeKind.Vector)) { pass false; }
+            pass ((lhs.kind == rhs.kind) && (lhs.scalar == rhs.scalar) && (lhs.lanes == rhs.lanes)
+                && (dst.kind == lhs.kind) && (dst.scalar == ScalarKind.Bool) && (dst.lanes == lhs.lanes));
+        },
+        (BinaryOp.Lt) {
+            if (!(raw is_numeric_scalar_or_vec(lhs))) { pass false; }
+            pass ((lhs.kind == rhs.kind) && (lhs.scalar == rhs.scalar) && (lhs.lanes == rhs.lanes)
+                && (dst.kind == lhs.kind) && (dst.scalar == ScalarKind.Bool) && (dst.lanes == lhs.lanes));
+        },
+        (BinaryOp.Le) {
+            if (!(raw is_numeric_scalar_or_vec(lhs))) { pass false; }
+            pass ((lhs.kind == rhs.kind) && (lhs.scalar == rhs.scalar) && (lhs.lanes == rhs.lanes)
+                && (dst.kind == lhs.kind) && (dst.scalar == ScalarKind.Bool) && (dst.lanes == lhs.lanes));
+        },
+        (BinaryOp.Gt) {
+            if (!(raw is_numeric_scalar_or_vec(lhs))) { pass false; }
+            pass ((lhs.kind == rhs.kind) && (lhs.scalar == rhs.scalar) && (lhs.lanes == rhs.lanes)
+                && (dst.kind == lhs.kind) && (dst.scalar == ScalarKind.Bool) && (dst.lanes == lhs.lanes));
+        },
+        (BinaryOp.Ge) {
+            if (!(raw is_numeric_scalar_or_vec(lhs))) { pass false; }
+            pass ((lhs.kind == rhs.kind) && (lhs.scalar == rhs.scalar) && (lhs.lanes == rhs.lanes)
+                && (dst.kind == lhs.kind) && (dst.scalar == ScalarKind.Bool) && (dst.lanes == lhs.lanes));
+        },
+        (BinaryOp.LogAnd) {
+            pass ((lhs.kind == ShaderTypeKind.Scalar) && (lhs.scalar == ScalarKind.Bool)
+                && (rhs.kind == ShaderTypeKind.Scalar) && (rhs.scalar == ScalarKind.Bool)
+                && (dst.kind == ShaderTypeKind.Scalar) && (dst.scalar == ScalarKind.Bool));
+        },
+        (BinaryOp.LogOr) {
+            pass ((lhs.kind == ShaderTypeKind.Scalar) && (lhs.scalar == ScalarKind.Bool)
+                && (rhs.kind == ShaderTypeKind.Scalar) && (rhs.scalar == ScalarKind.Bool)
+                && (dst.kind == ShaderTypeKind.Scalar) && (dst.scalar == ScalarKind.Bool));
+        }
+    }
+};
+
+// Pure type-rule checker for `IrOp.Cast` (explicit scalar/vector conversions).
+pub func:verify_cast_types = bool(ShaderType:src, ShaderType:dst) pure never fails {
+    if ((src.kind != ShaderTypeKind.Scalar) && (src.kind != ShaderTypeKind.Vector)) { pass false; }
+    pass ((src.kind == dst.kind) && (src.lanes == dst.lanes));
+};
+
+// Pure type-rule checker for `IrOp.Select`: cond (bool/vecN<bool>), false_v (T), true_v (T) -> T.
+pub func:verify_select_types = bool(
+    ShaderType:cond, ShaderType:fv, ShaderType:tv, ShaderType:dst
+) pure never fails {
+    if ((fv.kind != ShaderTypeKind.Scalar) && (fv.kind != ShaderTypeKind.Vector)) { pass false; }
+    if ((fv.kind != tv.kind) || (fv.scalar != tv.scalar) || (fv.lanes != tv.lanes)) { pass false; }
+    if ((fv.kind != dst.kind) || (fv.scalar != dst.scalar) || (fv.lanes != dst.lanes)) { pass false; }
+    if ((cond.kind == ShaderTypeKind.Scalar) && (cond.scalar == ScalarKind.Bool)) { pass true; }
+    pass ((cond.kind == ShaderTypeKind.Vector) && (cond.scalar == ScalarKind.Bool) && (cond.lanes == fv.lanes));
+};
+
+// Checks that `u` is a live, non-void SSA value in `func` that strictly dominates `use_blk`
+// (or precedes `use_ord` when defined in `use_blk`).
+func:check_ssa_use = NIL(
+    NpkShaderIR->:ir, IrFunc:f, IrInstId:u, int64:use_rel_blk, int32:use_ord,
+    fixed int32[]:inst_ord, fixed int32[]:idom, int64:rpo_len
+) {
+    int64:ui = u.id => int64;
+    if ((ui < 0i64) || (ui >= ir.insts.count)) { fail EShdIrInvalid; }
+    IrInst:def_inst = ir.insts[ui];
+    if (!(def_inst.alive)) { fail EShdIrInvalid; }
+    if (def_inst.ty.id == TY_VOID.id) { fail EShdIrInvalid; }
+    if (!(raw blk_in_func(f, def_inst.parent_block))) { fail EShdIrInvalid; }
+
+    int64:def_rel = (def_inst.parent_block.id => int64) -% (f.block_start => int64);
+    if ((def_rel < 0i64) || (def_rel >= idom.len)) { fail EShdIrInvalid; }
+    if (idom[def_rel] < 0i32) { fail EShdIrInvalid; }   // defined in unreachable block!
+
+    if (def_rel == use_rel_blk) {
+        if ((inst_ord[ui] < 0i32) || (inst_ord[ui] >= use_ord)) { fail EShdIrInvalid; }
+        pass NIL;
+    }
+
+    // Walk immediate dominators from `use_rel_blk` up to root `0` looking for `def_rel`.
+    int64:cur = use_rel_blk;
+    int64:hops = rpo_len +% 1i64;
+    while (hops > 0i64) decreases hops {
+        if (cur == def_rel) { pass NIL; }
+        if (cur == 0i64) { fail EShdIrInvalid; }
+        int64:nxt = idom[cur] => int64;
+        if ((nxt < 0i64) || (nxt >= idom.len) || (nxt == cur)) { fail EShdIrInvalid; }
+        cur = nxt;
+        hops = hops -% 1i64;
+    }
+    fail EShdIrInvalid;
+};
+
+func:block_dominates = bool(int64:dom_rel, int64:sub_rel, fixed int32[]:idom, int64:rpo_len) never fails {
+    if ((dom_rel < 0i64) || (sub_rel < 0i64) || (dom_rel >= idom.len) || (sub_rel >= idom.len)) { pass false; }
+    if ((idom[dom_rel] < 0i32) || (idom[sub_rel] < 0i32)) { pass false; }
+    int64:cur = sub_rel;
+    int64:hops = rpo_len +% 1i64;
+    while (hops > 0i64) decreases hops {
+        if (cur == dom_rel) { pass true; }
+        if (cur == 0i64) { pass false; }
+        int64:nxt = idom[cur] => int64;
+        if ((nxt < 0i64) || (nxt >= idom.len) || (nxt == cur)) { pass false; }
+        cur = nxt;
+        hops = hops -% 1i64;
+    }
+    pass false;
+};
+
+// Cooper-Harvey-Kennedy immediate-dominator intersection over RPO indices.
+func:dom_intersect = int32(int32:b1, int32:b2, fixed int32[]:rpo_of, fixed int32[]:idom, int64:lim_steps) never fails {
+    int32:f1 = b1;
+    int32:f2 = b2;
+    int64:guard = lim_steps * 2i64 +% 2i64;
+    while ((f1 != f2) && (guard > 0i64)) decreases guard {
+        while ((f1 != f2) && (rpo_of[f1 => int64] > rpo_of[f2 => int64]) && (guard > 0i64)) decreases guard {
+            int32:nx = idom[f1 => int64];
+            if ((nx < 0i32) || (nx == f1)) { pass 0i32; }
+            f1 = nx;
+            guard = guard -% 1i64;
+        }
+        while ((f1 != f2) && (rpo_of[f2 => int64] > rpo_of[f1 => int64]) && (guard > 0i64)) decreases guard {
+            int32:nx = idom[f2 => int64];
+            if ((nx < 0i32) || (nx == f2)) { pass 0i32; }
+            f2 = nx;
+            guard = guard -% 1i64;
+        }
+    }
+    pass f1;
+};
+
+// Walks an IrIndexStep chain starting at `base_ty`, verifying dynamic index dominance/types
+// and constant index bounds, returning the final resolved ShaderTypeId.
+func:verify_index_chain = ShaderTypeId(
+    NpkShaderIR->:ir, IrFunc:f, ShaderTypeId:base_ty, int32:step_start, int32:step_count,
+    int64:use_rel_blk, int32:use_ord, fixed int32[]:inst_ord, fixed int32[]:idom, int64:rpo_len
+) {
+    if ((step_start < 0i32) || (step_count < 0i32)) { fail EShdIrInvalid; }
+    int64:ss = step_start => int64;
+    int64:sc = step_count => int64;
+    if ((ss +% sc) > ir.index_steps.count) { fail EShdIrInvalid; }
+
+    ShaderTypeId:cur_tid = base_ty;
+    int64:k = 0i64;
+    while (k < sc) decreases (sc - k) {
+        if (!(raw type_id_valid(@ir.types, cur_tid))) { fail EShdIrInvalid; }
+        ShaderType:ct = ir.types.types[cur_tid.id => int64];
+        IrIndexStep:st = ir.index_steps[ss +% k];
+
+        if (st.is_const) {
+            if (ct.kind == ShaderTypeKind.Struct) {
+                int64:si = ct.struct_idx => int64;
+                if ((si < 0i64) || (si >= ir.types.structs.count)) { fail EShdIrInvalid; }
+                StructTypeMeta:sm = ir.types.structs[si];
+                if ((st.const_idx < 0i32) || (st.const_idx >= sm.field_count)) { fail EShdIrInvalid; }
+                cur_tid = ir.types.fields[(sm.field_start => int64) +% (st.const_idx => int64)].ty;
+            } else if (ct.kind == ShaderTypeKind.FixedArray) {
+                if ((st.const_idx < 0i32) || (st.const_idx >= ct.arr_len)) { fail EShdIrInvalid; }
+                cur_tid = ct.elem_type;
+            } else if (ct.kind == ShaderTypeKind.RuntimeArray) {
+                if (st.const_idx < 0i32) { fail EShdIrInvalid; }
+                cur_tid = ct.elem_type;
+            } else if (ct.kind == ShaderTypeKind.Matrix) {
+                if ((st.const_idx < 0i32) || (st.const_idx >= ct.cols)) { fail EShdIrInvalid; }
+                cur_tid = relay type_vec_id(ScalarKind.F32, ct.lanes);
+            } else if (ct.kind == ShaderTypeKind.Vector) {
+                if ((st.const_idx < 0i32) || (st.const_idx >= ct.lanes)) { fail EShdIrInvalid; }
+                cur_tid = raw type_scalar_id(ct.scalar);
+            } else {
+                fail EShdIrInvalid;
+            }
+        } else {
+            relay check_ssa_use(ir, f, st.dyn_idx, use_rel_blk, use_ord, inst_ord, idom, rpo_len);
+            ShaderType:it = ir.types.types[ir.insts[st.dyn_idx.id => int64].ty.id => int64];
+            if (!(raw is_int_scalar(it))) { fail EShdIrInvalid; }
+            if ((ct.kind == ShaderTypeKind.FixedArray) || (ct.kind == ShaderTypeKind.RuntimeArray)) {
+                cur_tid = ct.elem_type;
+            } else if (ct.kind == ShaderTypeKind.Matrix) {
+                cur_tid = relay type_vec_id(ScalarKind.F32, ct.lanes);
+            } else if (ct.kind == ShaderTypeKind.Vector) {
+                cur_tid = raw type_scalar_id(ct.scalar);
+            } else {
+                fail EShdIrInvalid;
+            }
+        }
+        k = k +% 1i64;
+    }
+    pass cur_tid;
+};
+
+// Verifies one live SSA instruction's operand dominance and exact operand/result types.
+func:verify_one_inst = NIL(
+    NpkShaderIR->:ir, IrFunc:f, IrInstId:iid, int64:use_rel_blk, int32:use_ord,
+    fixed int32[]:inst_ord, fixed int32[]:idom, int64:rpo_len
+) {
+    IrInst:ins = ir.insts[iid.id => int64];
+    if (!(raw type_id_valid(@ir.types, ins.ty))) { fail EShdIrInvalid; }
+    ShaderType:dst_t = ir.types.types[ins.ty.id => int64];
+
+    pick (ins.op) {
+        (IrOp.ConstBool) {
+            if ((ins.ty.id != TY_BOOL.id) || ((ins.imm_i32 != 0i32) && (ins.imm_i32 != 1i32))) { fail EShdIrInvalid; }
+        },
+        (IrOp.ConstI32) {
+            if (ins.ty.id != TY_I32.id) { fail EShdIrInvalid; }
+        },
+        (IrOp.ConstU32) {
+            if (ins.ty.id != TY_U32.id) { fail EShdIrInvalid; }
+        },
+        (IrOp.ConstF32) {
+            if (ins.ty.id != TY_F32.id) { fail EShdIrInvalid; }
+        },
+        (IrOp.ConstZero) {
+            if ((dst_t.kind == ShaderTypeKind.Void) || (dst_t.kind == ShaderTypeKind.RuntimeArray)
+                || (dst_t.kind == ShaderTypeKind.Texture2d) || (dst_t.kind == ShaderTypeKind.StorageTexture2d)
+                || (dst_t.kind == ShaderTypeKind.Sampler) || (dst_t.kind == ShaderTypeKind.Atomic)) {
+                fail EShdIrInvalid;
+            }
+        },
+        (IrOp.Param) {
+            if ((ins.imm_i32 < 0i32) || (ins.imm_i32 >= f.param_count)) { fail EShdIrInvalid; }
+            int64:pi = (f.param_start => int64) +% (ins.imm_i32 => int64);
+            if ((pi < 0i64) || (pi >= ir.params.count)) { fail EShdIrInvalid; }
+            if (ir.params[pi].ty.id != ins.ty.id) { fail EShdIrInvalid; }
+        },
+        (IrOp.LocalLoad) {
+            int64:li = ins.imm_i32 => int64;
+            int64:lo = f.local_start => int64;
+            int64:hi = lo +% (f.local_count => int64);
+            if ((li < lo) || (li >= hi) || (li >= ir.locals.count)) { fail EShdIrInvalid; }
+            if (ir.locals[li].ty.id != ins.ty.id) { fail EShdIrInvalid; }
+        },
+        (IrOp.LocalStore) {
+            if (ins.ty.id != TY_VOID.id) { fail EShdIrInvalid; }
+            int64:li = ins.imm_i32 => int64;
+            int64:lo = f.local_start => int64;
+            int64:hi = lo +% (f.local_count => int64);
+            if ((li < lo) || (li >= hi) || (li >= ir.locals.count)) { fail EShdIrInvalid; }
+            relay check_ssa_use(ir, f, ins.op0, use_rel_blk, use_ord, inst_ord, idom, rpo_len);
+            if (ir.insts[ins.op0.id => int64].ty.id != ir.locals[li].ty.id) { fail EShdIrInvalid; }
+        },
+        (IrOp.GlobalLoad) {
+            int64:gi = ins.imm_i32 => int64;
+            if ((gi < 0i64) || (gi >= ir.globals.count)) { fail EShdIrInvalid; }
+            if (ir.globals[gi].ty.id != ins.ty.id) { fail EShdIrInvalid; }
+        },
+        (IrOp.GlobalStore) {
+            if (ins.ty.id != TY_VOID.id) { fail EShdIrInvalid; }
+            int64:gi = ins.imm_i32 => int64;
+            if ((gi < 0i64) || (gi >= ir.globals.count)) { fail EShdIrInvalid; }
+            AddressSpace:sp = ir.globals[gi].space;
+            if ((sp != AddressSpace.StorageReadWrite) && (sp != AddressSpace.Workgroup)) { fail EShdIrInvalid; }
+            relay check_ssa_use(ir, f, ins.op0, use_rel_blk, use_ord, inst_ord, idom, rpo_len);
+            if (ir.insts[ins.op0.id => int64].ty.id != ir.globals[gi].ty.id) { fail EShdIrInvalid; }
+        },
+        (IrOp.FieldExtract) {
+            relay check_ssa_use(ir, f, ins.op0, use_rel_blk, use_ord, inst_ord, idom, rpo_len);
+            ShaderType:bt = ir.types.types[ir.insts[ins.op0.id => int64].ty.id => int64];
+            if (bt.kind != ShaderTypeKind.Struct) { fail EShdIrInvalid; }
+            int64:si = bt.struct_idx => int64;
+            if ((si < 0i64) || (si >= ir.types.structs.count)) { fail EShdIrInvalid; }
+            StructTypeMeta:sm = ir.types.structs[si];
+            if ((ins.imm_i32 < 0i32) || (ins.imm_i32 >= sm.field_count)) { fail EShdIrInvalid; }
+            ShaderTypeId:fty = ir.types.fields[(sm.field_start => int64) +% (ins.imm_i32 => int64)].ty;
+            if (fty.id != ins.ty.id) { fail EShdIrInvalid; }
+        },
+        (IrOp.ElemExtract) {
+            relay check_ssa_use(ir, f, ins.op0, use_rel_blk, use_ord, inst_ord, idom, rpo_len);
+            relay check_ssa_use(ir, f, ins.op1, use_rel_blk, use_ord, inst_ord, idom, rpo_len);
+            ShaderType:bt = ir.types.types[ir.insts[ins.op0.id => int64].ty.id => int64];
+            ShaderType:it = ir.types.types[ir.insts[ins.op1.id => int64].ty.id => int64];
+            if (!(raw is_int_scalar(it))) { fail EShdIrInvalid; }
+            if (bt.kind == ShaderTypeKind.Vector) {
+                if (ins.ty.id != (raw type_scalar_id(bt.scalar)).id) { fail EShdIrInvalid; }
+            } else if (bt.kind == ShaderTypeKind.Matrix) {
+                ShaderTypeId:col_ty = relay type_vec_id(ScalarKind.F32, bt.lanes);
+                if (ins.ty.id != col_ty.id) { fail EShdIrInvalid; }
+            } else if (bt.kind == ShaderTypeKind.FixedArray) {
+                if (ins.ty.id != bt.elem_type.id) { fail EShdIrInvalid; }
+            } else {
+                fail EShdIrInvalid;
+            }
+        },
+        (IrOp.ElemExtractConst) {
+            relay check_ssa_use(ir, f, ins.op0, use_rel_blk, use_ord, inst_ord, idom, rpo_len);
+            ShaderType:bt = ir.types.types[ir.insts[ins.op0.id => int64].ty.id => int64];
+            if (bt.kind == ShaderTypeKind.Vector) {
+                if ((ins.imm_i32 < 0i32) || (ins.imm_i32 >= bt.lanes)) { fail EShdIrInvalid; }
+                if (ins.ty.id != (raw type_scalar_id(bt.scalar)).id) { fail EShdIrInvalid; }
+            } else if (bt.kind == ShaderTypeKind.Matrix) {
+                if ((ins.imm_i32 < 0i32) || (ins.imm_i32 >= bt.cols)) { fail EShdIrInvalid; }
+                ShaderTypeId:col_ty = relay type_vec_id(ScalarKind.F32, bt.lanes);
+                if (ins.ty.id != col_ty.id) { fail EShdIrInvalid; }
+            } else if (bt.kind == ShaderTypeKind.FixedArray) {
+                if ((ins.imm_i32 < 0i32) || (ins.imm_i32 >= bt.arr_len)) { fail EShdIrInvalid; }
+                if (ins.ty.id != bt.elem_type.id) { fail EShdIrInvalid; }
+            } else {
+                fail EShdIrInvalid;
+            }
+        },
+        (IrOp.Swizzle) {
+            relay check_ssa_use(ir, f, ins.op0, use_rel_blk, use_ord, inst_ord, idom, rpo_len);
+            ShaderType:bt = ir.types.types[ir.insts[ins.op0.id => int64].ty.id => int64];
+            if ((bt.kind != ShaderTypeKind.Vector) || (dst_t.kind != ShaderTypeKind.Vector)) { fail EShdIrInvalid; }
+            if (bt.scalar != dst_t.scalar) { fail EShdIrInvalid; }
+            int64:k = 0i64;
+            int64:dl = dst_t.lanes => int64;
+            while (k < dl) decreases (dl - k) {
+                uint32:lane = (ins.imm_u32 >> ((k * 2i64) =>! uint32)) & 3u32;
+                if ((lane =>! int32) >= bt.lanes) { fail EShdIrInvalid; }
+                k = k +% 1i64;
+            }
+        },
+        (IrOp.VectorInsert) {
+            relay check_ssa_use(ir, f, ins.op0, use_rel_blk, use_ord, inst_ord, idom, rpo_len);
+            relay check_ssa_use(ir, f, ins.op1, use_rel_blk, use_ord, inst_ord, idom, rpo_len);
+            ShaderType:vt = ir.types.types[ir.insts[ins.op0.id => int64].ty.id => int64];
+            if ((vt.kind != ShaderTypeKind.Vector) || (ins.ty.id != ir.insts[ins.op0.id => int64].ty.id)) {
+                fail EShdIrInvalid;
+            }
+            if ((ins.imm_i32 < 0i32) || (ins.imm_i32 >= vt.lanes)) { fail EShdIrInvalid; }
+            if (ir.insts[ins.op1.id => int64].ty.id != (raw type_scalar_id(vt.scalar)).id) { fail EShdIrInvalid; }
+        },
+        (IrOp.Construct) {
+            if ((ins.extra_start < 0i32) || (ins.extra_count <= 0i32)) { fail EShdIrInvalid; }
+            int64:es = ins.extra_start => int64;
+            int64:ec = ins.extra_count => int64;
+            if ((es +% ec) > ir.arg_vals.count) { fail EShdIrInvalid; }
+            int64:k = 0i64;
+            while (k < ec) decreases (ec - k) {
+                relay check_ssa_use(ir, f, ir.arg_vals[es +% k], use_rel_blk, use_ord, inst_ord, idom, rpo_len);
+                k = k +% 1i64;
+            }
+            if (dst_t.kind == ShaderTypeKind.Vector) {
+                // Either splat (1 scalar) or lane-summing scalar/vector args matching scalar kind
+                int32:sum_lanes = 0i32;
+                k = 0i64;
+                while (k < ec) decreases (ec - k) {
+                    ShaderType:at = ir.types.types[ir.insts[ir.arg_vals[es +% k].id => int64].ty.id => int64];
+                    int32:al = raw type_lanes(at);
+                    if ((al <= 0i32) || (at.scalar != dst_t.scalar)) { fail EShdIrInvalid; }
+                    sum_lanes = sum_lanes +% al;
+                    k = k +% 1i64;
+                }
+                if ((sum_lanes != dst_t.lanes) && !((ec == 1i64) && (sum_lanes == 1i32))) { fail EShdIrInvalid; }
+            } else if (dst_t.kind == ShaderTypeKind.Matrix) {
+                if (ec != (dst_t.cols => int64)) { fail EShdIrInvalid; }
+                ShaderTypeId:col_ty = relay type_vec_id(ScalarKind.F32, dst_t.lanes);
+                k = 0i64;
+                while (k < ec) decreases (ec - k) {
+                    if (ir.insts[ir.arg_vals[es +% k].id => int64].ty.id != col_ty.id) { fail EShdIrInvalid; }
+                    k = k +% 1i64;
+                }
+            } else if (dst_t.kind == ShaderTypeKind.FixedArray) {
+                if (ec != (dst_t.arr_len => int64)) { fail EShdIrInvalid; }
+                k = 0i64;
+                while (k < ec) decreases (ec - k) {
+                    if (ir.insts[ir.arg_vals[es +% k].id => int64].ty.id != dst_t.elem_type.id) { fail EShdIrInvalid; }
+                    k = k +% 1i64;
+                }
+            } else if (dst_t.kind == ShaderTypeKind.Struct) {
+                int64:si = dst_t.struct_idx => int64;
+                if ((si < 0i64) || (si >= ir.types.structs.count)) { fail EShdIrInvalid; }
+                StructTypeMeta:sm = ir.types.structs[si];
+                if (ec != (sm.field_count => int64)) { fail EShdIrInvalid; }
+                k = 0i64;
+                while (k < ec) decreases (ec - k) {
+                    ShaderTypeId:fty = ir.types.fields[(sm.field_start => int64) +% k].ty;
+                    if (ir.insts[ir.arg_vals[es +% k].id => int64].ty.id != fty.id) { fail EShdIrInvalid; }
+                    k = k +% 1i64;
+                }
+            } else {
+                fail EShdIrInvalid;
+            }
+        },
+        (IrOp.LocalElemStore) {
+            if (ins.ty.id != TY_VOID.id) { fail EShdIrInvalid; }
+            int64:li = ins.imm_i32 => int64;
+            int64:lo = f.local_start => int64;
+            int64:hi = lo +% (f.local_count => int64);
+            if ((li < lo) || (li >= hi) || (li >= ir.locals.count)) { fail EShdIrInvalid; }
+            relay check_ssa_use(ir, f, ins.op0, use_rel_blk, use_ord, inst_ord, idom, rpo_len);
+            ShaderTypeId:leaf = relay verify_index_chain(
+                ir, f, ir.locals[li].ty, ins.extra_start, ins.extra_count,
+                use_rel_blk, use_ord, inst_ord, idom, rpo_len
+            );
+            if (ir.insts[ins.op0.id => int64].ty.id != leaf.id) { fail EShdIrInvalid; }
+        },
+        (IrOp.GlobalElemLoad) {
+            int64:gi = ins.imm_i32 => int64;
+            if ((gi < 0i64) || (gi >= ir.globals.count)) { fail EShdIrInvalid; }
+            ShaderTypeId:leaf = relay verify_index_chain(
+                ir, f, ir.globals[gi].ty, ins.extra_start, ins.extra_count,
+                use_rel_blk, use_ord, inst_ord, idom, rpo_len
+            );
+            if (leaf.id != ins.ty.id) { fail EShdIrInvalid; }
+        },
+        (IrOp.GlobalElemStore) {
+            if (ins.ty.id != TY_VOID.id) { fail EShdIrInvalid; }
+            int64:gi = ins.imm_i32 => int64;
+            if ((gi < 0i64) || (gi >= ir.globals.count)) { fail EShdIrInvalid; }
+            AddressSpace:sp = ir.globals[gi].space;
+            if ((sp != AddressSpace.StorageReadWrite) && (sp != AddressSpace.Workgroup)) { fail EShdIrInvalid; }
+            relay check_ssa_use(ir, f, ins.op0, use_rel_blk, use_ord, inst_ord, idom, rpo_len);
+            ShaderTypeId:leaf = relay verify_index_chain(
+                ir, f, ir.globals[gi].ty, ins.extra_start, ins.extra_count,
+                use_rel_blk, use_ord, inst_ord, idom, rpo_len
+            );
+            if (ir.insts[ins.op0.id => int64].ty.id != leaf.id) { fail EShdIrInvalid; }
+        },
+        (IrOp.ArrayLength) {
+            if (ins.ty.id != TY_U32.id) { fail EShdIrInvalid; }
+            int64:gi = ins.imm_i32 => int64;
+            if ((gi < 0i64) || (gi >= ir.globals.count)) { fail EShdIrInvalid; }
+            AddressSpace:sp = ir.globals[gi].space;
+            if ((sp != AddressSpace.StorageRead) && (sp != AddressSpace.StorageReadWrite)) { fail EShdIrInvalid; }
+            ShaderType:gt = ir.types.types[ir.globals[gi].ty.id => int64];
+            if (gt.kind != ShaderTypeKind.Struct) { fail EShdIrInvalid; }
+            int64:si = gt.struct_idx => int64;
+            if ((si < 0i64) || (si >= ir.types.structs.count) || (!(ir.types.structs[si].has_runtime_array))) {
+                fail EShdIrInvalid;
+            }
+        },
+        (IrOp.Unary) {
+            relay check_ssa_use(ir, f, ins.op0, use_rel_blk, use_ord, inst_ord, idom, rpo_len);
+            ShaderType:st = ir.types.types[ir.insts[ins.op0.id => int64].ty.id => int64];
+            if (!(raw verify_unary_types(ins.unary_op, st, dst_t))) { fail EShdIrInvalid; }
+        },
+        (IrOp.Binary) {
+            relay check_ssa_use(ir, f, ins.op0, use_rel_blk, use_ord, inst_ord, idom, rpo_len);
+            relay check_ssa_use(ir, f, ins.op1, use_rel_blk, use_ord, inst_ord, idom, rpo_len);
+            ShaderType:lt = ir.types.types[ir.insts[ins.op0.id => int64].ty.id => int64];
+            ShaderType:rt = ir.types.types[ir.insts[ins.op1.id => int64].ty.id => int64];
+            if (!(raw verify_binary_types(ins.binary_op, lt, rt, dst_t))) { fail EShdIrInvalid; }
+        },
+        (IrOp.Cast) {
+            relay check_ssa_use(ir, f, ins.op0, use_rel_blk, use_ord, inst_ord, idom, rpo_len);
+            ShaderType:st = ir.types.types[ir.insts[ins.op0.id => int64].ty.id => int64];
+            if (!(raw verify_cast_types(st, dst_t))) { fail EShdIrInvalid; }
+        },
+        (IrOp.Select) {
+            relay check_ssa_use(ir, f, ins.op0, use_rel_blk, use_ord, inst_ord, idom, rpo_len);
+            relay check_ssa_use(ir, f, ins.op1, use_rel_blk, use_ord, inst_ord, idom, rpo_len);
+            relay check_ssa_use(ir, f, ins.op2, use_rel_blk, use_ord, inst_ord, idom, rpo_len);
+            ShaderType:ct = ir.types.types[ir.insts[ins.op0.id => int64].ty.id => int64];
+            ShaderType:ft = ir.types.types[ir.insts[ins.op1.id => int64].ty.id => int64];
+            ShaderType:tt = ir.types.types[ir.insts[ins.op2.id => int64].ty.id => int64];
+            if (!(raw verify_select_types(ct, ft, tt, dst_t))) { fail EShdIrInvalid; }
+        },
+        (IrOp.Call) {
+            int64:ci = ins.imm_i32 => int64;
+            if ((ci < 0i64) || (ci >= ir.funcs.count)) { fail EShdIrInvalid; }
+            IrFunc:callee = ir.funcs[ci];
+            if (callee.is_entry) { fail EShdIrInvalid; }
+            if (ins.ty.id != callee.ret_type.id) { fail EShdIrInvalid; }
+            if ((ins.extra_start < 0i32) || (ins.extra_count != callee.param_count)) { fail EShdIrInvalid; }
+            int64:es = ins.extra_start => int64;
+            int64:ec = ins.extra_count => int64;
+            if ((es +% ec) > ir.arg_vals.count) { fail EShdIrInvalid; }
+            int64:k = 0i64;
+            while (k < ec) decreases (ec - k) {
+                IrInstId:av = ir.arg_vals[es +% k];
+                relay check_ssa_use(ir, f, av, use_rel_blk, use_ord, inst_ord, idom, rpo_len);
+                ShaderTypeId:pty = ir.params[(callee.param_start => int64) +% k].ty;
+                if (ir.insts[av.id => int64].ty.id != pty.id) { fail EShdIrInvalid; }
+                k = k +% 1i64;
+            }
+        },
+        (IrOp.BuiltinCall) {
+            if ((ins.extra_start < 0i32) || (ins.extra_count < 0i32)) { fail EShdIrInvalid; }
+            int64:es = ins.extra_start => int64;
+            int64:ec = ins.extra_count => int64;
+            if ((es +% ec) > ir.arg_vals.count) { fail EShdIrInvalid; }
+            int64:k = 0i64;
+            while (k < ec) decreases (ec - k) {
+                relay check_ssa_use(ir, f, ir.arg_vals[es +% k], use_rel_blk, use_ord, inst_ord, idom, rpo_len);
+                k = k +% 1i64;
+            }
+        },
+        (IrOp.AtomicOp) {
+            int64:gi = ins.imm_i32 => int64;
+            if ((gi < 0i64) || (gi >= ir.globals.count)) { fail EShdIrInvalid; }
+            AddressSpace:sp = ir.globals[gi].space;
+            if ((sp != AddressSpace.StorageReadWrite) && (sp != AddressSpace.Workgroup)) { fail EShdIrInvalid; }
+            ShaderTypeId:leaf = relay verify_index_chain(
+                ir, f, ir.globals[gi].ty, ins.extra_start, ins.extra_count,
+                use_rel_blk, use_ord, inst_ord, idom, rpo_len
+            );
+            ShaderType:lt = ir.types.types[leaf.id => int64];
+            if (lt.kind != ShaderTypeKind.Atomic) { fail EShdIrInvalid; }
+            ShaderTypeId:sc_id = raw type_scalar_id(lt.scalar);
+            if (ins.builtin_fn == BuiltinFunc.AtomicStore) {
+                if (ins.ty.id != TY_VOID.id) { fail EShdIrInvalid; }
+                relay check_ssa_use(ir, f, ins.op0, use_rel_blk, use_ord, inst_ord, idom, rpo_len);
+                if (ir.insts[ins.op0.id => int64].ty.id != sc_id.id) { fail EShdIrInvalid; }
+            } else if (ins.builtin_fn == BuiltinFunc.AtomicLoad) {
+                if (ins.ty.id != sc_id.id) { fail EShdIrInvalid; }
+            } else {
+                if (ins.ty.id != sc_id.id) { fail EShdIrInvalid; }
+                relay check_ssa_use(ir, f, ins.op0, use_rel_blk, use_ord, inst_ord, idom, rpo_len);
+                if (ir.insts[ins.op0.id => int64].ty.id != sc_id.id) { fail EShdIrInvalid; }
+            }
+        }
+    }
+    pass NIL;
+};
+
+// Appends successor `tgt` into a per-block predecessor list (checking function ownership).
+func:check_succ_and_record = NIL(
+    IrFunc:f, int64:src_rel, IrBlockId:tgt,
+    List<int32>->:edge_src, List<int32>->:edge_dst
+) {
+    if (!(raw blk_in_func(f, tgt))) { fail EShdIrInvalid; }
+    int32:dst_rel = (tgt.id -% f.block_start);
+    drop list_push(edge_src, src_rel =>! int32);
+    drop list_push(edge_dst, dst_rel);
+    pass NIL;
+};
+
+// Verifies one function: instruction list integrity, structured CFG & merge blocks,
+// Cooper-Harvey-Kennedy SSA dominance, and exact operand types.
+func:verify_one_func = NIL(
+    NpkShaderIR->:ir, int64:fi, ShaderLimits:lim, uint32:reachable_stages,
+    int32[]:inst_ord
+) {
+    IrFunc:f = ir.funcs[fi];
+    if (!(raw type_id_valid(@ir.types, f.ret_type))) { fail EShdIrInvalid; }
+    if (f.block_count <= 0i32) { fail EShdIrInvalid; }
+    int64:b0 = f.block_start => int64;
+    int64:bn = f.block_count => int64;
+    if ((b0 < 0i64) || ((b0 +% bn) > ir.blocks.count)) { fail EShdIrInvalid; }
+
+    // Verify parameters and locals have valid non-void types.
+    int64:ps = f.param_start => int64;
+    int64:pc = f.param_count => int64;
+    if ((ps < 0i64) || (pc < 0i64) || ((ps +% pc) > ir.params.count)) { fail EShdIrInvalid; }
+    int64:k = 0i64;
+    while (k < pc) decreases (pc - k) {
+        ShaderTypeId:pt = ir.params[ps +% k].ty;
+        if ((!(raw type_id_valid(@ir.types, pt))) || (pt.id == TY_VOID.id)) { fail EShdIrInvalid; }
+        k = k +% 1i64;
+    }
+    int64:ls = f.local_start => int64;
+    int64:lc = f.local_count => int64;
+    if ((ls < 0i64) || (lc < 0i64) || ((ls +% lc) > ir.locals.count)) { fail EShdIrInvalid; }
+    k = 0i64;
+    while (k < lc) decreases (lc - k) {
+        ShaderTypeId:lt = ir.locals[ls +% k].ty;
+        if ((!(raw type_id_valid(@ir.types, lt))) || (lt.id == TY_VOID.id)) { fail EShdIrInvalid; }
+        k = k +% 1i64;
+    }
+
+    // 1. Verify intrusive instruction lists & collect CFG edges across all blocks in `f`.
+    List<int32>:edge_src = raw list_init::<int32>(bn * 2i64 +% 4i64);
+    List<int32>:edge_dst = raw list_init::<int32>(bn * 2i64 +% 4i64);
+    // Track loop continue blocks (so latch TermCondBranch needs no OpSelectionMerge) and
+    // enforce SPIR-V's unique merge-block-per-header rule.
+    List<int32>:loop_cont_hdr = raw filled_i32(bn, -1i32);
+    List<int32>:merge_owner = raw filled_i32(bn, -1i32);
+    int64:total_insts = ir.insts.count;
+
+    // Pre-scan TermLoop headers so continue-block latch rules and unique merge/continue hold
+    // regardless of block order.
+    int64:rb = 0i64;
+    while (rb < bn) decreases (bn - rb) {
+        IrBlock:blk = ir.blocks[b0 +% rb];
+        if (blk.term_kind == IrTermKind.TermLoop) {
+            if ((!(raw blk_in_func(f, blk.target0))) || (!(raw blk_in_func(f, blk.target1)))
+                || (!(raw blk_in_func(f, blk.merge_blk)))) {
+                fail EShdIrInvalid;
+            }
+            int64:crel = (blk.target1.id => int64) -% b0;
+            if (loop_cont_hdr[crel] >= 0i32) { fail EShdIrInvalid; }
+            loop_cont_hdr[crel] = rb =>! int32;
+        }
+        rb = rb +% 1i64;
+    }
+
+    rb = 0i64;
+    while (rb < bn) decreases (bn - rb) {
+        IrBlockId:bid = IrBlockId{ id: (b0 +% rb) =>! int32 };
+        IrBlock:blk = ir.blocks[b0 +% rb];
+        if (blk.parent_func.id != (fi =>! int32)) { fail EShdIrInvalid; }
+        if (blk.inst_count < 0i32) { fail EShdIrInvalid; }
+
+        // Walk intrusive list checking head/tail/prev/next symmetry, valid types, and no cycles/sharing.
+        int32:ord = 0i32;
+        IrInstId:cur = blk.inst_head;
+        IrInstId:prev = NO_IR_INST;
+        int64:guard = total_insts +% 1i64;
+        while ((cur.id >= 0i32) && (guard > 0i64)) decreases guard {
+            int64:ci = cur.id => int64;
+            if (ci >= total_insts) { fail EShdIrInvalid; }
+            IrInst:ins = ir.insts[ci];
+            if ((!(ins.alive)) || (ins.parent_block.id != bid.id) || (ins.prev_inst.id != prev.id)) {
+                fail EShdIrInvalid;
+            }
+            if (!(raw type_id_valid(@ir.types, ins.ty))) { fail EShdIrInvalid; }
+            if (inst_ord[ci] != -1i32) { fail EShdIrInvalid; }   // cycle or shared across blocks!
+            inst_ord[ci] = ord;
+            ord = ord +% 1i32;
+            prev = cur;
+            cur = ins.next_inst;
+            guard = guard -% 1i64;
+        }
+        if ((cur.id >= 0i32) || (prev.id != blk.inst_tail.id) || (ord != blk.inst_count)) {
+            fail EShdIrInvalid;
+        }
+
+        // Validate terminator structure & record successor edges.
+        pick (blk.term_kind) {
+            (IrTermKind.TermUnset) { fail EShdIrInvalid; },
+            (IrTermKind.TermBranch) {
+                relay check_succ_and_record(f, rb, blk.target0, @edge_src, @edge_dst);
+            },
+            (IrTermKind.TermCondBranch) {
+                if (loop_cont_hdr[rb] >= 0i32) {
+                    // Loop continue latch: NOT an OpSelectionMerge header.
+                    // merge_blk must be NO_IR_BLOCK or the enclosing loop's merge block.
+                    IrBlock:lhdr = ir.blocks[b0 +% (loop_cont_hdr[rb] => int64)];
+                    if ((blk.merge_blk.id >= 0i32) && (blk.merge_blk.id != lhdr.merge_blk.id)) {
+                        fail EShdIrInvalid;
+                    }
+                } else {
+                    if ((!(raw blk_in_func(f, blk.merge_blk))) || (blk.merge_blk.id == bid.id)) {
+                        fail EShdIrInvalid;
+                    }
+                    int64:mrel = (blk.merge_blk.id => int64) -% b0;
+                    if (merge_owner[mrel] >= 0i32) { fail EShdIrInvalid; }
+                    merge_owner[mrel] = rb =>! int32;
+                }
+                relay check_succ_and_record(f, rb, blk.target0, @edge_src, @edge_dst);
+                relay check_succ_and_record(f, rb, blk.target1, @edge_src, @edge_dst);
+            },
+            (IrTermKind.TermSwitch) {
+                if ((!(raw blk_in_func(f, blk.merge_blk))) || (blk.merge_blk.id == bid.id)) { fail EShdIrInvalid; }
+                int64:mrel = (blk.merge_blk.id => int64) -% b0;
+                if (merge_owner[mrel] >= 0i32) { fail EShdIrInvalid; }
+                merge_owner[mrel] = rb =>! int32;
+                relay check_succ_and_record(f, rb, blk.target0, @edge_src, @edge_dst);
+                int64:cs = blk.case_start => int64;
+                int64:cc = blk.case_count => int64;
+                if ((cs < 0i64) || (cc < 0i64) || ((cs +% cc) > ir.switch_cases.count)) { fail EShdIrInvalid; }
+                int64:ci = 0i64;
+                while (ci < cc) decreases (cc - ci) {
+                    IrSwitchCase:sc = ir.switch_cases[cs +% ci];
+                    // Duplicate switch selector value check
+                    int64:pj = 0i64;
+                    while (pj < ci) decreases (ci - pj) {
+                        if (ir.switch_cases[cs +% pj].val_bits == sc.val_bits) { fail EShdIrInvalid; }
+                        pj = pj +% 1i64;
+                    }
+                    relay check_succ_and_record(f, rb, sc.target, @edge_src, @edge_dst);
+                    ci = ci +% 1i64;
+                }
+            },
+            (IrTermKind.TermLoop) {
+                if ((blk.target0.id == bid.id) || (blk.target1.id == bid.id) || (blk.merge_blk.id == bid.id)
+                    || (blk.target0.id == blk.merge_blk.id) || (blk.target1.id == blk.merge_blk.id)) {
+                    fail EShdIrInvalid;
+                }
+                int64:mrel = (blk.merge_blk.id => int64) -% b0;
+                if (merge_owner[mrel] >= 0i32) { fail EShdIrInvalid; }
+                merge_owner[mrel] = rb =>! int32;
+                if (blk.has_max_trips) {
+                    int64:mt = blk.max_trips => int64;
+                    int64:cap = is ((reachable_stages & STAGE_BIT_GUI_FRAGMENT) != 0u32)
+                        : lim.max_gui_loop_trips : lim.max_loop_trips;
+                    if ((mt <= 0i64) || (mt > cap)) { fail EShdLoopBound; }
+                }
+                // Structured SPIR-V OpLoopMerge invariant: continue block must branch back to header (or break to merge).
+                IrBlock:cont_blk = ir.blocks[blk.target1.id => int64];
+                bool:cont_ok = false;
+                if ((cont_blk.term_kind == IrTermKind.TermBranch) && (cont_blk.target0.id == bid.id)) {
+                    cont_ok = true;
+                } else if (cont_blk.term_kind == IrTermKind.TermCondBranch) {
+                    bool:t0_ok = (cont_blk.target0.id == bid.id) || (cont_blk.target0.id == blk.merge_blk.id);
+                    bool:t1_ok = (cont_blk.target1.id == bid.id) || (cont_blk.target1.id == blk.merge_blk.id);
+                    bool:has_back = (cont_blk.target0.id == bid.id) || (cont_blk.target1.id == bid.id);
+                    if (t0_ok && t1_ok && has_back) { cont_ok = true; }
+                }
+                if (!cont_ok) { fail EShdIrInvalid; }
+                relay check_succ_and_record(f, rb, blk.target0, @edge_src, @edge_dst);
+            },
+            (IrTermKind.TermReturn) { },
+            (IrTermKind.TermDiscard) {
+                // Section 2.1: discard is allowed in @fragment ONLY (never @gui_fragment, @vertex, @compute).
+                if ((reachable_stages & (~STAGE_BIT_FRAGMENT)) != 0u32) { fail EShdPurity; }
+            },
+            (IrTermKind.TermUnreachable) { }
+        }
+        rb = rb +% 1i64;
+    }
+
+    // 2. Compute iterative DFS reverse postorder (RPO) from entry block `0`.
+    List<int32>:vis = raw filled_i32(bn, 0i32);       // 0=unvisited, 1=expanded, 2=postorder done
+    List<int32>:post = raw list_init::<int32>(bn);
+    List<int32>:dfs_blk = raw list_init::<int32>(bn +% 1i64);
+    List<int32>:dfs_edge = raw list_init::<int32>(bn +% 1i64);
+    int64:ecnt = edge_src.count;
+
+    vis[0i64] = 1i32;
+    drop list_push(@dfs_blk, 0i32);
+    drop list_push(@dfs_edge, 0i32);
+    int64:dfs_guard = (bn +% ecnt +% 2i64) * 4i64;
+    while ((dfs_blk.count > 0i64) && (dfs_guard > 0i64)) decreases dfs_guard {
+        int64:top = dfs_blk.count -% 1i64;
+        int32:u = dfs_blk[top];
+        int64:ei = dfs_edge[top] => int64;
+        bool:pushed = false;
+        while (ei < ecnt) decreases (ecnt - ei) {
+            if (edge_src[ei] == u) {
+                int32:v = edge_dst[ei];
+                ei = ei +% 1i64;
+                if (vis[v => int64] == 0i32) {
+                    dfs_edge[top] = ei =>! int32;
+                    vis[v => int64] = 1i32;
+                    drop list_push(@dfs_blk, v);
+                    drop list_push(@dfs_edge, 0i32);
+                    pushed = true;
+                    break;
+                }
+            } else {
+                ei = ei +% 1i64;
+            }
+        }
+        if (!pushed) {
+            vis[u => int64] = 2i32;
+            drop list_push(@post, u);
+            Result<int32>:pop_b = list_pop(@dfs_blk);
+            Result<int32>:pop_e = list_pop(@dfs_edge);
+            if (pop_b.is_error || pop_e.is_error) { fail EShdIrInvalid; }
+        }
+        dfs_guard = dfs_guard -% 1i64;
+    }
+
+    int64:rpo_len = post.count;
+    List<int32>:rpo_order = raw list_init::<int32>(is (rpo_len > 0i64) : rpo_len : 1i64);
+    List<int32>:rpo_of = raw filled_i32(bn, -1i32);
+    k = 0i64;
+    while (k < rpo_len) decreases (rpo_len - k) {
+        int32:b = post[rpo_len -% 1i64 -% k];
+        drop list_push(@rpo_order, b);
+        rpo_of[b => int64] = k =>! int32;
+        k = k +% 1i64;
+    }
+
+    // 3. Compute exact Cooper-Harvey-Kennedy immediate dominators (`idom[b]`).
+    List<int32>:idom = raw filled_i32(bn, -1i32);
+    idom[0i64] = 0i32;
+    int64:dom_iters = bn +% 2i64;
+    while (dom_iters > 0i64) decreases dom_iters {
+        bool:changed = false;
+        int64:ri = 1i64;
+        while (ri < rpo_len) decreases (rpo_len - ri) {
+            int32:b = rpo_order[ri];
+            int32:new_idom = -1i32;
+            int64:ei = 0i64;
+            while (ei < ecnt) decreases (ecnt - ei) {
+                if (edge_dst[ei] == b) {
+                    int32:p = edge_src[ei];
+                    if (idom[p => int64] >= 0i32) {
+                        if (new_idom < 0i32) {
+                            new_idom = p;
+                        } else {
+                            new_idom = raw dom_intersect(
+                                p, new_idom, rpo_of[0i64...bn], idom[0i64...bn], rpo_len
+                            );
+                        }
+                    }
+                }
+                ei = ei +% 1i64;
+            }
+            if ((new_idom >= 0i32) && (idom[b => int64] != new_idom)) {
+                idom[b => int64] = new_idom;
+                changed = true;
+            }
+            ri = ri +% 1i64;
+        }
+        if (!changed) { break; }
+        dom_iters = dom_iters -% 1i64;
+    }
+
+    // 4. Verify structured merge dominance, SSA operand dominance, and exact types on all reachable blocks.
+    fixed int32[]:ord_view = inst_ord[0i64...total_insts];
+    fixed int32[]:idom_view = idom[0i64...bn];
+
+    int64:ri = 0i64;
+    while (ri < rpo_len) decreases (rpo_len - ri) {
+        int64:rel = rpo_order[ri] => int64;
+        IrBlock:blk = ir.blocks[b0 +% rel];
+
+        // Check every instruction in block order.
+        IrInstId:cur = blk.inst_head;
+        int32:ord = 0i32;
+        int64:iguard = (blk.inst_count => int64) +% 1i64;
+        while ((cur.id >= 0i32) && (iguard > 0i64)) decreases iguard {
+            relay verify_one_inst(ir, f, cur, rel, ord, ord_view, idom_view, rpo_len);
+            // @gui_fragment purity check on resources, stores, atomics, and builtins
+            if ((reachable_stages & STAGE_BIT_GUI_FRAGMENT) != 0u32) {
+                IrInst:ci = ir.insts[cur.id => int64];
+                if ((ci.op == IrOp.AtomicOp) || (ci.op == IrOp.GlobalStore)
+                    || (ci.op == IrOp.GlobalElemStore) || (ci.op == IrOp.ArrayLength)) {
+                    fail EShdPurity;
+                }
+                if ((ci.op == IrOp.GlobalLoad) || (ci.op == IrOp.GlobalElemLoad)) {
+                    AddressSpace:gsp = ir.globals[ci.imm_i32 => int64].space;
+                    if ((gsp != AddressSpace.Uniform) && (gsp != AddressSpace.PushConstant)) {
+                        fail EShdPurity;
+                    }
+                }
+                if ((ci.op == IrOp.BuiltinCall) && (!(raw builtin_allowed_in_gui_fragment(ci.builtin_fn)))) {
+                    fail EShdPurity;
+                }
+            }
+            cur = ir.insts[cur.id => int64].next_inst;
+            ord = ord +% 1i32;
+            iguard = iguard -% 1i64;
+        }
+
+        // Check terminator operands & structured merge dominance!
+        int32:term_ord = blk.inst_count;
+        pick (blk.term_kind) {
+            (IrTermKind.TermCondBranch) {
+                relay check_ssa_use(ir, f, blk.term_val, rel, term_ord, ord_view, idom_view, rpo_len);
+                if (ir.insts[blk.term_val.id => int64].ty.id != TY_BOOL.id) { fail EShdIrInvalid; }
+                if (loop_cont_hdr[rel] < 0i32) {
+                    int64:mrel = (blk.merge_blk.id => int64) -% b0;
+                    if (idom_view[mrel] >= 0i32) {
+                        if (!(raw block_dominates(rel, mrel, idom_view, rpo_len))) { fail EShdIrInvalid; }
+                    }
+                }
+            },
+            (IrTermKind.TermSwitch) {
+                relay check_ssa_use(ir, f, blk.term_val, rel, term_ord, ord_view, idom_view, rpo_len);
+                ShaderType:st = ir.types.types[ir.insts[blk.term_val.id => int64].ty.id => int64];
+                if (!(raw is_int_scalar(st))) { fail EShdIrInvalid; }
+                int64:mrel = (blk.merge_blk.id => int64) -% b0;
+                if (idom_view[mrel] >= 0i32) {
+                    if (!(raw block_dominates(rel, mrel, idom_view, rpo_len))) { fail EShdIrInvalid; }
+                }
+            },
+            (IrTermKind.TermLoop) {
+                int64:mrel = (blk.merge_blk.id => int64) -% b0;
+                if (idom_view[mrel] >= 0i32) {
+                    if (!(raw block_dominates(rel, mrel, idom_view, rpo_len))) { fail EShdIrInvalid; }
+                }
+            },
+            (IrTermKind.TermReturn) {
+                if (f.ret_type.id == TY_VOID.id) {
+                    if (blk.term_val.id >= 0i32) { fail EShdIrInvalid; }
+                } else {
+                    relay check_ssa_use(ir, f, blk.term_val, rel, term_ord, ord_view, idom_view, rpo_len);
+                    if (ir.insts[blk.term_val.id => int64].ty.id != f.ret_type.id) { fail EShdIrInvalid; }
+                }
+            },
+            (*) { }
+        }
+        ri = ri +% 1i64;
+    }
+    pass NIL;
+};
+
+// Validates the entire NpkShaderIR module: limits, globals, entry points, acyclic call graph
+// (depth <= lim.max_call_depth), structured CFG/merge blocks, exact SSA dominance, and exact
+// operand/result types across every function (0 untyped/dangling IR nodes).
+pub func:verify_ir_module = NIL(NpkShaderIR->:ir, ShaderLimits:lim) {
+    if (!(raw shader_limits_valid(lim))) { fail EShdLimit; }
+    if ((ir.insts.count > lim.max_ir_nodes) || (ir.types.types.count > lim.max_ir_nodes)
+        || (ir.blocks.count > lim.max_ir_nodes) || (ir.funcs.count > lim.max_ir_nodes)) {
+        fail EShdLimit;
+    }
+
+    // 1. Validate globals (at most 1 PushConstant per module; valid address space vs type kind).
+    int64:push_count = 0i64;
+    int64:gcnt = ir.globals.count;
+    int64:i = 0i64;
+    while (i < gcnt) decreases (gcnt - i) {
+        IrGlobal:g = ir.globals[i];
+        if (!(raw type_id_valid(@ir.types, g.ty))) { fail EShdIrInvalid; }
+        ShaderType:gt = ir.types.types[g.ty.id => int64];
+        if ((g.space == AddressSpace.PushConstant) || g.is_push_constant) {
+            if ((g.space != AddressSpace.PushConstant) || (!g.is_push_constant)
+                || (gt.kind != ShaderTypeKind.Struct)) {
+                fail EShdLayout;
+            }
+            push_count = push_count +% 1i64;
+            if (push_count > 1i64) { fail EShdLayout; }
+        } else if ((g.space == AddressSpace.Uniform) || (g.space == AddressSpace.StorageRead)
+            || (g.space == AddressSpace.StorageReadWrite)) {
+            if (gt.kind != ShaderTypeKind.Struct) { fail EShdLayout; }
+            if ((g.space == AddressSpace.Uniform) && (gt.struct_idx >= 0i32)
+                && ir.types.structs[gt.struct_idx => int64].has_runtime_array) {
+                fail EShdLayout;
+            }
+        } else if (g.space == AddressSpace.ResourceHandle) {
+            if ((gt.kind != ShaderTypeKind.Texture2d) && (gt.kind != ShaderTypeKind.StorageTexture2d)
+                && (gt.kind != ShaderTypeKind.Sampler)) {
+                fail EShdLayout;
+            }
+        } else if (g.space == AddressSpace.Workgroup) {
+            if ((gt.kind == ShaderTypeKind.Void) || (gt.kind == ShaderTypeKind.RuntimeArray)
+                || (gt.kind == ShaderTypeKind.Texture2d) || (gt.kind == ShaderTypeKind.StorageTexture2d)
+                || (gt.kind == ShaderTypeKind.Sampler)) {
+                fail EShdLayout;
+            }
+        } else {
+            fail EShdIrInvalid;
+        }
+        i = i +% 1i64;
+    }
+
+    // 2. Validate entry points and propagate reachable stage bitmasks across the call graph.
+    int64:fcnt = ir.funcs.count;
+    List<uint32>:stage_mask = raw list_init::<uint32>(is (fcnt > 0i64) : fcnt : 1i64);
+    i = 0i64;
+    while (i < fcnt) decreases (fcnt - i) {
+        drop list_push(@stage_mask, 0u32);
+        i = i +% 1i64;
+    }
+
+    int64:ecnt = ir.entries.count;
+    i = 0i64;
+    while (i < ecnt) decreases (ecnt - i) {
+        IrEntryPoint:ep = ir.entries[i];
+        int64:fi = ep.func_id.id => int64;
+        if ((fi < 0i64) || (fi >= fcnt)) { fail EShdIrInvalid; }
+        if (ep.stage == ShaderStage.Compute) {
+            if ((ep.wg_x == 0u32) || (ep.wg_y == 0u32) || (ep.wg_z == 0u32)) { fail EShdLimit; }
+            int64:inv = (ep.wg_x => int64) * (ep.wg_y => int64);
+            if (inv > lim.max_workgroup_invocations) { fail EShdLimit; }
+            inv = inv * (ep.wg_z => int64);
+            if (inv > lim.max_workgroup_invocations) { fail EShdLimit; }
+        }
+        if (ep.gui_params_global.id >= 0i32) {
+            int64:gi = ep.gui_params_global.id => int64;
+            if ((gi >= gcnt) || (ir.globals[gi].space != AddressSpace.Uniform)) { fail EShdLayout; }
+        }
+        stage_mask[fi] = stage_mask[fi] | (raw stage_bit(ep.stage));
+        i = i +% 1i64;
+    }
+
+    // 3. Call-graph acyclicity & call-depth check (<= lim.max_call_depth = 16) via iterative relaxation.
+    //    Also propagates stage_mask from callers to callees.
+    List<int32>:call_src = raw list_init::<int32>(fcnt * 2i64 +% 4i64);
+    List<int32>:call_dst = raw list_init::<int32>(fcnt * 2i64 +% 4i64);
+    int64:fi = 0i64;
+    while (fi < fcnt) decreases (fcnt - fi) {
+        IrFunc:f = ir.funcs[fi];
+        int64:b0 = f.block_start => int64;
+        int64:bn = f.block_count => int64;
+        if ((b0 < 0i64) || (bn <= 0i64) || ((b0 +% bn) > ir.blocks.count)) { fail EShdIrInvalid; }
+        int64:rb = 0i64;
+        while (rb < bn) decreases (bn - rb) {
+            IrBlock:blk = ir.blocks[b0 +% rb];
+            IrInstId:cur = blk.inst_head;
+            int64:guard = ir.insts.count +% 1i64;
+            while ((cur.id >= 0i32) && (guard > 0i64)) decreases guard {
+                if ((cur.id => int64) >= ir.insts.count) { fail EShdIrInvalid; }
+                IrInst:ins = ir.insts[cur.id => int64];
+                if (ins.op == IrOp.Call) {
+                    int64:ci = ins.imm_i32 => int64;
+                    if ((ci < 0i64) || (ci >= fcnt)) { fail EShdIrInvalid; }
+                    if (ci == fi) { fail EShdRecursion; }
+                    drop list_push(@call_src, fi =>! int32);
+                    drop list_push(@call_dst, ci =>! int32);
+                }
+                cur = ins.next_inst;
+                guard = guard -% 1i64;
+            }
+            rb = rb +% 1i64;
+        }
+        fi = fi +% 1i64;
+    }
+
+    int64:ce_cnt = call_src.count;
+    List<int32>:depth = raw filled_i32(fcnt, 0i32);
+    int64:max_steps = fcnt +% 2i64;
+    int64:step = 0i64;
+    while (step < max_steps) decreases (max_steps - step) {
+        bool:changed = false;
+        int64:ei = 0i64;
+        while (ei < ce_cnt) decreases (ce_cnt - ei) {
+            int64:u = call_src[ei] => int64;
+            int64:v = call_dst[ei] => int64;
+            int32:nd = depth[u] +% 1i32;
+            if (nd > depth[v]) {
+                if ((nd => int64) > lim.max_call_depth) { fail EShdRecursion; }
+                depth[v] = nd;
+                changed = true;
+            }
+            uint32:nm = stage_mask[v] | stage_mask[u];
+            if (nm != stage_mask[v]) {
+                stage_mask[v] = nm;
+                changed = true;
+            }
+            ei = ei +% 1i64;
+        }
+        if (!changed) { break; }
+        step = step +% 1i64;
+    }
+    // If another edge still wants to increase depth after fcnt steps, there is a cycle!
+    int64:ei = 0i64;
+    while (ei < ce_cnt) decreases (ce_cnt - ei) {
+        int64:u = call_src[ei] => int64;
+        int64:v = call_dst[ei] => int64;
+        if ((depth[u] +% 1i32) > depth[v]) { fail EShdRecursion; }
+        ei = ei +% 1i64;
+    }
+
+    // 4. Verify every function's CFG, merge blocks, SSA dominance, and exact operand types.
+    List<int32>:inst_ord = raw filled_i32(ir.insts.count, -1i32);
+    int64:icnt = ir.insts.count;
+    fi = 0i64;
+    while (fi < fcnt) decreases (fcnt - fi) {
+        relay verify_one_func(ir, fi, lim, stage_mask[fi], inst_ord[0i64...icnt]);
+        fi = fi +% 1i64;
+    }
+
+    // 5. Reject dangling live instructions not attached to any function's block!
+    i = 0i64;
+    while (i < icnt) decreases (icnt - i) {
+        if (ir.insts[i].alive && (inst_ord[i] < 0i32)) { fail EShdIrInvalid; }
+        i = i +% 1i64;
+    }
+    pass NIL;
+};
