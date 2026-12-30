@@ -1,0 +1,44 @@
+// Corpus f10: Multi-light analytic GGX PBR fragment shader with fixed light array.
+struct PointLight {
+    pos_radius: vec4<f32>,
+    color_intensity: vec4<f32>,
+};
+
+struct SceneLights {
+    lights: array<PointLight, 4>,
+    eye_pos: vec3<f32>,
+    roughness: f32,
+};
+
+@group(0) @binding(0) var<uniform> u_scene: SceneLights;
+
+fn ggx_d(ndh: f32, alpha: f32) -> f32 {
+    let a2 = alpha * alpha;
+    let d = ndh * ndh * (a2 - 1.0) + 1.0;
+    return a2 / (3.14159265 * d * d + 0.0001);
+}
+
+@fragment
+fn fs_main(
+    @location(0) world_pos: vec3<f32>,
+    @location(1) world_nrm: vec3<f32>,
+    @location(2) albedo: vec3<f32>,
+) -> @location(0) vec4<f32> {
+    let n = normalize(world_nrm);
+    let v = normalize(u_scene.eye_pos - world_pos);
+    let alpha = max(u_scene.roughness * u_scene.roughness, 0.04);
+    var total = albedo * 0.05;
+    for (var i: u32 = 0u; i < 4u; i += 1u) {
+        let lt = u_scene.lights[i];
+        let to_l = lt.pos_radius.xyz - world_pos;
+        let dist = max(length(to_l), 0.01);
+        let l = to_l / dist;
+        let h = normalize(l + v);
+        let ndl = max(dot(n, l), 0.0);
+        let ndh = max(dot(n, h), 0.0);
+        let atten = exp(-dist / max(lt.pos_radius.w, 0.1));
+        let spec = ggx_d(ndh, alpha) * 0.25;
+        total += (albedo + vec3<f32>(spec, spec, spec)) * lt.color_intensity.rgb * (lt.color_intensity.w * ndl * atten);
+    }
+    return vec4<f32>(clamp(total, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+}

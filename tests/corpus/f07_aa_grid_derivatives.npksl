@@ -1,0 +1,22 @@
+// Corpus f07: Antialiased procedural grid using dpdx/dpdy/fwidth in uniform CF.
+struct GridParams {
+    cell_scale: f32,
+    line_width: f32,
+    bg_color: vec4<f32>,
+    line_color: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u_grid: GridParams;
+
+@fragment
+fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    let scaled = uv * u_grid.cell_scale;
+    let dx = dpdx(scaled);
+    let dy = dpdy(scaled);
+    let fw = max(fwidth(scaled), vec2<f32>(0.0001, 0.0001));
+    let _grad_mag = length(dx) + length(dy);
+    let cell = abs(fract(scaled - vec2<f32>(0.5, 0.5)) - vec2<f32>(0.5, 0.5)) / fw;
+    let line_d = min(cell.x, cell.y);
+    let alpha = 1.0 - clamp(line_d - u_grid.line_width, 0.0, 1.0);
+    return mix(u_grid.bg_color, u_grid.line_color, alpha);
+}

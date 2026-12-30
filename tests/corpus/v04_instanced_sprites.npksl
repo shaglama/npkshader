@@ -1,0 +1,39 @@
+// Corpus v04: Instanced 2D sprite batch reading var<storage, read> buffer.
+struct SpriteItem {
+    pos_size: vec4<f32>,
+    uv_rect: vec4<f32>,
+    tex_idx: u32,
+    layer: u32,
+};
+
+struct SpriteBatch {
+    items: array<SpriteItem>,
+};
+
+struct ViewParams {
+    inv_viewport: vec2<f32>,
+};
+
+struct VsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) @interpolate(flat) tex_idx: u32,
+};
+
+@group(0) @binding(0) var<uniform> view_u: ViewParams;
+@group(0) @binding(1) var<storage, read> batch: SpriteBatch;
+
+@vertex
+fn vs_main(
+    @location(0) unit_pos: vec2<f32>,
+    @builtin(instance_index) iid: u32,
+) -> VsOut {
+    let sp = batch.items[iid];
+    let world_px = sp.pos_size.xy + unit_pos * sp.pos_size.zw;
+    let ndc = world_px * view_u.inv_viewport * 2.0 - vec2<f32>(1.0, 1.0);
+    var out_v: VsOut;
+    out_v.clip_pos = vec4<f32>(ndc.x, -ndc.y, 0.0, 1.0);
+    out_v.uv = mix(sp.uv_rect.xy, sp.uv_rect.zw, unit_pos);
+    out_v.tex_idx = sp.tex_idx;
+    return out_v;
+}

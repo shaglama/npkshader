@@ -1,0 +1,32 @@
+// Corpus v07: Subpixel glyph atlas quad with flat integer flags.
+struct GlyphPush {
+    inv_screen: vec2<f32>,
+    subpixel_bias: f32,
+    pad0: f32,
+};
+
+struct VsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) atlas_uv: vec2<f32>,
+    @location(1) glyph_color: vec4<f32>,
+    @location(2) @interpolate(flat) glyph_flags: i32,
+};
+
+@push_constant var pc: GlyphPush;
+
+@vertex
+fn vs_main(
+    @location(0) px_pos: vec2<f32>,
+    @location(1) atlas_uv: vec2<f32>,
+    @location(2) color: vec4<f32>,
+    @location(3) flags: i32,
+) -> VsOut {
+    let shifted = vec2<f32>(px_pos.x + pc.subpixel_bias, px_pos.y);
+    let ndc = shifted * pc.inv_screen * 2.0 - vec2<f32>(1.0, 1.0);
+    var out_v: VsOut;
+    out_v.clip_pos = vec4<f32>(ndc.x, -ndc.y, 0.0, 1.0);
+    out_v.atlas_uv = atlas_uv;
+    out_v.glyph_color = color;
+    out_v.glyph_flags = flags;
+    return out_v;
+}

@@ -1,0 +1,34 @@
+// Corpus c09: Workgroup max reduction using var<workgroup>, atomicMax/Load/Store.
+struct ScoreBuf {
+    scores: array<u32>,
+};
+
+struct OutMax {
+    best: atomic<u32>,
+};
+
+@group(0) @binding(0) var<storage, read> src_scores: ScoreBuf;
+@group(0) @binding(1) var<storage, read_write> out_max: OutMax;
+var<workgroup> wg_best: atomic<u32>;
+
+@compute @workgroup_size(64, 1, 1)
+fn cs_main(
+    @builtin(local_invocation_index) lid: u32,
+    @builtin(global_invocation_id) gid: vec3<u32>,
+) {
+    if lid == 0u {
+        atomicStore(&wg_best, 0u);
+    }
+    workgroupBarrier();
+
+    let n = arrayLength(&src_scores.scores);
+    if gid.x < n {
+        _ = atomicMax(&wg_best, src_scores.scores[gid.x]);
+    }
+    workgroupBarrier();
+
+    if lid == 0u {
+        let local_top = atomicLoad(&wg_best);
+        _ = atomicMax(&out_max.best, local_top);
+    }
+}

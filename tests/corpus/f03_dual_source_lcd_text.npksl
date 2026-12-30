@@ -1,0 +1,21 @@
+// Corpus f03: Subpixel LCD text blending using @blend_src(0) & @blend_src(1).
+struct DualOut {
+    @location(0) @blend_src(0) color0: vec4<f32>,
+    @location(0) @blend_src(1) color1: vec4<f32>,
+};
+
+@group(0) @binding(0) var glyph_mask: texture_2d<f32>;
+@group(0) @binding(1) var glyph_smp: sampler;
+
+@fragment
+fn fs_main(
+    @location(0) uv: vec2<f32>,
+    @location(1) ink_color: vec4<f32>,
+) -> DualOut {
+    let cov = textureSample(glyph_mask, glyph_smp, uv).rgb * ink_color.a;
+    let max_cov = max(cov.r, max(cov.g, cov.b));
+    var out_c: DualOut;
+    out_c.color0 = vec4<f32>(ink_color.rgb * cov, max_cov);
+    out_c.color1 = vec4<f32>(cov, max_cov);
+    return out_c;
+}

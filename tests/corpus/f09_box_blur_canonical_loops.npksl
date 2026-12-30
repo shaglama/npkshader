@@ -1,0 +1,21 @@
+// Corpus f09: 5x5 box blur with nested canonical loops + textureSampleLevel.
+struct BlurParams {
+    texel_size: vec2<f32>,
+    mip_lod: f32,
+};
+
+@group(0) @binding(0) var<uniform> u_blur: BlurParams;
+@group(0) @binding(1) var src_tex: texture_2d<f32>;
+@group(0) @binding(2) var src_smp: sampler;
+
+@fragment
+fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    var acc = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    for (var dy: i32 = -2; dy <= 2; dy += 1) {
+        for (var dx: i32 = -2; dx <= 2; dx += 1) {
+            let off = vec2<f32>(f32(dx), f32(dy)) * u_blur.texel_size;
+            acc += textureSampleLevel(src_tex, src_smp, uv + off, u_blur.mip_lod);
+        }
+    }
+    return acc * (1.0 / 25.0);
+}

@@ -796,6 +796,20 @@ func:make_et_frame = EtFrame(EtFrameKind:k, int32:depth, SourceSpan:sp) pure nev
     };
 };
 
+func:is_addr_of_builtin = bool(string:nm) never fails {
+    pass (string_equals(nm, "arrayLength")
+        || string_equals(nm, "atomicLoad")
+        || string_equals(nm, "atomicStore")
+        || string_equals(nm, "atomicAdd")
+        || string_equals(nm, "atomicSub")
+        || string_equals(nm, "atomicMax")
+        || string_equals(nm, "atomicMin")
+        || string_equals(nm, "atomicAnd")
+        || string_equals(nm, "atomicOr")
+        || string_equals(nm, "atomicXor")
+        || string_equals(nm, "atomicExchange"));
+};
+
 // State codes for the unified iterative machine:
 // 0 = WANT_EXPR, 1 = WANT_TYPE, 2 = HAVE_EXPR, 3 = HAVE_TYPE, 4 = DONE
 func:parse_expr_or_type = EtResult(
@@ -1046,7 +1060,7 @@ func:parse_expr_or_type = EtResult(
                     cf.mod_idx = mod_id;
                     cf.name_idx = sym_id;
                     cf.arg_base = asp;
-                    cf.allow_addr_of = ((mod_id < 0i32) && string_equals(nm, "arrayLength"));
+                    cf.allow_addr_of = ((mod_id < 0i32) && (raw is_addr_of_builtin(nm)));
                     if (fsp < frames.count) { frames[fsp] = cf; } else { drop list_push(@frames, cf); }
                     fsp = fsp +% 1i64;
                     cur_depth = next_d;

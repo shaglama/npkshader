@@ -1,0 +1,13 @@
+// Corpus f01: Minimal uniform solid-color fragment shader.
+struct SolidUniform {
+    tint: vec4<f32>,
+    opacity: f32,
+};
+
+@group(0) @binding(0) var<uniform> u_solid: SolidUniform;
+
+@fragment
+fn fs_main(@location(0) vert_color: vec4<f32>) -> @location(0) vec4<f32> {
+    let c = vert_color * u_solid.tint;
+    return vec4<f32>(c.rgb * u_solid.opacity, c.a * u_solid.opacity);
+}

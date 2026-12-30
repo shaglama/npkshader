@@ -1,0 +1,404 @@
+// WP-SHD-06 (AT-SHD-04 & AT-SHD-05): Frontend Grammar Conformance, 64-Pattern Exact
+// IEEE-754 f32 Rounding Suite, Section-2.1 Unsupported-Construct Rejection Matrix,
+// CVE-2026-40393 Depth-65 / 129-Field Caps, Multi-Error Recovery, WESL @if + DAG Import
+// Order-Independence, and Complete 35-Shader NpkSL Corpus Verification
+// (8 vertex, 12 fragment, 10 compute, 5 @gui_fragment).
+mod:test_frontend_parser;
+
+use "../src/frontend/parser_ast.npk".*;
+
+func:has_diag_code = bool(DiagList->:dl, DiagCode:want) never fails {
+    int64:n = dl.items.count;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        if (dl.items[i].code == want) { pass true; }
+        i = i +% 1i64;
+    }
+    pass false;
+};
+
+func:has_diag_at_line = bool(DiagList->:dl, int32:line) never fails {
+    int64:n = dl.items.count;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        if (dl.items[i].line == line) { pass true; }
+        i = i +% 1i64;
+    }
+    pass false;
+};
+
+func:repeat_s = string(string:u, int64:cnt) never fails {
+    string:acc = "";
+    int64:i = 0i64;
+    while (i < cnt) decreases (cnt - i) {
+        acc = string_concat(acc, u);
+        i = i +% 1i64;
+    }
+    pass acc;
+};
+
+func:gen_struct_src = string(int64:nfields) never fails {
+    fixed string[10]:DIGS = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+    string:s = "struct FieldCap {\n";
+    int64:i = 0i64;
+    while (i < nfields) decreases (nfields - i) {
+        int64:d2 = (i / 100i64) % 10i64;
+        int64:d1 = (i / 10i64) % 10i64;
+        int64:d0 = i % 10i64;
+        string:nm = string_concat("m_", string_concat(DIGS[d2], string_concat(DIGS[d1], DIGS[d0])));
+        s = string_concat(s, string_concat("  ", string_concat(nm, ": f32,\n")));
+        i = i +% 1i64;
+    }
+    pass string_concat(s, "};\n");
+};
+
+func:expect_reject = bool(string:src, DiagCode:want) {
+    ShaderLimits:lim = SHADER_DEFAULT_LIMITS;
+    DiagList:dl = raw diag_list_new(64i64);
+    AstModule:m = relay parse_npksl_module(src, 0i32, lim, @dl);
+    if (m.error_count <= 0i32) { pass false; }
+    pass raw has_diag_code(@dl, want);
+};
+
+// --- 1. 64 Reference IEEE-754 f32 Bit Patterns (Round-to-Nearest, Ties-to-Even) ---
+
+func:test_64_float_bit_patterns = int32() {
+    fixed string[64]:LITS = [
+        "0.0", "0.0f", "0e0", "0.00000000", "1.0", "1.0f", "2.0", "3.0",
+        "0.5", "0.25", "0.125", "0.0625", "0.75", "1.5", "10.0", "100.0",
+        "1024.0", "65536.0", "16777216.0", "16777217.0", "16777218.0", "16777219.0",
+        "33554432.0", "33554434.0", "33554436.0", "33554438.0",
+        "0.1", "0.2", "0.3", "0.01", "0.001", "0.0001",
+        "0.12345679", "0.33333334", "0.6666667", "0.99999994",
+        "3.141592653589793", "6.283185307179586", "2.718281828459045", "1.4142135623730951",
+        "0.6931471805599453", "1.618033988749895", "43758.5453", "12.9898",
+        "78.233", "255.0", "8192.0", "4096.0",
+        "1e-1", "1e-5", "1e-10", "1e-20", "1e-37", "1e-38",
+        "1e10", "1e20", "1e38",
+        "1.1754943508222875e-38", "1.1754942106924411e-38", "1.401298464324817e-45",
+        "7.006492321624085e-46", "7.006492321624086e-46", "3.4028234663852886e38", "1e-47"
+    ];
+    fixed uint32[64]:BITS = [
+        0u32, 0u32, 0u32, 0u32, 1065353216u32, 1065353216u32, 1073741824u32, 1077936128u32,
+        1056964608u32, 1048576000u32, 1040187392u32, 1031798784u32, 1061158912u32, 1069547520u32, 1092616192u32, 1120403456u32,
+        1149239296u32, 1199570944u32, 1266679808u32, 1266679808u32, 1266679809u32, 1266679810u32,
+        1275068416u32, 1275068416u32, 1275068417u32, 1275068418u32,
+        1036831949u32, 1045220557u32, 1050253722u32, 1008981770u32, 981668463u32, 953267991u32,
+        1039980266u32, 1051372203u32, 1059760811u32, 1065353215u32,
+        1078530011u32, 1086918619u32, 1076754516u32, 1068827891u32,
+        1060205080u32, 1070537661u32, 1193995916u32, 1095751225u32,
+        1117550412u32, 1132396544u32, 1174405120u32, 1166016512u32,
+        1036831949u32, 925353388u32, 786163455u32, 507307272u32, 34086122u32, 7136238u32,
+        1343554297u32, 1621981420u32, 2123789977u32,
+        8388608u32, 8388607u32, 1u32,
+        0u32, 1u32, 2139095039u32, 0u32
+    ];
+
+    ShaderLimits:lim = SHADER_DEFAULT_LIMITS;
+    int64:i = 0i64;
+    while (i < 64i64) decreases (64i64 - i) {
+        // Direct exact rational conversion check
+        uint32:got_direct = relay parse_decimal_f32_exact(LITS[i]);
+        if (got_direct != BITS[i]) { pass (100i32 +% (i =>! int32)); }
+
+        // End-to-end parse through `const C: f32 = <lit>;` -> AST FloatLit exact bit pattern!
+        DiagList:dl = raw diag_list_new(16i64);
+        string:src = string_concat("const C: f32 = ", string_concat(LITS[i], ";\n"));
+        AstModule:m = relay parse_npksl_module(src, 0i32, lim, @dl);
+        if ((m.error_count != 0i32) || (m.decls.count != 1i64)) { pass (200i32 +% (i =>! int32)); }
+        AstExpr:ex = m.exprs[m.decls[0i64].expr.id => int64];
+        if ((ex.kind != AstExprKind.FloatLit) || (ex.u32_val != BITS[i])) { pass (200i32 +% (i =>! int32)); }
+        i = i +% 1i64;
+    }
+
+    // Forbidden float forms: f16 suffix `1.0h`, hex float `0x1.0p0`, >40 sig digits, exp > 60, overflow `1e39`
+    if (!(relay expect_reject("const x: f32 = 1.0h;\n", DiagCode.EShdUnsupported))) { pass 170i32; }
+    if (!(relay expect_reject("const x: f32 = 0x1.0p0;\n", DiagCode.EShdUnsupported))) { pass 171i32; }
+    if (!(relay expect_reject("const x: f32 = 1.0e61;\n", DiagCode.EShdLex)))         { pass 172i32; }
+    if (!(relay expect_reject("const x: f32 = 1.0e-61;\n", DiagCode.EShdLex)))        { pass 173i32; }
+    if (!(relay expect_reject("const x: f32 = 1.0e39;\n", DiagCode.EShdLex)))         { pass 174i32; }
+    if (!(relay expect_reject("const x: f32 = 1.23456789012345678901234567890123456789012;\n", DiagCode.EShdLex))) { pass 175i32; }
+    pass 0i32;
+};
+
+// --- 2. Strict Literal-Type Preservation (Zero Abstract Numeric Collapsing / Implicit C Promotions) ---
+
+// Pure helper checking that a binary expression of two literals has matching literal kinds
+// (detecting implicit C promotions like `1 + 1.0`, `1u + 1`, `true + 1`, `2i + 1.0f`).
+pub func:ast_binary_literals_compatible = bool(AstExprKind:lk, AstExprKind:rk) pure never fails {
+    pass (lk == rk);
+};
+
+func:test_zero_implicit_promotion_literals = int32() {
+    ShaderLimits:lim = SHADER_DEFAULT_LIMITS;
+    fixed string[4]:MIXED = [
+        "const M0 = 1 + 1.0;\n",
+        "const M1 = 1u + 1;\n",
+        "const M2 = true + 1;\n",
+        "const M3 = 2i + 1.0f;\n"
+    ];
+    int64:i = 0i64;
+    while (i < 4i64) decreases (4i64 - i) {
+        DiagList:dl = raw diag_list_new(16i64);
+        AstModule:m = relay parse_npksl_module(MIXED[i], 0i32, lim, @dl);
+        if ((m.error_count != 0i32) || (m.decls.count != 1i64)) { pass (30i32 +% (i =>! int32)); }
+        AstExpr:b = m.exprs[m.decls[0i64].expr.id => int64];
+        if (b.kind != AstExprKind.Binary) { pass (35i32 +% (i =>! int32)); }
+        AstExprKind:lk = m.exprs[b.lhs.id => int64].kind;
+        AstExprKind:rk = m.exprs[b.rhs.id => int64].kind;
+        // Must preserve distinct concrete literal kinds so typechecker rejects implicit C promotion!
+        if (raw ast_binary_literals_compatible(lk, rk)) { pass (40i32 +% (i =>! int32)); }
+        i = i +% 1i64;
+    }
+    // Invalid mixed numeric suffixes are rejected immediately at lex time:
+    if (!(relay expect_reject("const x = 1.0u;\n", DiagCode.EShdLex))) { pass 45i32; }
+    if (!(relay expect_reject("const x = 1.0i;\n", DiagCode.EShdLex))) { pass 46i32; }
+    pass 0i32;
+};
+
+// --- 3. Complete Section 2.1 Exclusion Matrix & Preprocessor / UTF-8 / WGSL Reserved Rejection ---
+
+func:test_section_2_1_exclusions = int32() {
+    // Preprocessor directives (`#define`, `#include`, `#if`, `#pragma`)
+    if (!(relay expect_reject("#define FOO 1\n", DiagCode.EShdLex)))        { pass 50i32; }
+    if (!(relay expect_reject("#include \"a.h\"\n", DiagCode.EShdLex)))     { pass 51i32; }
+    if (!(relay expect_reject("#if 1\n#endif\n", DiagCode.EShdLex)))        { pass 52i32; }
+    if (!(relay expect_reject("#pragma once\n", DiagCode.EShdLex)))         { pass 53i32; }
+
+    // WGSL reserved words rejected as identifiers
+    if (!(relay expect_reject("const common: i32 = 1;\n", DiagCode.EShdLex)))  { pass 54i32; }
+    if (!(relay expect_reject("const shared: i32 = 1;\n", DiagCode.EShdLex)))  { pass 55i32; }
+    if (!(relay expect_reject("const typedef: i32 = 1;\n", DiagCode.EShdLex))) { pass 56i32; }
+    if (!(relay expect_reject("const class: i32 = 1;\n", DiagCode.EShdLex)))   { pass 57i32; }
+
+    // Invalid UTF-8 & NUL byte via raw byte tokenizer
+    ShaderLimits:lim = SHADER_DEFAULT_LIMITS;
+    DiagList:dln = raw diag_list_new(16i64);
+    uint8[4]:nul_b = [102u8, 110u8, 0u8, 32u8];
+    TokenStream:tsn = relay tokenize_npksl_bytes(nul_b[0i64...4i64], 0i32, lim, @dln);
+    if ((tsn.error_count <= 0i32) || (!(raw has_diag_code(@dln, DiagCode.EShdLex)))) { pass 58i32; }
+    DiagList:dlu = raw diag_list_new(16i64);
+    uint8[3]:sur_b = [237u8, 160u8, 128u8]; // UTF-16 surrogate U+D800 (illegal UTF-8)
+    TokenStream:tsu = relay tokenize_npksl_bytes(sur_b[0i64...3i64], 0i32, lim, @dlu);
+    if ((tsu.error_count <= 0i32) || (!(raw has_diag_code(@dlu, DiagCode.EShdLex)))) { pass 59i32; }
+
+    // Every construct Section 2.1 excludes
+    if (!(relay expect_reject("const x: f16 = 1.0;\n", DiagCode.EShdUnsupported)))                                  { pass 60i32; }
+    if (!(relay expect_reject("var<private> p: f32;\n", DiagCode.EShdUnsupported)))                                 { pass 61i32; }
+    if (!(relay expect_reject("override K: i32 = 1;\n", DiagCode.EShdUnsupported)))                                 { pass 62i32; }
+    if (!(relay expect_reject("enable f16;\n", DiagCode.EShdUnsupported)))                                          { pass 63i32; }
+    if (!(relay expect_reject("requires readonly_and_readwrite_storage_textures;\n", DiagCode.EShdUnsupported)))    { pass 64i32; }
+    if (!(relay expect_reject("diagnostic(off, derivative_uniformity);\n", DiagCode.EShdUnsupported)))              { pass 65i32; }
+    if (!(relay expect_reject("@group(0) @binding(0) var t: texture_3d<f32>;\n", DiagCode.EShdUnsupported)))        { pass 66i32; }
+    if (!(relay expect_reject("@group(0) @binding(0) var t: texture_cube<f32>;\n", DiagCode.EShdUnsupported)))      { pass 67i32; }
+    if (!(relay expect_reject("@group(0) @binding(0) var t: texture_2d_array<f32>;\n", DiagCode.EShdUnsupported)))  { pass 68i32; }
+    if (!(relay expect_reject("@group(0) @binding(0) var t: texture_multisampled_2d<f32>;\n", DiagCode.EShdUnsupported))) { pass 69i32; }
+    if (!(relay expect_reject("@group(0) @binding(0) var t: texture_depth_2d;\n", DiagCode.EShdUnsupported)))       { pass 70i32; }
+    if (!(relay expect_reject("@group(0) @binding(0) var t: texture_external;\n", DiagCode.EShdUnsupported)))       { pass 71i32; }
+    if (!(relay expect_reject("@group(0) @binding(0) var s: sampler_comparison;\n", DiagCode.EShdUnsupported)))     { pass 72i32; }
+    if (!(relay expect_reject("@group(0) @binding(0) var b: binding_array<texture_2d<f32>, 4>;\n", DiagCode.EShdLex))) { pass 73i32; }
+    if (!(relay expect_reject("@group(0) @binding(0) var t: texture_storage_2d<rgba8unorm, read>;\n", DiagCode.EShdUnsupported))) { pass 74i32; }
+    if (!(relay expect_reject("fn f(p: ptr<function, f32>) {}\n", DiagCode.EShdUnsupported)))                       { pass 75i32; }
+    if (!(relay expect_reject("fn f() -> u32 { return bitcast<u32>(1.0); }\n", DiagCode.EShdUnsupported)))          { pass 76i32; }
+    if (!(relay expect_reject("fn f(x: i32) -> i32 { return *x; }\n", DiagCode.EShdUnsupported)))                   { pass 77i32; }
+    if (!(relay expect_reject("fn f(x: i32) -> i32 { return user_fn(&x); }\n", DiagCode.EShdUnsupported)))          { pass 78i32; }
+    if (!(relay expect_reject("fn f(@builtin(sample_index) s: u32) {}\n", DiagCode.EShdUnsupported)))               { pass 79i32; }
+    if (!(relay expect_reject("fn f(@location(0) @interpolate(linear) x: f32) {}\n", DiagCode.EShdUnsupported)))    { pass 80i32; }
+    if (!(relay expect_reject("struct P { a: f32, }; @push_constant var p1: P; @push_constant var p2: P;\n", DiagCode.EShdUnsupported))) { pass 81i32; }
+    if (!(relay expect_reject("fn f(x: i32) { switch x { case 0: {} } }\n", DiagCode.EShdParse)))                   { pass 82i32; }
+    if (!(relay expect_reject("const b: bool = 1 < 2 < 3;\n", DiagCode.EShdParse)))                                 { pass 83i32; }
+    if (!(relay expect_reject("const x: i32 = 2147483648;\n", DiagCode.EShdParse)))                                 { pass 84i32; }
+
+    // Multi-error recovery: 3 independent errors on lines 2, 4, 6 ALL reported in one pass!
+    DiagList:dl3 = raw diag_list_new(64i64);
+    string:src3 = "fn recover3() -> i32 {\n  #define NOPE 1\n  let a: i32 = 1;\n  let b = ;\n  let c: i32 = 2;\n  let d = *c;\n  return a + c;\n}\n";
+    AstModule:m3 = relay parse_npksl_module(src3, 0i32, lim, @dl3);
+    if ((m3.error_count < 3i32) || (!(raw has_diag_at_line(@dl3, 2i32)))
+        || (!(raw has_diag_at_line(@dl3, 4i32))) || (!(raw has_diag_at_line(@dl3, 6i32)))) { pass 85i32; }
+    pass 0i32;
+};
+
+// --- 4. CVE-2026-40393 Bounds, Depth-64/65 & 3-Permutation Import Determinism (AT-SHD-05) ---
+
+func:test_cve_and_import_determinism = int32() {
+    ShaderLimits:lim = SHADER_DEFAULT_LIMITS;
+
+    // 128 fields PASS, 129 fields FAIL EShdLimit
+    DiagList:dl128 = raw diag_list_new(64i64);
+    AstModule:m128 = relay parse_npksl_module(raw gen_struct_src(128i64), 0i32, lim, @dl128);
+    if ((m128.error_count != 0i32) || (m128.decls[0i64].fields_count != 128i32)) { pass 90i32; }
+    DiagList:dl129 = raw diag_list_new(64i64);
+    AstModule:m129 = relay parse_npksl_module(raw gen_struct_src(129i64), 0i32, lim, @dl129);
+    if ((m129.error_count <= 0i32) || (!(raw has_diag_code(@dl129, DiagCode.EShdLimit)))) { pass 91i32; }
+
+    // Depth-64 PASS, Depth-65 FAIL EShdLimit (expressions, blocks, nested array types)
+    DiagList:de64 = raw diag_list_new(64i64);
+    string:e64 = string_concat("const E: i32 = ", string_concat(raw repeat_s("(", 64i64), string_concat("7", string_concat(raw repeat_s(")", 64i64), ";\n"))));
+    AstModule:me64 = relay parse_npksl_module(e64, 0i32, lim, @de64);
+    if (me64.error_count != 0i32) { pass 92i32; }
+    DiagList:de65 = raw diag_list_new(64i64);
+    string:e65 = string_concat("const E: i32 = ", string_concat(raw repeat_s("(", 65i64), string_concat("7", string_concat(raw repeat_s(")", 65i64), ";\n"))));
+    AstModule:me65 = relay parse_npksl_module(e65, 0i32, lim, @de65);
+    if ((me65.error_count <= 0i32) || (!(raw has_diag_code(@de65, DiagCode.EShdLimit)))) { pass 93i32; }
+
+    DiagList:db65 = raw diag_list_new(64i64);
+    string:b65 = string_concat("fn f() {", string_concat(raw repeat_s("{", 64i64), string_concat("let x = 1;", string_concat(raw repeat_s("}", 64i64), "}\n"))));
+    AstModule:mb65 = relay parse_npksl_module(b65, 0i32, lim, @db65);
+    if ((mb65.error_count <= 0i32) || (!(raw has_diag_code(@db65, DiagCode.EShdLimit)))) { pass 94i32; }
+
+    // 3 permutations of ShaderSourceSet produce identical topological order + cycle rejected
+    FeatureFlag[1]:fl = [FeatureFlag{ name: "USE_EXTRA", enabled: true }];
+    string:s_base = "const K: f32 = 2.0;\n";
+    string:s_mid  = "import math_base;\nfn double_k() -> f32 { return K * 2.0; }\n";
+    string:s_root = "@if(USE_EXTRA) import math_mid;\nfn use_all() -> f32 { return double_k(); }\n";
+
+    ShaderSourceSet:ssA = raw source_set_new();
+    discard(relay source_set_add(@ssA, "root", s_root, lim));
+    discard(relay source_set_add(@ssA, "math_mid", s_mid, lim));
+    discard(relay source_set_add(@ssA, "math_base", s_base, lim));
+    DiagList:dA = raw diag_list_new(64i64);
+    ResolvedProgram:pA = relay resolve_static_if_imports(@ssA, "root", fl[0i64...1i64], lim, @dA);
+
+    ShaderSourceSet:ssB = raw source_set_new();
+    discard(relay source_set_add(@ssB, "math_base", s_base, lim));
+    discard(relay source_set_add(@ssB, "root", s_root, lim));
+    discard(relay source_set_add(@ssB, "math_mid", s_mid, lim));
+    DiagList:dB = raw diag_list_new(64i64);
+    ResolvedProgram:pB = relay resolve_static_if_imports(@ssB, "root", fl[0i64...1i64], lim, @dB);
+
+    ShaderSourceSet:ssC = raw source_set_new();
+    discard(relay source_set_add(@ssC, "math_mid", s_mid, lim));
+    discard(relay source_set_add(@ssC, "math_base", s_base, lim));
+    discard(relay source_set_add(@ssC, "root", s_root, lim));
+    DiagList:dC = raw diag_list_new(64i64);
+    ResolvedProgram:pC = relay resolve_static_if_imports(@ssC, "root", fl[0i64...1i64], lim, @dC);
+
+    if ((pA.error_count != 0i32) || (pB.error_count != 0i32) || (pC.error_count != 0i32)) { pass 95i32; }
+    if ((pA.topo_order.count != 3i64) || (pB.topo_order.count != 3i64) || (pC.topo_order.count != 3i64)) { pass 96i32; }
+    int64:k = 0i64;
+    while (k < 3i64) decreases (3i64 - k) {
+        int64:ia = pA.src_module_indices[pA.topo_order[k] => int64] => int64;
+        int64:ib = pB.src_module_indices[pB.topo_order[k] => int64] => int64;
+        int64:ic = pC.src_module_indices[pC.topo_order[k] => int64] => int64;
+        if ((!(string_equals(ssA.modules[ia].name, ssB.modules[ib].name)))
+            || (!(string_equals(ssA.modules[ia].name, ssC.modules[ic].name)))) { pass 97i32; }
+        k = k +% 1i64;
+    }
+
+    // Cyclic import rejection
+    ShaderSourceSet:ss_cyc = raw source_set_new();
+    discard(relay source_set_add(@ss_cyc, "x", "import y;\n", lim));
+    discard(relay source_set_add(@ss_cyc, "y", "import x;\n", lim));
+    DiagList:dcyc = raw diag_list_new(64i64);
+    ResolvedProgram:pcyc = relay resolve_static_if_imports(@ss_cyc, "x", fl[0i64...1i64], lim, @dcyc);
+    if ((pcyc.error_count <= 0i32) || (!(raw has_diag_code(@dcyc, DiagCode.EShdImport)))) { pass 98i32; }
+    pass 0i32;
+};
+
+// --- 5. Full 35-Shader NpkSL Corpus Verification (8v + 12f + 10c + 5g) -----
+
+func:module_has_stage = bool(AstModule->:m, ShaderStage:want) never fails {
+    int64:dn = m.decls.count;
+    int64:i = 0i64;
+    while (i < dn) decreases (dn - i) {
+        if ((m.decls[i].kind == AstDeclKind.Func) && m.decls[i].attrs.has_stage
+            && (m.decls[i].attrs.stage == want)) {
+            pass true;
+        }
+        i = i +% 1i64;
+    }
+    pass false;
+};
+
+func:test_35_shader_corpus = int32(cstring[]:argv) {
+    if (argv.len != 36i64) { pass 299i32; }
+    ShaderLimits:lim = SHADER_DEFAULT_LIMITS;
+    FeatureFlag[1]:no_flags = [FeatureFlag{ name: "_NONE", enabled: false }];
+    int32:v_cnt = 0i32;
+    int32:f_cnt = 0i32;
+    int32:c_cnt = 0i32;
+    int32:g_cnt = 0i32;
+
+    int64:i = 0i64;
+    while (i < 35i64) decreases (35i64 - i) {
+        Result<string>:rd = read_file(argv[1i64 +% i]);
+        if (rd.is_error) { pass (300i32 +% (i =>! int32)); }
+
+        DiagList:dl = raw diag_list_new(64i64);
+        AstModule:m = relay parse_npksl_module(rd.value, i =>! int32, lim, @dl);
+        drop apply_static_if_module(@m, no_flags[0i64...1i64], @dl);
+        if ((m.error_count != 0i32) || (dl.items.count != 0i64)) {
+            pass (350i32 +% (i =>! int32));
+        }
+
+        ShaderStage:want = ShaderStage.Vertex;
+        if (i < 8i64)       { want = ShaderStage.Vertex;      v_cnt = v_cnt +% 1i32; }
+        else if (i < 20i64) { want = ShaderStage.Fragment;    f_cnt = f_cnt +% 1i32; }
+        else if (i < 30i64) { want = ShaderStage.Compute;     c_cnt = c_cnt +% 1i32; }
+        else                { want = ShaderStage.GuiFragment; g_cnt = g_cnt +% 1i32; }
+
+        if (!(raw module_has_stage(@m, want))) { pass (400i32 +% (i =>! int32)); }
+        i = i +% 1i64;
+    }
+
+    if ((v_cnt != 8i32) || (f_cnt != 12i32) || (c_cnt != 10i32) || (g_cnt != 5i32)) { pass 450i32; }
+    pass 0i32;
+};
+
+// --- NIKOS Formal Soundness Harness ----------------------------------------
+
+pub func:nikos_proof_harness = int32() never fails {
+    if (raw ast_binary_literals_compatible(AstExprKind.IntLit, AstExprKind.FloatLit)) { pass 1i32; }
+    if (!(raw ast_binary_literals_compatible(AstExprKind.IntLit, AstExprKind.IntLit))) { pass 2i32; }
+    if (raw ast_depth_exceeded(64i32, SHADER_DEFAULT_LIMITS.max_ast_depth)) { pass 3i32; }
+    if (!(raw ast_depth_exceeded(65i32, SHADER_DEFAULT_LIMITS.max_ast_depth))) { pass 4i32; }
+    if ((raw utf8_step_len(237u8, 160u8, 128u8, 0u8, 3i64)) != -1i32) { pass 5i32; }
+    if ((raw utf8_step_len(0u8, 0u8, 0u8, 0u8, 1i64)) != 0i32) { pass 6i32; }
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    int32:r0 = raw nikos_proof_harness();
+    if (r0 != 0i32) { exit r0; }
+    int32:r1 = test_64_float_bit_patterns() ?! EShdLex;
+    if (r1 != 0i32) { exit r1; }
+    int32:r2 = test_zero_implicit_promotion_literals() ?! EShdParse;
+    if (r2 != 0i32) { exit r2; }
+    int32:r3 = test_section_2_1_exclusions() ?! EShdParse;
+    if (r3 != 0i32) { exit r3; }
+    int32:r4 = test_cve_and_import_determinism() ?! EShdParse;
+    if (r4 != 0i32) { exit r4; }
+    if (argv.len >= 2i64) {
+        int32:r5 = test_35_shader_corpus(argv) ?! EShdParse;
+        if (r5 != 0i32) { exit r5; }
+    }
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (EShdLex)           { exit 120i32; },
+        (EShdParse)         { exit 121i32; },
+        (EShdImport)        { exit 122i32; },
+        (EShdType)          { exit 123i32; },
+        (EShdLimit)         { exit 124i32; },
+        (EShdLayout)        { exit 125i32; },
+        (EShdUnsupported)   { exit 126i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

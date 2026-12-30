@@ -1,0 +1,27 @@
+// Corpus f06: Two-sided shading using @builtin(front_facing), select, reflect, pow.
+struct LightParams {
+    light_dir: vec3<f32>,
+    shininess: f32,
+    front_tint: vec3<f32>,
+    back_tint: vec3<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u_lit: LightParams;
+
+@fragment
+fn fs_main(
+    @location(0) world_n: vec3<f32>,
+    @location(1) view_dir: vec3<f32>,
+    @builtin(front_facing) is_front: bool,
+) -> @location(0) vec4<f32> {
+    let n_base = normalize(world_n);
+    let n = select(-n_base, n_base, is_front);
+    let v = normalize(view_dir);
+    let l = normalize(u_lit.light_dir);
+    let diff = max(dot(n, l), 0.0);
+    let refl = reflect(-l, n);
+    let spec = pow(max(dot(refl, v), 0.0), u_lit.shininess);
+    let base_col = select(u_lit.back_tint, u_lit.front_tint, is_front);
+    let final_rgb = base_col * (0.15 + diff) + vec3<f32>(spec, spec, spec) * 0.3;
+    return vec4<f32>(final_rgb, 1.0);
+}

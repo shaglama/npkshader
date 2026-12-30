@@ -1,0 +1,37 @@
+// Corpus c02: Workgroup shared-memory prefix scan with uniform workgroupBarrier().
+struct UintBuf {
+    items: array<u32>,
+};
+
+@group(0) @binding(0) var<storage, read_write> io_buf: UintBuf;
+var<workgroup> wg_tile: array<u32, 64>;
+
+@compute @workgroup_size(64, 1, 1)
+fn cs_main(
+    @builtin(local_invocation_index) lid: u32,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {
+    let n = arrayLength(&io_buf.items);
+    let gidx = wid.x * 64u + lid;
+    var val: u32 = 0u;
+    if gidx < n {
+        val = io_buf.items[gidx];
+    }
+    wg_tile[lid] = val;
+    workgroupBarrier();
+
+    for (var s: u32 = 0u; s < 6u; s += 1u) {
+        let off = 1u << s;
+        var add_v: u32 = 0u;
+        if lid >= off {
+            add_v = wg_tile[lid - off];
+        }
+        workgroupBarrier();
+        wg_tile[lid] = wg_tile[lid] + add_v;
+        workgroupBarrier();
+    }
+
+    if gidx < n {
+        io_buf.items[gidx] = wg_tile[lid];
+    }
+}

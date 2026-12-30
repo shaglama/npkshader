@@ -1,0 +1,22 @@
+// Corpus f02: Sampled 2D texture with uniform UV transform and gamma helper.
+struct TexParams {
+    uv_scale: vec2<f32>,
+    uv_offset: vec2<f32>,
+    exposure: f32,
+};
+
+@group(0) @binding(0) var<uniform> u_tex: TexParams;
+@group(0) @binding(1) var tex_albedo: texture_2d<f32>;
+@group(0) @binding(2) var smp_linear: sampler;
+
+fn tonemap_reinhard(c: vec3<f32>) -> vec3<f32> {
+    return c / (vec3<f32>(1.0, 1.0, 1.0) + c);
+}
+
+@fragment
+fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    let sample_uv = uv * u_tex.uv_scale + u_tex.uv_offset;
+    let raw_col = textureSample(tex_albedo, smp_linear, sample_uv);
+    let mapped = tonemap_reinhard(raw_col.rgb * u_tex.exposure);
+    return vec4<f32>(mapped, raw_col.a);
+}

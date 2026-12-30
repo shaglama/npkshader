@@ -1,0 +1,21 @@
+// Corpus c01: Compute buffer scaling with arrayLength runtime bounds check.
+struct ScaleUniform {
+    factor: f32,
+    bias: f32,
+};
+
+struct FloatBuf {
+    data: array<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u_scale: ScaleUniform;
+@group(0) @binding(1) var<storage, read_write> buf: FloatBuf;
+
+@compute @workgroup_size(64, 1, 1)
+fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let n = arrayLength(&buf.data);
+    let idx = gid.x;
+    if idx < n {
+        buf.data[idx] = buf.data[idx] * u_scale.factor + u_scale.bias;
+    }
+}

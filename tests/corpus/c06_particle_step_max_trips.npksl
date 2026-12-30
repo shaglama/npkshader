@@ -1,0 +1,40 @@
+// Corpus c06: Particle integrator exercising @max_trips while and loop/continuing/break-if.
+struct Particle {
+    pos: vec2<f32>,
+    vel: vec2<f32>,
+};
+
+struct ParticleBuf {
+    items: array<Particle>,
+};
+
+struct StepParams {
+    dt: f32,
+    substeps: u32,
+};
+
+@group(0) @binding(0) var<uniform> u_step: StepParams;
+@group(0) @binding(1) var<storage, read_write> parts: ParticleBuf;
+
+@compute @workgroup_size(32, 1, 1)
+fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let n = arrayLength(&parts.items);
+    if gid.x >= n {
+        return;
+    }
+    var p = parts.items[gid.x];
+    var step_i: u32 = 0u;
+    @max_trips(16) while step_i < u_step.substeps {
+        p.pos += p.vel * u_step.dt;
+        step_i += 1u;
+    }
+    var damp_k: u32 = 0u;
+    @max_trips(8) loop {
+        p.vel *= 0.98;
+        continuing {
+            damp_k++;
+            break if damp_k >= 4u;
+        }
+    }
+    parts.items[gid.x] = p;
+}

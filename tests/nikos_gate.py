@@ -387,7 +387,7 @@ def main() -> None:
     print(f"NIKOS gate: {len(expected)} controls, planted faults in and after loops, on the stack, on the heap,"
           " behind guards and in slices, are reported")
     with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(6) as pool:
-        sources = [*(ROOT / "src/seed").glob("*.npk"), *(ROOT / "tests").glob("wp*/*.npk")]
+        sources = [*(ROOT / "src/seed").glob("*.npk"), *(ROOT / "tests").glob("wp*/*.npk"), *(ROOT / "tests").glob("test_*.npk")]
         programs = sorted(path for path in sources if "func:main" in path.read_text())
         for _ in pool.map(lambda program: run_prepared(program, Path(tmp)), programs):
             pass

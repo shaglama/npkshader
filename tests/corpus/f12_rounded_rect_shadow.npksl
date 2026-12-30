@@ -1,0 +1,25 @@
+// Corpus f12: Analytic rounded-box SDF with soft drop shadow via @push_constant.
+struct BoxPush {
+    box_size: vec2<f32>,
+    corner_r: f32,
+    shadow_sigma: f32,
+    fill_color: vec4<f32>,
+    shadow_color: vec4<f32>,
+};
+
+@push_constant var pc: BoxPush;
+
+fn sd_round_box(p: vec2<f32>, half_ext: vec2<f32>, r: f32) -> f32 {
+    let q = abs(p) - half_ext + vec2<f32>(r, r);
+    return length(max(q, vec2<f32>(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - r;
+}
+
+@fragment
+fn fs_main(@location(0) local_px: vec2<f32>) -> @location(0) vec4<f32> {
+    let d = sd_round_box(local_px, pc.box_size * 0.5, pc.corner_r);
+    let fill_a = 1.0 - smoothstep(-0.5, 0.5, d);
+    let shadow_a = exp(-max(d, 0.0) / max(pc.shadow_sigma, 1.0)) * pc.shadow_color.a;
+    let sh = vec4<f32>(pc.shadow_color.rgb * shadow_a, shadow_a);
+    let fg = vec4<f32>(pc.fill_color.rgb * fill_a, fill_a);
+    return fg + sh * (1.0 - fg.a);
+}

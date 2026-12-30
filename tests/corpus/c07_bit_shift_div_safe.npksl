@@ -1,0 +1,28 @@
+// Corpus c07: Integer div/mod/shift/bitwise and float->int cast sanitization corpus case.
+struct ArithInputs {
+    div_i: i32,
+    div_u: u32,
+    sh_cnt: u32,
+    f_val: f32,
+};
+
+struct ArithOut {
+    res_i: array<i32, 64>,
+    res_u: array<u32, 64>,
+};
+
+@group(0) @binding(0) var<uniform> u_in: ArithInputs;
+@group(0) @binding(1) var<storage, read_write> out_buf: ArithOut;
+
+@compute @workgroup_size(64, 1, 1)
+fn cs_main(@builtin(local_invocation_index) lid: u32) {
+    let base_i = i32(lid) - 32;
+    let q_i = base_i / u_in.div_i;
+    let r_i = base_i % u_in.div_i;
+    let q_u = lid / u_in.div_u;
+    let s_u = (lid << u_in.sh_cnt) ^ (lid >> u_in.sh_cnt);
+    let conv_i = i32(u_in.f_val);
+    let conv_u = u32(u_in.f_val);
+    out_buf.res_i[lid] = (q_i + r_i) ^ conv_i;
+    out_buf.res_u[lid] = (q_u + s_u) | conv_u;
+}

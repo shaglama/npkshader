@@ -1,0 +1,20 @@
+// Corpus g05 (@gui_fragment, Class C): Out-of-range Q16.16 intermediates (hash noise & area product).
+struct HashParams {
+    @range(0.0, 1.0) mix_amt: f32,
+    @range(0.0, 1.0) base_tint: vec4<f32>,
+};
+
+@gui_fragment
+fn gui_hash_noise(
+    in_uv: vec2<f32>,
+    rect_px: vec2<f32>,
+    time_s: f32,
+    params: HashParams,
+) -> vec4<f32> {
+    let pixel_area = rect_px.x * rect_px.y;
+    let seed_p = in_uv + vec2<f32>(time_s * 0.01, pixel_area * 0.00001);
+    let h = fract(sin(dot(seed_p, vec2<f32>(12.9898, 78.233))) * 43758.5453);
+    let rgb = mix(params.base_tint.rgb, vec3<f32>(h, h, h), params.mix_amt);
+    let a = clamp(params.base_tint.a, 0.0, 1.0);
+    return vec4<f32>(rgb * a, a);
+}

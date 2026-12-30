@@ -1,0 +1,36 @@
+// Corpus v02: Instanced UI quad positioned via @push_constant rect/color block.
+struct QuadPush {
+    rect_xywh: vec4<f32>,
+    viewport_px: vec2<f32>,
+    tint: vec4<f32>,
+};
+
+struct VsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) color: vec4<f32>,
+};
+
+@push_constant var pc: QuadPush;
+
+@vertex
+fn vs_main(
+    @builtin(vertex_index) vid: u32,
+    @builtin(instance_index) iid: u32,
+) -> VsOut {
+    let corners = array<vec2<f32>, 4>(
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(0.0, 1.0),
+        vec2<f32>(1.0, 1.0),
+    );
+    let c = corners[vid & 3u];
+    let shift = f32(iid) * 2.0;
+    let px = pc.rect_xywh.xy + c * pc.rect_xywh.zw + vec2<f32>(shift, 0.0);
+    let ndc = (px / pc.viewport_px) * 2.0 - vec2<f32>(1.0, 1.0);
+    var out_v: VsOut;
+    out_v.clip_pos = vec4<f32>(ndc.x, -ndc.y, 0.0, 1.0);
+    out_v.uv = c;
+    out_v.color = pc.tint;
+    return out_v;
+}

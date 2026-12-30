@@ -1,0 +1,29 @@
+// Corpus g01 (@gui_fragment, Class A): Continuous antialiased rings with canonical loop & @range.
+struct RingParams {
+    @range(0.05, 0.45) base_radius: f32,
+    @range(0.01, 0.15) ring_width: f32,
+    @range(0.0, 1.0) tint_a: vec4<f32>,
+    @range(0.0, 1.0) tint_b: vec4<f32>,
+};
+
+@gui_fragment
+fn gui_rings(
+    in_uv: vec2<f32>,
+    rect_px: vec2<f32>,
+    time_s: f32,
+    params: RingParams,
+) -> vec4<f32> {
+    let min_dim = max(min(rect_px.x, rect_px.y), 1.0);
+    let aa = 1.0 / min_dim;
+    let p = (in_uv - vec2<f32>(0.5, 0.5)) * (rect_px / min_dim);
+    let dist = length(p);
+    var acc: f32 = 0.0;
+    for (var k: i32 = 0; k < 6; k += 1) {
+        let r = params.base_radius + f32(k) * params.ring_width + sin(time_s + f32(k)) * 0.01;
+        let band = 1.0 - smoothstep(params.ring_width * 0.25 - aa, params.ring_width * 0.25 + aa, abs(dist - r));
+        acc = max(acc, band * (1.0 - f32(k) * 0.12));
+    }
+    let col = mix(params.tint_a, params.tint_b, clamp(dist * 2.0, 0.0, 1.0));
+    let a = clamp(acc * col.a, 0.0, 1.0);
+    return vec4<f32>(col.rgb * a, a);
+}

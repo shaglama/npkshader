@@ -1,0 +1,20 @@
+// Corpus f08: Flat integer material selector with WGSL switch + default.
+@fragment
+fn fs_main(
+    @location(0) uv: vec2<f32>,
+    @location(1) @interpolate(flat) mat_id: u32,
+) -> @location(0) vec4<f32> {
+    var col = vec3<f32>(0.0, 0.0, 0.0);
+    switch mat_id {
+        case 0u, 1u: {
+            col = vec3<f32>(uv.x, 0.2, 0.3);
+        }
+        case 2u: {
+            col = vec3<f32>(0.2, uv.y, 0.8);
+        }
+        default: {
+            col = vec3<f32>(0.5, 0.5, 0.5);
+        }
+    }
+    return vec4<f32>(col, 1.0);
+}

@@ -1,0 +1,36 @@
+// Corpus g03 (@gui_fragment): Integer arithmetic, div/mod/shifts & switch inside @gui_fragment.
+struct IntPatternParams {
+    @range(1.0, 16.0) tile_px: f32,
+    mode_sel: u32,
+    shift_bits: u32,
+    divisor: i32,
+};
+
+@gui_fragment
+fn gui_int_pattern(
+    in_uv: vec2<f32>,
+    rect_px: vec2<f32>,
+    time_s: f32,
+    params: IntPatternParams,
+) -> vec4<f32> {
+    let px = i32(floor(in_uv.x * rect_px.x));
+    let py = i32(floor(in_uv.y * rect_px.y));
+    let cell = max(i32(params.tile_px), 1);
+    let cx = px / cell;
+    let cy = py / cell;
+    let rem = (cx + cy) % params.divisor;
+    let bits = (u32(cx) << params.shift_bits) ^ (u32(cy) >> 1u);
+    var shade: f32 = 0.0;
+    switch params.mode_sel {
+        case 0u: {
+            shade = select(0.2, 0.85, (rem & 1) == 0);
+        }
+        case 1u: {
+            shade = f32(bits & 15u) / 15.0;
+        }
+        default: {
+            shade = select(0.15, 0.9, ((cx ^ cy) & 1) != 0);
+        }
+    }
+    return vec4<f32>(shade, shade * 0.8, 1.0 - shade * 0.5, 1.0);
+}

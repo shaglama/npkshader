@@ -1,0 +1,36 @@
+// Corpus g04 (@gui_fragment): Canonical for + @max_trips while loop SDF badge (<= 1,024 trips).
+struct BadgeParams {
+    @range(0.1, 0.4) radius: f32,
+    @range(1.0, 12.0) max_steps: f32,
+    @range(0.0, 1.0) fg_color: vec4<f32>,
+};
+
+@gui_fragment
+fn gui_badge_sdf(
+    in_uv: vec2<f32>,
+    rect_px: vec2<f32>,
+    time_s: f32,
+    params: BadgeParams,
+) -> vec4<f32> {
+    let min_dim = max(min(rect_px.x, rect_px.y), 1.0);
+    let aa = 1.0 / min_dim;
+    let p = (in_uv - vec2<f32>(0.5, 0.5)) * (rect_px / min_dim);
+    let ang = atan2(p.y, p.x) + time_s * 0.5;
+    var accum: f32 = 0.0;
+    for (var i: i32 = 0; i < 4; i += 1) {
+        let phase = ang + f32(i) * 1.5707963;
+        accum += cos(phase) * 0.02;
+    }
+    var step_k: i32 = 0;
+    let target_k = i32(params.max_steps);
+    var glow: f32 = 0.0;
+    @max_trips(16) while step_k < target_k {
+        let r_i = params.radius + f32(step_k) * 0.015 + accum;
+        let d_i = abs(length(p) - r_i);
+        glow += exp(-d_i * 40.0) * 0.08;
+        step_k += 1;
+    }
+    let core = 1.0 - smoothstep(params.radius - aa, params.radius + aa, length(p));
+    let a = clamp(max(core, glow) * params.fg_color.a, 0.0, 1.0);
+    return vec4<f32>(params.fg_color.rgb * a, a);
+}

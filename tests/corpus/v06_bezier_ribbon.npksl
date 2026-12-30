@@ -1,0 +1,52 @@
+// Corpus v06: Cubic Bezier ribbon evaluation with helper functions.
+struct CurveParams {
+    p0: vec2<f32>,
+    p1: vec2<f32>,
+    p2: vec2<f32>,
+    p3: vec2<f32>,
+    half_width: f32,
+    segments: u32,
+};
+
+struct VsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) along_t: f32,
+    @location(1) edge_s: f32,
+};
+
+@group(0) @binding(0) var<uniform> curve: CurveParams;
+
+fn eval_bezier(t: f32) -> vec2<f32> {
+    let u = 1.0 - t;
+    let uu = u * u;
+    let tt = t * t;
+    return curve.p0 * (uu * u)
+        + curve.p1 * (3.0 * uu * t)
+        + curve.p2 * (3.0 * u * tt)
+        + curve.p3 * (tt * t);
+}
+
+fn eval_tangent(t: f32) -> vec2<f32> {
+    let u = 1.0 - t;
+    let d0 = (curve.p1 - curve.p0) * (3.0 * u * u);
+    let d1 = (curve.p2 - curve.p1) * (6.0 * u * t);
+    let d2 = (curve.p3 - curve.p2) * (3.0 * t * t);
+    return normalize(d0 + d1 + d2);
+}
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
+    let seg_i = vid >> 1u;
+    let side_s = select(-1.0, 1.0, (vid & 1u) != 0u);
+    let denom = max(f32(curve.segments), 1.0);
+    let t = clamp(f32(seg_i) / denom, 0.0, 1.0);
+    let pt = eval_bezier(t);
+    let tan = eval_tangent(t);
+    let perp = vec2<f32>(-tan.y, tan.x);
+    let final_p = pt + perp * (side_s * curve.half_width);
+    var out_v: VsOut;
+    out_v.clip_pos = vec4<f32>(final_p, 0.0, 1.0);
+    out_v.along_t = t;
+    out_v.edge_s = side_s;
+    return out_v;
+}

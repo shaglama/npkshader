@@ -1,0 +1,31 @@
+// Corpus v08: Procedural heightfield displacement using const, alias, and const_assert.
+alias Vec3 = vec3<f32>;
+
+const WAVE_FREQ: f32 = 0.25;
+const WAVE_AMP: f32 = 1.5;
+const_assert true;
+
+struct TerrainUniform {
+    mvp: mat4x4<f32>,
+    phase: f32,
+    scale_y: f32,
+};
+
+struct VsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) height_norm: f32,
+};
+
+@group(0) @binding(0) var<uniform> terr: TerrainUniform;
+
+@vertex
+fn vs_main(@location(0) grid_xz: vec2<f32>) -> VsOut {
+    let wx = sin(grid_xz.x * WAVE_FREQ + terr.phase);
+    let wz = cos(grid_xz.y * WAVE_FREQ - terr.phase * 0.5);
+    let h = (wx + wz) * 0.5 * WAVE_AMP * terr.scale_y;
+    let p: Vec3 = Vec3(grid_xz.x, h, grid_xz.y);
+    var out_v: VsOut;
+    out_v.clip_pos = terr.mvp * vec4<f32>(p, 1.0);
+    out_v.height_norm = clamp((h + WAVE_AMP) / (2.0 * WAVE_AMP), 0.0, 1.0);
+    return out_v;
+}

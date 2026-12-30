@@ -1,0 +1,16 @@
+// Corpus f11: Explicit integer texel fetch via textureLoad, textureDimensions, textureNumLevels.
+struct LoadParams {
+    mip_level: i32,
+};
+
+@group(0) @binding(0) var<uniform> u_load: LoadParams;
+@group(0) @binding(1) var src_tex: texture_2d<f32>;
+
+@fragment
+fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    let max_mip = textureNumLevels(src_tex);
+    let lvl = min(u32(max(u_load.mip_level, 0)), max_mip - 1u);
+    let dims = textureDimensions(src_tex, lvl);
+    let coord = vec2<i32>(i32(uv.x * f32(dims.x)), i32(uv.y * f32(dims.y)));
+    return textureLoad(src_tex, coord, i32(lvl));
+}

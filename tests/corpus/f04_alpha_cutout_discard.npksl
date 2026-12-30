@@ -1,0 +1,17 @@
+// Corpus f04: Alpha-masked cutout using @fragment-only discard.
+struct CutoutParams {
+    alpha_cutoff: f32,
+};
+
+@group(0) @binding(0) var<uniform> u_cut: CutoutParams;
+@group(0) @binding(1) var sprite_tex: texture_2d<f32>;
+@group(0) @binding(2) var sprite_smp: sampler;
+
+@fragment
+fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    let texel = textureSample(sprite_tex, sprite_smp, uv);
+    if texel.a < u_cut.alpha_cutoff {
+        discard;
+    }
+    return texel;
+}

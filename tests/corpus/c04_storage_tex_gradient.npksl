@@ -1,0 +1,19 @@
+// Corpus c04: Procedural gradient writer to texture_storage_2d<rgba8unorm, write>.
+struct GradUniform {
+    tint_a: vec4<f32>,
+    tint_b: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u_grad: GradUniform;
+@group(0) @binding(1) var dst_img: texture_storage_2d<rgba8unorm, write>;
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let dims = textureDimensions(dst_img);
+    if (gid.x < dims.x) && (gid.y < dims.y) {
+        let u = f32(gid.x) / max(f32(dims.x), 1.0);
+        let v = f32(gid.y) / max(f32(dims.y), 1.0);
+        let c = mix(u_grad.tint_a, u_grad.tint_b, (u + v) * 0.5);
+        textureStore(dst_img, vec2<i32>(i32(gid.x), i32(gid.y)), c);
+    }
+}

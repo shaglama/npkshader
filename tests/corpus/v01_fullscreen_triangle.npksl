@@ -1,0 +1,15 @@
+// Corpus v01: Procedural fullscreen triangle from vertex_index (zero vertex buffers).
+struct VsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
+    let px = f32((vid << 1u) & 2u);
+    let py = f32(vid & 2u);
+    var res: VsOut;
+    res.clip_pos = vec4<f32>(px * 2.0 - 1.0, 1.0 - py * 2.0, 0.0, 1.0);
+    res.uv = vec2<f32>(px, py);
+    return res;
+}
