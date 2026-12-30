@@ -3,7 +3,7 @@
 //
 //   test_darthshader_ast_ir_fuzz                     a small run: 500 programs
 //   test_darthshader_ast_ir_fuzz fuzz REPORT FIRST COUNT EVERY SPV_PREFIX [CORPUS.npksl...]
-//   test_darthshader_ast_ir_fuzz kernels COUNT OUT.npksl
+//   test_darthshader_ast_ir_fuzz kernels COUNT OUT.npksl [FIRST]
 //   test_darthshader_ast_ir_fuzz check REPORT FILE.npksl...
 //
 // `fuzz` takes COUNT seeds from FIRST and makes five programs of each:
@@ -26,7 +26,7 @@
 // REPORT gets a line of counts, or the seed, the kind and what went wrong. Every EVERY-th compiled module is written
 // to SPV_PREFIX<seed>.<kind>.spv, for spirv-val.
 //
-// `kernels` writes COUNT @gui_fragment shaders as one module, for AT-SHD-26. `check` compiles files and writes a line
+// `kernels` writes COUNT @gui_fragment shaders from number FIRST on as one module, for AT-SHD-26. `check` compiles files and writes a line
 // for each: `ok`, or `LINE MESSAGE` of the first diagnostic.
 mod:test_darthshader_ast_ir_fuzz;
 
@@ -835,10 +835,12 @@ func:fuzz = int32(cstring[]:argv) {
 // COUNT @gui_fragment shaders, every other one of whole numbers only, as one module. All of them compile.
 func:write_kernels = int32(cstring[]:argv) {
     int64:count = raw number(argv[2i64]);
+    int64:first = 0i64;
+    if (argv.len > 4i64) { first = raw number(argv[4i64]); }
     List<uint8>:t = raw list_init::<uint8>(1048576i64);
     int64:k = 0i64;
     while (k < count) decreases (count - k) {
-        drop say(@t, raw generate_shader(77000i64 +% k, GenOptions{ stage: GenStage.Gui, whole_numbers: (k % 2i64) == 0i64, seq: k =>! int32, size: 90i64 }));
+        drop say(@t, raw generate_shader(77000i64 +% first +% k, GenOptions{ stage: GenStage.Gui, whole_numbers: (k % 2i64) == 0i64, seq: (first +% k) =>! int32, size: 90i64 }));
         k = k +% 1i64;
     }
     relay write_file(argv[3i64], raw to_text(@t));

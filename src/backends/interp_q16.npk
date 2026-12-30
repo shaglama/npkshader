@@ -1,0 +1,876 @@
+// PORT-SHD-15 (WP-SHD-34, AT-SHD-26): draws a @gui_fragment from its IR, with nothing to compile first. It is what an
+// editor previews the CPU path with after a change (blueprint section 2.7), and what the generated kernels are compared
+// with: the bytes it writes are theirs.
+//
+//   interp_gui_fragment_tile_q16(ir, entry, dst, stride_bytes, x0, y0, w, h, rect_w, rect_h, time_q16, params)
+//
+// has the arguments of the generated `eval_<name>_tile_q16`; `params` is the block of `<Name>ParamsQ16` as words.
+// Whoever draws many tiles calls `prepare_gui_program` once and `run_gui_program` for each.
+//
+// How it works. All values, variables, arguments and results of all functions have places in one list of words. That is
+// possible because the call graph has no cycles: a function runs at most once at a time. The IR becomes a list of steps
+// on single words. Swizzles, constructors and members need no step, since a value is a list of places. An operation is
+// the function eval_ops.npk or q16_rt.npk has for it on one word; the kernels call their four-lane forms.
+//
+// Input contract: IR that Passes S1..S4 have been over, as for every back end: `kernel.ir` of a `CompiledShaderBundle`.
+//
+// Zero C/C++ dependencies, zero floating-point ops, zero recursion, zero wildx.
+mod:interp_q16;
+
+pub use "../contracts/ast_types.npk".*;
+pub use "../contracts/shader_ir.npk".*;
+use "../contracts/block_order.npk".*;
+use "../contracts/word_layout.npk".*;
+use "../sema_safety/eval_ops.npk".{EvalMode, EvalWord, int_binary, q16_binary, int_builtin, q16_builtin, cast_word};
+use "./emit_npk_reflection.npk".{int_from_f32_bits};
+pub use "../rt/q16_rt.npk".*;
+
+fixed int64:MAX_WORDS = 4194304i64;
+fixed int64:MAX_STEPS = 1048576i64;
+fixed int64:MAX_TYPE_WORDS = 65536i64;
+
+// Steps of one pixel at most: some seconds. The loops of a @gui_fragment run 1,024 times in all, so only IR that Pass S2
+// has not seen gets there.
+fixed int64:PIXEL_STEPS = 268435456i64;
+
+#[derive(Copy)]
+enum:StepKind = {
+    Move;          // `n` words from `a`
+    Clear;         // `n` words to zero
+    IntOp;         // `bop` on `a` and `b`, as `from` says signed or not
+    Q16Op;
+    Negate;        // of a `Q16.16`
+    Convert;       // `a` from one scalar type to another
+    IntCall;       // `bf` on `a`, `b`, `c`
+    Q16Call;
+    Choose;        // `b` if `a` is true, else `c`
+    Dot;           // of the `n` places from `a` in `places` and the `n` after them
+    Length;        // of the `n` places from `a`
+    Normalize;     // `n` results
+    Read;          // element `b` of the array at `a`: `c` words each, `n` elements
+    ReadPlaces;    // the same of an array whose places are listed from `a`
+    Write;         // `b` to word `a` + `c` of the `n` from `dst`, if it is one
+    Go;            // on at step `dst`
+    Branch;        // at `b` if `a` is true, else at `c`
+    GoIfEqual;     // at `dst` if `a` holds `b`
+    Call;          // at `dst`; `a` gets the step after this one
+    Back;          // to the step `a` holds
+    Done;
+};
+
+#[derive(Copy)]
+struct:Step = {
+    StepKind:kind;
+    BinaryOp:bop;
+    BuiltinFunc:bf;
+    ScalarKind:from;
+    ScalarKind:to;
+    int32:dst;
+    int32:a;
+    int32:b;
+    int32:c;
+    int32:n;
+};
+
+pub struct:GuiProgram = {
+    List<Step>:steps;
+    List<int32>:places;        // lists of words: the operands of steps, and values that are not consecutive
+    List<int32>:words;         // constants with their values, and room for everything else
+    int32:start;               // first step
+    int32:inputs;              // `in_uv`, `rect_px`, `time_s`, then the parameters
+    int32:answer;              // the four components of the colour
+    int64:param_words;
+};
+
+// Where a value is: `count` consecutive words from `start`, or the words `places` lists from `start`.
+#[derive(Copy)]
+struct:Value = { bool:listed; int32:start; int32:count; };
+
+#[derive(Copy)]
+struct:FuncPlaces = {
+    int32:args;                // -1: not called yet
+    int32:answer;
+    int32:back;                // the word that says where the call came from; -1 for the entry point
+    int32:first_step;
+};
+
+struct:Decoder = {
+    GuiProgram:p;
+    List<int64>:type_words;
+    List<Value>:values;        // per IR instruction
+    List<FuncPlaces>:funcs;
+    List<int32>:queue;         // functions, in the order they are first called
+    List<int32>:block_step;    // per IR block
+    int32:locals;              // of the function being decoded: its first variable
+    List<int64>:local_at;      // its variables, from there
+    int32:zero;
+    int32:ones;
+};
+
+func:new_words = int32(Decoder->:d, int64:n) {
+    if ((d.p.words.count +% n) > MAX_WORDS) { fail EShdLimit; }
+    int64:start = d.p.words.count;
+    while (d.p.words.count < (start +% n)) decreases ((start +% n) - d.p.words.count) { drop list_push(@d.p.words, 0i32); }
+    pass start =>! int32;
+};
+
+func:constant = int32(Decoder->:d, int32:v) {
+    if (v == 0i32)  { pass d.zero; }
+    if (v == -1i32) { pass d.ones; }
+    int32:at = relay new_words(d, 1i64);
+    d.p.words[at => int64] = v;
+    pass at;
+};
+
+func:blank_step = Step(StepKind:kind, int32:dst) pure never fails {
+    pass Step{ kind: kind, bop: BinaryOp.Add, bf: BuiltinFunc.Abs, from: ScalarKind.I32, to: ScalarKind.I32, dst: dst, a: 0i32, b: 0i32, c: 0i32, n: 0i32 };
+};
+
+func:put_step = NIL(Decoder->:d, Step:s) {
+    if (d.p.steps.count >= MAX_STEPS) { fail EShdLimit; }
+    drop list_push(@d.p.steps, s);
+    pass NIL;
+};
+
+func:put_move = NIL(Decoder->:d, int32:dst, int32:from, int32:n) {
+    Step:s = raw blank_step(StepKind.Move, dst);
+    s.a = from; s.n = n;
+    relay put_step(d, s);
+    pass NIL;
+};
+
+func:place = int32(Decoder->:d, Value:v, int64:k) never fails {
+    pass is (v.listed) : d.p.places[(v.start => int64) +% k] : (v.start +% (k =>! int32));
+};
+
+func:consecutive = Value(int32:start, int64:n) pure never fails {
+    pass Value{ listed: false, start: start, count: n =>! int32 };
+};
+
+// The places pushed since `start`.
+func:listed_from = Value(Decoder->:d, int64:start) never fails {
+    pass Value{ listed: true, start: start =>! int32, count: (d.p.places.count -% start) =>! int32 };
+};
+
+func:part_of = Value(Value:v, int64:from, int64:n) pure never fails {
+    pass Value{ listed: v.listed, start: v.start +% (from =>! int32), count: n =>! int32 };
+};
+
+// Copies a value to consecutive words.
+func:put_copy = NIL(Decoder->:d, int32:dst, Value:v) {
+    if (!v.listed) { relay put_move(d, dst, v.start, v.count); pass NIL; }
+    int64:k = 0i64;
+    while (k < (v.count => int64)) decreases ((v.count => int64) - k) {
+        relay put_move(d, dst +% (k =>! int32), raw place(d, v, k), 1i32);
+        k = k +% 1i64;
+    }
+    pass NIL;
+};
+
+func:scalar_of = ScalarKind(NpkShaderIR->:ir, IrInstId:x) never fails {
+    pass ir.types.types[ir.insts[x.id => int64].ty.id => int64].scalar;
+};
+
+// --- Operations ------------------------------------------------------------
+
+// The type of one component decides between the integer and the `Q16.16` operations.
+func:put_binary = NIL(Decoder->:d, BinaryOp:bop, ScalarKind:sk, int32:dst, int32:a, int32:b) {
+    Step:s = raw blank_step(is (sk == ScalarKind.F32) : StepKind.Q16Op : StepKind.IntOp, dst);
+    s.bop = bop; s.from = sk; s.a = a; s.b = b;
+    relay put_step(d, s);
+    pass NIL;
+};
+
+func:put_dot = NIL(Decoder->:d, int32:dst, int64:n, Value:l, int64:l0, int64:dl, Value:r, int64:r0, int64:dr) {
+    Step:s = raw blank_step(StepKind.Dot, dst);
+    s.a = d.p.places.count =>! int32; s.n = n =>! int32;
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) { int32:at = raw place(d, l, l0 +% (k *% dl)); drop list_push(@d.p.places, at); k = k +% 1i64; }
+    k = 0i64;
+    while (k < n) decreases (n - k) { int32:at = raw place(d, r, r0 +% (k *% dr)); drop list_push(@d.p.places, at); k = k +% 1i64; }
+    relay put_step(d, s);
+    pass NIL;
+};
+
+func:spread = int32(Decoder->:d, Value:v, int64:k) never fails {
+    pass raw place(d, v, is (v.count == 1i32) : 0i64 : k);
+};
+
+func:decode_binary = Value(Decoder->:d, NpkShaderIR->:ir, IrInst:ins) {
+    Value:l = d.values[ins.op0.id => int64];
+    Value:r = d.values[ins.op1.id => int64];
+    ShaderType:lt = ir.types.types[ir.insts[ins.op0.id => int64].ty.id => int64];
+    ShaderType:rt = ir.types.types[ir.insts[ins.op1.id => int64].ty.id => int64];
+    int64:n = d.type_words[ins.ty.id => int64];
+    int32:dst = relay new_words(d, n);
+    bool:lm = (lt.kind == ShaderTypeKind.Matrix);
+    bool:rm = (rt.kind == ShaderTypeKind.Matrix);
+    int64:rows = lt.lanes => int64;
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) {
+        int32:to = dst +% (k =>! int32);
+        if ((ins.binary_op == BinaryOp.Mul) && rm && (lt.kind == ShaderTypeKind.Vector)) {
+            relay put_dot(d, to, rows, l, 0i64, 1i64, r, k *% rows, 1i64);                                               // with each column
+        } else if ((ins.binary_op == BinaryOp.Mul) && lm && (rm || (rt.kind == ShaderTypeKind.Vector))) {
+            int64:cols = lt.cols => int64;
+            relay put_dot(d, to, cols, l, k % rows, rows, r, (k / rows) *% cols, 1i64);                                  // each row with it
+        } else {
+            relay put_binary(d, ins.binary_op, lt.scalar, to, raw spread(d, l, k), raw spread(d, r, k));
+        }
+        k = k +% 1i64;
+    }
+    pass raw consecutive(dst, n);
+};
+
+func:decode_unary = Value(Decoder->:d, NpkShaderIR->:ir, IrInst:ins) {
+    Value:v = d.values[ins.op0.id => int64];
+    int64:n = d.type_words[ins.ty.id => int64];
+    int32:dst = relay new_words(d, n);
+    bool:q16 = ((raw scalar_of(ir, ins.op0)) == ScalarKind.F32);
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) {
+        int32:to = dst +% (k =>! int32);
+        int32:x = raw place(d, v, k);
+        if (ins.unary_op != UnaryOp.Neg) { relay put_binary(d, BinaryOp.BitXor, ScalarKind.I32, to, x, d.ones); }
+        else if (!q16)                   { relay put_binary(d, BinaryOp.Sub, ScalarKind.I32, to, d.zero, x); }
+        else {
+            Step:s = raw blank_step(StepKind.Negate, to);
+            s.a = x;
+            relay put_step(d, s);
+        }
+        k = k +% 1i64;
+    }
+    pass raw consecutive(dst, n);
+};
+
+func:decode_cast = Value(Decoder->:d, NpkShaderIR->:ir, IrInst:ins) {
+    Value:v = d.values[ins.op0.id => int64];
+    int64:n = d.type_words[ins.ty.id => int64];
+    ScalarKind:from = raw scalar_of(ir, ins.op0);
+    ScalarKind:to = ir.types.types[ins.ty.id => int64].scalar;
+    if (from == to) { pass v; }
+    int32:dst = relay new_words(d, n);
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) {
+        Step:s = raw blank_step(StepKind.Convert, dst +% (k =>! int32));
+        s.from = from; s.to = to; s.a = raw place(d, v, k);
+        relay put_step(d, s);
+        k = k +% 1i64;
+    }
+    pass raw consecutive(dst, n);
+};
+
+func:decode_select = Value(Decoder->:d, IrInst:ins) {
+    Value:c = d.values[ins.op0.id => int64];
+    Value:no = d.values[ins.op1.id => int64];
+    Value:yes = d.values[ins.op2.id => int64];
+    int64:n = no.count => int64;
+    int32:dst = relay new_words(d, n);
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) {
+        Step:s = raw blank_step(StepKind.Choose, dst +% (k =>! int32));
+        s.a = raw spread(d, c, k); s.b = raw place(d, yes, k); s.c = raw place(d, no, k);
+        relay put_step(d, s);
+        k = k +% 1i64;
+    }
+    pass raw consecutive(dst, n);
+};
+
+func:decode_builtin = Value(Decoder->:d, NpkShaderIR->:ir, IrInst:ins) {
+    BuiltinFunc:bf = ins.builtin_fn;
+    int64:es = ins.extra_start => int64;
+    int64:ec = ins.extra_count => int64;
+    if (ec < 1i64) { fail EShdPurity; }
+    Value:a = d.values[ir.arg_vals[es].id => int64];
+    Value:b = is (ec > 1i64) : d.values[ir.arg_vals[es +% 1i64].id => int64] : a;
+    Value:c = is (ec > 2i64) : d.values[ir.arg_vals[es +% 2i64].id => int64] : a;
+    ScalarKind:sk = raw scalar_of(ir, ir.arg_vals[es]);
+    int64:n = a.count => int64;
+    int64:k = 0i64;
+
+    if ((bf == BuiltinFunc.All) || (bf == BuiltinFunc.Any)) {
+        int32:acc = raw place(d, a, 0i64);
+        k = 1i64;
+        while (k < n) decreases (n - k) {
+            int32:to = relay new_words(d, 1i64);
+            relay put_binary(d, is (bf == BuiltinFunc.All) : BinaryOp.BitAnd : BinaryOp.BitOr, ScalarKind.I32, to, acc, raw place(d, a, k));
+            acc = to;
+            k = k +% 1i64;
+        }
+        pass raw consecutive(acc, 1i64);
+    }
+    if (bf == BuiltinFunc.Dot) {
+        int32:to = relay new_words(d, 1i64);
+        relay put_dot(d, to, n, a, 0i64, 1i64, b, 0i64, 1i64);
+        pass raw consecutive(to, 1i64);
+    }
+    if ((bf == BuiltinFunc.Length) || (bf == BuiltinFunc.Distance) || (bf == BuiltinFunc.Normalize)) {
+        Value:x = a;
+        if (bf == BuiltinFunc.Distance) {
+            x = raw consecutive(relay new_words(d, n), n);
+            while (k < n) decreases (n - k) {
+                relay put_binary(d, BinaryOp.Sub, ScalarKind.F32, x.start +% (k =>! int32), raw place(d, a, k), raw place(d, b, k));
+                k = k +% 1i64;
+            }
+        }
+        int64:first = d.p.places.count;
+        k = 0i64;
+        while (k < n) decreases (n - k) { int32:at = raw place(d, x, k); drop list_push(@d.p.places, at); k = k +% 1i64; }
+        int64:made = is (bf == BuiltinFunc.Normalize) : n : 1i64;
+        Step:s = raw blank_step(is (bf == BuiltinFunc.Normalize) : StepKind.Normalize : StepKind.Length, relay new_words(d, made));
+        s.a = first =>! int32; s.n = n =>! int32;
+        relay put_step(d, s);
+        pass raw consecutive(s.dst, made);
+    }
+
+    int32:dst = relay new_words(d, n);
+    while (k < n) decreases (n - k) {
+        Step:s = raw blank_step(is (sk == ScalarKind.F32) : StepKind.Q16Call : StepKind.IntCall, dst +% (k =>! int32));
+        s.bf = bf; s.from = sk;
+        s.a = raw place(d, a, k); s.b = raw spread(d, b, k); s.c = raw spread(d, c, k);
+        relay put_step(d, s);
+        k = k +% 1i64;
+    }
+    pass raw consecutive(dst, n);
+};
+
+// --- Memory & Calls --------------------------------------------------------
+
+func:decode_read = Value(Decoder->:d, IrInst:ins) {
+    Value:base = d.values[ins.op0.id => int64];
+    Value:at = d.values[ins.op1.id => int64];
+    int64:words = d.type_words[ins.ty.id => int64];
+    Step:s = raw blank_step(is (base.listed) : StepKind.ReadPlaces : StepKind.Read, relay new_words(d, words));
+    s.a = base.start; s.b = raw place(d, at, 0i64); s.c = words =>! int32; s.n = base.count / (words =>! int32);
+    relay put_step(d, s);
+    pass raw consecutive(s.dst, words);
+};
+
+// A store through index steps: a fixed offset, and one index made of those that are only known now.
+func:decode_elem_store = NIL(Decoder->:d, NpkShaderIR->:ir, IrFunc:f, IrInst:ins) {
+    ShaderTypeId:cur = ir.locals[ins.imm_i32 => int64].ty;
+    int32:base = d.locals +% (d.local_at[(ins.imm_i32 -% f.local_start) => int64] =>! int32);
+    int64:whole = d.type_words[cur.id => int64];
+    int64:offset = 0i64;
+    int32:index = -1i32;
+    int64:k = 0i64;
+    while (k < (ins.extra_count => int64)) decreases ((ins.extra_count => int64) - k) {
+        IrIndexStep:st = ir.index_steps[(ins.extra_start => int64) +% k];
+        ShaderType:t = ir.types.types[cur.id => int64];
+        cur = relay step_type(ir, t, st.const_idx => int64);
+        int64:words = d.type_words[cur.id => int64];
+        if (t.kind == ShaderTypeKind.Struct) { offset = offset +% (raw member_word(ir, @d.type_words, t, st.const_idx => int64)); }
+        else if (st.is_const)                { offset = offset +% ((st.const_idx => int64) *% words); }
+        else {
+            int32:at = raw place(d, d.values[st.dyn_idx.id => int64], 0i64);
+            if (words != 1i64) {
+                int32:scaled = relay new_words(d, 1i64);
+                relay put_binary(d, BinaryOp.Mul, ScalarKind.I32, scaled, at, relay constant(d, words =>! int32));
+                at = scaled;
+            }
+            if (index >= 0i32) {
+                int32:sum = relay new_words(d, 1i64);
+                relay put_binary(d, BinaryOp.Add, ScalarKind.I32, sum, index, at);
+                at = sum;
+            }
+            index = at;
+        }
+        k = k +% 1i64;
+    }
+    Value:v = d.values[ins.op0.id => int64];
+    if (index < 0i32) { relay put_copy(d, base +% (offset =>! int32), v); pass NIL; }
+    k = 0i64;
+    while (k < (v.count => int64)) decreases ((v.count => int64) - k) {
+        Step:s = raw blank_step(StepKind.Write, base);
+        s.a = index; s.b = raw place(d, v, k); s.c = (offset +% k) =>! int32; s.n = whole =>! int32;
+        relay put_step(d, s);
+        k = k +% 1i64;
+    }
+    pass NIL;
+};
+
+func:reach_function = NIL(Decoder->:d, NpkShaderIR->:ir, int64:fi, bool:is_entry) {
+    if (d.funcs[fi].args >= 0i32) { pass NIL; }
+    IrFunc:f = ir.funcs[fi];
+    int64:n = 0i64;
+    int64:k = 0i64;
+    while (k < (f.param_count => int64)) decreases ((f.param_count => int64) - k) {
+        n = n +% d.type_words[ir.params[(f.param_start => int64) +% k].ty.id => int64];
+        k = k +% 1i64;
+    }
+    int32:args = relay new_words(d, n);
+    int32:answer = relay new_words(d, d.type_words[f.ret_type.id => int64]);
+    int32:back = -1i32;
+    if (!is_entry) { back = relay new_words(d, 1i64); }
+    d.funcs[fi] = FuncPlaces{ args: args, answer: answer, back: back, first_step: -1i32 };
+    drop list_push(@d.queue, fi =>! int32);
+    pass NIL;
+};
+
+func:decode_call = Value(Decoder->:d, NpkShaderIR->:ir, IrInst:ins) {
+    int64:fi = ins.imm_i32 => int64;
+    relay reach_function(d, ir, fi, false);
+    FuncPlaces:to = d.funcs[fi];
+    int32:at = to.args;
+    int64:k = 0i64;
+    while (k < (ins.extra_count => int64)) decreases ((ins.extra_count => int64) - k) {
+        Value:v = d.values[ir.arg_vals[(ins.extra_start => int64) +% k].id => int64];
+        relay put_copy(d, at, v);
+        at = at +% v.count;
+        k = k +% 1i64;
+    }
+    Step:s = raw blank_step(StepKind.Call, fi =>! int32);
+    s.a = to.back;
+    relay put_step(d, s);
+    // The next call of the function overwrites its answer.
+    int64:n = d.type_words[ir.funcs[fi].ret_type.id => int64];
+    int32:dst = relay new_words(d, n);
+    if (n > 0i64) { relay put_move(d, dst, to.answer, n =>! int32); }
+    pass raw consecutive(dst, n);
+};
+
+// --- Instructions & Blocks -------------------------------------------------
+
+func:decode_inst = NIL(Decoder->:d, NpkShaderIR->:ir, int64:fi, IrInstId:x) {
+    IrInst:ins = ir.insts[x.id => int64];
+    IrFunc:f = ir.funcs[fi];
+    int64:n = d.type_words[ins.ty.id => int64];
+    if (n > MAX_TYPE_WORDS) { fail EShdLimit; }
+    Value:v = raw consecutive(d.zero, 0i64);
+    pick (ins.op) {
+        (IrOp.ConstBool) { v = raw consecutive(is (ins.imm_i32 != 0i32) : d.ones : d.zero, 1i64); },
+        (IrOp.ConstI32)  { v = raw consecutive(relay constant(d, ins.imm_i32), 1i64); },
+        (IrOp.ConstU32)  { v = raw consecutive(relay constant(d, ins.imm_u32 =>! int32), 1i64); },
+        (IrOp.ConstF32)  {
+            int32:q = is ((ins.flags & IR_FLAG_Q16_CONST) != 0u32) : ins.imm_i32 : (raw q16_from_f32_bits_clamped(ins.imm_u32 =>! int32));
+            v = raw consecutive(relay constant(d, q), 1i64);
+        },
+        (IrOp.ConstZero) { v = raw consecutive(relay new_words(d, n), n); },
+        (IrOp.Param) {
+            int32:at = d.funcs[fi].args;
+            int64:k = 0i64;
+            while (k < (ins.imm_i32 => int64)) decreases ((ins.imm_i32 => int64) - k) {
+                at = at +% (d.type_words[ir.params[(f.param_start => int64) +% k].ty.id => int64] =>! int32);
+                k = k +% 1i64;
+            }
+            v = raw consecutive(at, n);
+        },
+        (IrOp.LocalLoad) {
+            v = raw consecutive(relay new_words(d, n), n);
+            relay put_move(d, v.start, d.locals +% (d.local_at[(ins.imm_i32 -% f.local_start) => int64] =>! int32), n =>! int32);
+        },
+        (IrOp.LocalStore) {
+            relay put_copy(d, d.locals +% (d.local_at[(ins.imm_i32 -% f.local_start) => int64] =>! int32), d.values[ins.op0.id => int64]);
+        },
+        (IrOp.LocalElemStore) { relay decode_elem_store(d, ir, f, ins); },
+        (IrOp.FieldExtract) {
+            ShaderType:st = ir.types.types[ir.insts[ins.op0.id => int64].ty.id => int64];
+            v = raw part_of(d.values[ins.op0.id => int64], raw member_word(ir, @d.type_words, st, ins.imm_i32 => int64), n);
+        },
+        (IrOp.ElemExtractConst) { v = raw part_of(d.values[ins.op0.id => int64], (ins.imm_i32 => int64) *% n, n); },
+        (IrOp.ElemExtract)      { v = relay decode_read(d, ins); },
+        (IrOp.Swizzle) {
+            Value:b = d.values[ins.op0.id => int64];
+            int64:start = d.p.places.count;
+            int64:k = 0i64;
+            while (k < n) decreases (n - k) {
+                int32:at = raw place(d, b, ((ins.imm_u32 >> ((k *% 2i64) =>! uint32)) & 3u32) => int64);
+                drop list_push(@d.p.places, at);
+                k = k +% 1i64;
+            }
+            v = raw listed_from(d, start);
+        },
+        (IrOp.VectorInsert) {
+            Value:b = d.values[ins.op0.id => int64];
+            Value:e = d.values[ins.op1.id => int64];
+            int64:start = d.p.places.count;
+            int64:k = 0i64;
+            while (k < n) decreases (n - k) {
+                int32:at = is (k == (ins.imm_i32 => int64)) : (raw place(d, e, 0i64)) : (raw place(d, b, k));
+                drop list_push(@d.p.places, at);
+                k = k +% 1i64;
+            }
+            v = raw listed_from(d, start);
+        },
+        (IrOp.Construct) {
+            int64:start = d.p.places.count;
+            int64:k = 0i64;
+            while (k < (ins.extra_count => int64)) decreases ((ins.extra_count => int64) - k) {
+                Value:b = d.values[ir.arg_vals[(ins.extra_start => int64) +% k].id => int64];
+                int64:j = 0i64;
+                while (j < (b.count => int64)) decreases ((b.count => int64) - j) {
+                    int32:at = raw place(d, b, j);
+                    drop list_push(@d.p.places, at);
+                    j = j +% 1i64;
+                }
+                k = k +% 1i64;
+            }
+            if ((d.p.places.count -% start) == 1i64) {                   // one scalar for all components
+                int32:at = d.p.places[start];
+                while ((d.p.places.count -% start) < n) decreases (n - (d.p.places.count -% start)) { drop list_push(@d.p.places, at); }
+            }
+            if ((d.p.places.count -% start) != n) { fail EShdIrInvalid; }
+            if (d.p.places.count > MAX_WORDS) { fail EShdLimit; }
+            v = raw listed_from(d, start);
+        },
+        (IrOp.Unary)       { v = relay decode_unary(d, ir, ins); },
+        (IrOp.Binary)      { v = relay decode_binary(d, ir, ins); },
+        (IrOp.Cast)        { v = relay decode_cast(d, ir, ins); },
+        (IrOp.Select)      { v = relay decode_select(d, ins); },
+        (IrOp.Call)        { v = relay decode_call(d, ir, ins); },
+        (IrOp.BuiltinCall) { v = relay decode_builtin(d, ir, ins); },
+        (*)                { fail EShdUnsupported; }                      // textures, buffers: no @gui_fragment has them
+    }
+    d.values[x.id => int64] = v;
+    pass NIL;
+};
+
+// Steps name blocks and functions until all of them have been decoded.
+func:decode_terminator = NIL(Decoder->:d, NpkShaderIR->:ir, int64:fi, IrBlock:b, int32:next) {
+    pick (b.term_kind) {
+        (IrTermKind.TermBranch) { if (b.target0.id != next) { relay put_step(d, raw blank_step(StepKind.Go, b.target0.id)); } },
+        (IrTermKind.TermLoop)   { if (b.target0.id != next) { relay put_step(d, raw blank_step(StepKind.Go, b.target0.id)); } },
+        (IrTermKind.TermCondBranch) {
+            Step:s = raw blank_step(StepKind.Branch, 0i32);
+            s.a = raw place(d, d.values[b.term_val.id => int64], 0i64); s.b = b.target0.id; s.c = b.target1.id;
+            relay put_step(d, s);
+        },
+        (IrTermKind.TermSwitch) {
+            int32:sel = raw place(d, d.values[b.term_val.id => int64], 0i64);
+            int64:k = 0i64;
+            while (k < (b.case_count => int64)) decreases ((b.case_count => int64) - k) {
+                IrSwitchCase:one = ir.switch_cases[(b.case_start => int64) +% k];
+                Step:s = raw blank_step(StepKind.GoIfEqual, one.target.id);
+                s.a = sel; s.b = one.val_bits;
+                relay put_step(d, s);
+                k = k +% 1i64;
+            }
+            relay put_step(d, raw blank_step(StepKind.Go, b.target0.id));
+        },
+        (IrTermKind.TermReturn) {
+            if (b.term_val.id >= 0i32) { relay put_copy(d, d.funcs[fi].answer, d.values[b.term_val.id => int64]); }
+            Step:s = raw blank_step(is (d.funcs[fi].back < 0i32) : StepKind.Done : StepKind.Back, 0i32);
+            s.a = d.funcs[fi].back;
+            relay put_step(d, s);
+        },
+        (IrTermKind.TermUnreachable) { relay put_step(d, raw blank_step(StepKind.Done, 0i32)); },
+        (*) { fail EShdPurity; }
+    }
+    pass NIL;
+};
+
+func:decode_function = NIL(Decoder->:d, NpkShaderIR->:ir, int64:fi) {
+    IrFunc:f = ir.funcs[fi];
+    drop list_clear(@d.local_at);
+    int64:n = 0i64;
+    int64:k = 0i64;
+    while (k < (f.local_count => int64)) decreases ((f.local_count => int64) - k) {
+        drop list_push(@d.local_at, n);
+        n = n +% d.type_words[ir.locals[(f.local_start => int64) +% k].ty.id => int64];
+        if (n > MAX_WORDS) { fail EShdLimit; }
+        k = k +% 1i64;
+    }
+    d.locals = relay new_words(d, n);
+    d.funcs[fi].first_step = d.p.steps.count =>! int32;
+    if (n > 0i64) {
+        Step:s = raw blank_step(StepKind.Clear, d.locals);
+        s.n = n =>! int32;
+        relay put_step(d, s);
+    }
+    BlockPlan:bp = relay plan_blocks(ir, f);
+    if (bp.entry_is_target) { fail EShdIrInvalid; }
+    k = 0i64;
+    while (k < bp.order.count) decreases (bp.order.count - k) {
+        int32:rel = bp.order[k];
+        k = k +% 1i64;
+        if (bp.reachable[rel => int64] == 0i32) { continue; }
+        int32:next = -1i32;                                              // the block whose steps follow
+        int64:j = k;
+        while (j < bp.order.count) decreases (bp.order.count - j) {
+            if (bp.reachable[bp.order[j] => int64] != 0i32) { next = f.block_start +% bp.order[j]; break; }
+            j = j +% 1i64;
+        }
+        int64:bi = (f.block_start +% rel) => int64;
+        d.block_step[bi] = d.p.steps.count =>! int32;
+        IrInstId:cur = ir.blocks[bi].inst_head;
+        int64:left = (ir.blocks[bi].inst_count => int64) +% 1i64;
+        while ((cur.id >= 0i32) && (left > 0i64)) decreases left {
+            left = left -% 1i64;
+            relay decode_inst(d, ir, fi, cur);
+            cur = ir.insts[cur.id => int64].next_inst;
+        }
+        relay decode_terminator(d, ir, fi, ir.blocks[bi], next);
+    }
+    pass NIL;
+};
+
+// Turns a @gui_fragment entry point into steps. Fails if `entry` is none, or if the shader needs more than 16 MiB.
+pub func:prepare_gui_program = GuiProgram(NpkShaderIR->:ir, int64:entry) {
+    if ((entry < 0i64) || (entry >= ir.entries.count)) { fail EShdUnsupported; }
+    if (ir.entries[entry].stage != ShaderStage.GuiFragment) { fail EShdUnsupported; }
+    relay verify_ir_module(ir, SHADER_DEFAULT_LIMITS);
+    Decoder:d = Decoder{
+        p: GuiProgram{
+            steps: raw list_init::<Step>(1024i64), places: raw list_init::<int32>(1024i64), words: raw list_init::<int32>(1024i64),
+            start: 0i32, inputs: 0i32, answer: 0i32, param_words: 0i64
+        },
+        type_words: raw type_word_counts(ir, MAX_TYPE_WORDS), values: raw list_init::<Value>(ir.insts.count +% 1i64),
+        funcs: raw list_init::<FuncPlaces>(ir.funcs.count), queue: raw list_init::<int32>(8i64),
+        block_step: raw list_init::<int32>(ir.blocks.count +% 1i64), locals: 0i32, local_at: raw list_init::<int64>(16i64), zero: 0i32, ones: 1i32
+    };
+    drop list_push(@d.p.words, 0i32);
+    drop list_push(@d.p.words, -1i32);
+    while (d.values.count < ir.insts.count) decreases (ir.insts.count - d.values.count) { drop list_push(@d.values, raw consecutive(0i32, 0i64)); }
+    while (d.block_step.count < ir.blocks.count) decreases (ir.blocks.count - d.block_step.count) { drop list_push(@d.block_step, -1i32); }
+    while (d.funcs.count < ir.funcs.count) decreases (ir.funcs.count - d.funcs.count) {
+        drop list_push(@d.funcs, FuncPlaces{ args: -1i32, answer: 0i32, back: -1i32, first_step: -1i32 });
+    }
+
+    int64:root = ir.entries[entry].func_id.id => int64;
+    relay reach_function(@d, ir, root, true);
+    d.p.inputs = d.funcs[root].args;
+    d.p.answer = d.funcs[root].answer;
+    if (ir.funcs[root].param_count > 3i32) { d.p.param_words = d.type_words[ir.params[(ir.funcs[root].param_start => int64) +% 3i64].ty.id => int64]; }
+    int64:q = 0i64;
+    while ((q < d.queue.count) && (q < ir.funcs.count)) decreases (ir.funcs.count - q) {
+        relay decode_function(@d, ir, d.queue[q] => int64);
+        q = q +% 1i64;
+    }
+    d.p.start = d.funcs[root].first_step;
+
+    int64:k = 0i64;
+    while (k < d.p.steps.count) decreases (d.p.steps.count - k) {
+        Step:s = d.p.steps[k];
+        if ((s.kind == StepKind.Go) || (s.kind == StepKind.GoIfEqual)) { s.dst = d.block_step[s.dst => int64]; }
+        if (s.kind == StepKind.Call)   { s.dst = d.funcs[s.dst => int64].first_step; }
+        if (s.kind == StepKind.Branch) { s.b = d.block_step[s.b => int64]; s.c = d.block_step[s.c => int64]; }
+        d.p.steps[k] = s;
+        k = k +% 1i64;
+    }
+    pass move(d.p);
+};
+
+// --- Running ---------------------------------------------------------------
+
+func:load = int32(GuiProgram->:p, int32:at) never fails {
+    pass p.words[at => int64];
+};
+
+func:run_dot = int32(GuiProgram->:p, Step:s) never fails {
+    int32[8]:x = [0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32];
+    int64:n = s.n => int64;
+    int64:k = 0i64;
+    while ((k < n) && (k < 4i64)) decreases (4i64 - k) {
+        x[k] = raw load(p, p.places[(s.a => int64) +% k]);
+        x[4i64 +% k] = raw load(p, p.places[(s.a => int64) +% n +% k]);
+        k = k +% 1i64;
+    }
+    if (n == 2i64) { pass raw q16_dot2(x[0i64], x[1i64], x[4i64], x[5i64]); }
+    if (n == 3i64) { pass raw q16_dot3(x[0i64], x[1i64], x[2i64], x[4i64], x[5i64], x[6i64]); }
+    pass raw q16_dot4(x[0i64], x[1i64], x[2i64], x[3i64], x[4i64], x[5i64], x[6i64], x[7i64]);
+};
+
+func:run_length = NIL(GuiProgram->:p, Step:s) never fails {
+    int32[4]:x = [0i32, 0i32, 0i32, 0i32];
+    int64:n = s.n => int64;
+    int64:k = 0i64;
+    while ((k < n) && (k < 4i64)) decreases (4i64 - k) { x[k] = raw load(p, p.places[(s.a => int64) +% k]); k = k +% 1i64; }
+    int64:d = s.dst => int64;
+    if (s.kind == StepKind.Normalize) {
+        Q16Vec4:u = raw q16_normalize4(x[0i64], x[1i64], x[2i64], x[3i64]);
+        x[0i64] = u.x; x[1i64] = u.y; x[2i64] = u.z; x[3i64] = u.w;
+        k = 0i64;
+        while ((k < n) && (k < 4i64)) decreases (4i64 - k) { p.words[d +% k] = x[k]; k = k +% 1i64; }
+        pass NIL;
+    }
+    int32:v = raw q16_abs(x[0i64]);
+    if (n == 2i64) { v = raw q16_length2(x[0i64], x[1i64]); }
+    if (n == 3i64) { v = raw q16_length3(x[0i64], x[1i64], x[2i64]); }
+    if (n == 4i64) { v = raw q16_length4(x[0i64], x[1i64], x[2i64], x[3i64]); }
+    p.words[d] = v;
+    pass NIL;
+};
+
+// Several words at once, or an element: outside of the array there are zeros, and nothing is written.
+func:run_memory = NIL(GuiProgram->:p, Step:s) never fails {
+    int64:d = s.dst => int64;
+    int64:k = 0i64;
+    if (s.kind == StepKind.Clear) {
+        while (k < (s.n => int64)) decreases ((s.n => int64) - k) { p.words[d +% k] = 0i32; k = k +% 1i64; }
+        pass NIL;
+    }
+    if (s.kind == StepKind.Move) {
+        while (k < (s.n => int64)) decreases ((s.n => int64) - k) { int32:v = raw load(p, s.a +% (k =>! int32)); p.words[d +% k] = v; k = k +% 1i64; }
+        pass NIL;
+    }
+    if (s.kind == StepKind.Write) {
+        int64:at = ((raw load(p, s.a)) => int64) +% (s.c => int64);
+        int32:v = raw load(p, s.b);
+        if ((at >= 0i64) && (at < (s.n => int64))) { p.words[d +% at] = v; }
+        pass NIL;
+    }
+    int64:index = (raw load(p, s.b)) => int64;
+    bool:inside = (index >= 0i64) && (index < (s.n => int64));
+    while (k < (s.c => int64)) decreases ((s.c => int64) - k) {
+        int32:v = 0i32;
+        if (inside) {
+            int64:from = (s.a => int64) +% (index *% (s.c => int64)) +% k;
+            v = raw load(p, is (s.kind == StepKind.ReadPlaces) : p.places[from] : (from =>! int32));
+        }
+        p.words[d +% k] = v;
+        k = k +% 1i64;
+    }
+    pass NIL;
+};
+
+// False if the pixel takes too long.
+func:run_pixel = bool(GuiProgram->:p) never fails {
+    int64:pc = p.start => int64;
+    int64:left = PIXEL_STEPS;
+    while (left > 0i64) decreases left {
+        left = left -% 1i64;
+        Step:s = p.steps[pc];
+        pc = pc +% 1i64;
+        int64:d = s.dst => int64;
+        pick (s.kind) {
+            (StepKind.IntOp)   { EvalWord:v = raw int_binary(s.bop, s.from == ScalarKind.U32, raw load(p, s.a), raw load(p, s.b)); p.words[d] = v.v; },
+            (StepKind.Q16Op)   { EvalWord:v = raw q16_binary(s.bop, raw load(p, s.a), raw load(p, s.b)); p.words[d] = v.v; },
+            (StepKind.Negate)  { int32:v = raw q16_neg(raw load(p, s.a)); p.words[d] = v; },
+            (StepKind.Convert) { EvalWord:v = raw cast_word(EvalMode.Cpu, s.from, s.to, raw load(p, s.a)); p.words[d] = v.v; },
+            (StepKind.IntCall) { EvalWord:v = raw int_builtin(s.bf, s.from == ScalarKind.U32, raw load(p, s.a), raw load(p, s.b), raw load(p, s.c)); p.words[d] = v.v; },
+            (StepKind.Q16Call) { EvalWord:v = raw q16_builtin(s.bf, raw load(p, s.a), raw load(p, s.b), raw load(p, s.c)); p.words[d] = v.v; },
+            (StepKind.Choose)  { int32:v = raw load(p, is ((raw load(p, s.a)) != 0i32) : s.b : s.c); p.words[d] = v; },
+            (StepKind.Dot)     { int32:v = raw run_dot(p, s); p.words[d] = v; },
+            (StepKind.Go)        { pc = d; },
+            (StepKind.Branch)    { pc = is ((raw load(p, s.a)) != 0i32) : (s.b => int64) : (s.c => int64); },
+            (StepKind.GoIfEqual) { if ((raw load(p, s.a)) == s.b) { pc = d; } },
+            (StepKind.Call)      { p.words[s.a => int64] = pc =>! int32; pc = d; },
+            (StepKind.Back)      { pc = (raw load(p, s.a)) => int64; },
+            (StepKind.Done)      { pass true; },
+            (StepKind.Length)    { drop run_length(p, s); },
+            (StepKind.Normalize) { drop run_length(p, s); },
+            (*)                  { drop run_memory(p, s); }
+        }
+    }
+    pass false;
+};
+
+// Writes pixels `x0 .. x0 + w` by `y0 .. y0 + h` of a `rect_w` by `rect_h` target as `Bgra8Premul`, rows `stride_bytes`
+// apart. Fails with `EShdKernelSpan` when they do not lie in the target or in `dst`, and with `EShdLayout` when `params`
+// is not the parameter block of the shader. `p` is changed, but no tile depends on those before it. (`EShdLoopBound` is for
+// loops without a bound, which no shader has that went through the compiler.)
+pub func:run_gui_program = NIL(
+    GuiProgram->:p, uint8[]:dst, int64:stride_bytes, int32:x0, int32:y0, int32:w, int32:h, int32:rect_w, int32:rect_h, int32:time_q16,
+    fixed int32[]:params
+) {
+    if (!(raw q16_tile_ok(dst.len, stride_bytes, x0, y0, w, h, rect_w, rect_h))) { fail EShdKernelSpan; }
+    if (params.len != p.param_words) { fail EShdLayout; }
+    int64:in_at = p.inputs => int64;
+    p.words[in_at +% 2i64] = raw q16_from_i32_clamped(rect_w);
+    p.words[in_at +% 3i64] = raw q16_from_i32_clamped(rect_h);
+    p.words[in_at +% 4i64] = time_q16;
+    int64:k = 0i64;
+    while (k < params.len) decreases (params.len - k) { p.words[in_at +% 5i64 +% k] = params[k]; k = k +% 1i64; }
+    int32:row = 0i32;
+    while (row < h) decreases (h -% row) {
+        p.words[in_at +% 1i64] = raw q16_pixel_centre(y0 +% row, rect_h);
+        int32:col = 0i32;
+        while (col < w) decreases (w -% col) {
+            p.words[in_at] = raw q16_pixel_centre(x0 +% col, rect_w);
+            if (!(raw run_pixel(p))) { fail EShdLoopBound; }
+            int64:at = ((row => int64) *% stride_bytes) +% ((col => int64) *% 4i64);
+            dst[at]            = (raw q16_to_unorm8(raw load(p, p.answer +% 2i32))) =>! uint8;
+            dst[at +% 1i64]    = (raw q16_to_unorm8(raw load(p, p.answer +% 1i32))) =>! uint8;
+            dst[at +% 2i64]    = (raw q16_to_unorm8(raw load(p, p.answer))) =>! uint8;
+            dst[at +% 3i64]    = (raw q16_to_unorm8(raw load(p, p.answer +% 3i32))) =>! uint8;
+            col = col +% 1i32;
+        }
+        row = row +% 1i32;
+    }
+    pass NIL;
+};
+
+pub func:interp_gui_fragment_tile_q16 = NIL(
+    NpkShaderIR->:ir, int64:entry, uint8[]:dst, int64:stride_bytes, int32:x0, int32:y0, int32:w, int32:h, int32:rect_w, int32:rect_h,
+    int32:time_q16, fixed int32[]:params
+) {
+    GuiProgram:p = relay prepare_gui_program(ir, entry);
+    relay run_gui_program(@p, dst, stride_bytes, x0, y0, w, h, rect_w, rect_h, time_q16, params);
+    pass NIL;
+};
+
+// --- Parameters ------------------------------------------------------------
+
+// Members still to convert, with the bounds their numbers are clamped to: `Q16.16` for an `f32`, else integers.
+#[derive(Copy)]
+struct:Pending = { ShaderTypeId:ty; bool:has_range; int64:lo; int64:hi; };
+
+func:pending_member = Pending(NpkShaderIR->:ir, StructFieldMeta:m) never fails {
+    if (!m.has_range) { pass Pending{ ty: m.ty, has_range: false, lo: 0i64, hi: 0i64 }; }
+    ShaderType:t = ir.types.types[m.ty.id => int64];
+    int64:left = 16i64;
+    while ((t.kind == ShaderTypeKind.FixedArray) && (left > 0i64)) decreases left { left = left -% 1i64; t = ir.types.types[t.elem_type.id => int64]; }
+    if (t.scalar == ScalarKind.F32) {
+        pass Pending{
+            ty: m.ty, has_range: true, lo: (raw q16_from_f32_bits_clamped(m.range_lo_bits =>! int32)) => int64,
+            hi: (raw q16_from_f32_bits_clamped(m.range_hi_bits =>! int32)) => int64
+        };
+    }
+    pass Pending{ ty: m.ty, has_range: true, lo: raw int_from_f32_bits(m.range_lo_bits, true), hi: raw int_from_f32_bits(m.range_hi_bits, false) };
+};
+
+func:converted = int32(uint32:host, ScalarKind:sk, Pending:m) never fails {
+    int32:v = host =>! int32;
+    if (sk == ScalarKind.F32) {
+        if ((host & 2147483647u32) > 2139095040u32) { pass 0i32; }       // NaN, whatever the range
+        v = raw q16_from_f32_bits_clamped(v);
+    }
+    if (!m.has_range) { pass v; }
+    int64:x = is (sk == ScalarKind.U32) : (host => int64) : (v => int64);
+    x = is (x < m.lo) : m.lo : x;
+    x = is (x > m.hi) : m.hi : x;
+    pass ((x & 4294967295i64) =>! uint32) =>! int32;
+};
+
+// The parameter block from the members as the shader declares them, one word each without padding, which is the memory of
+// the host struct under the `scalar` layout: `f32` becomes `Q16.16`, integers stay, and each is clamped to its `@range`.
+// This is what the generated `<name>_params_to_q16` does. Fails with `EShdLayout` if the number of words is not that of
+// the block.
+pub func:gui_params_from_host_words = List<int32>(NpkShaderIR->:ir, int64:entry, fixed uint32[]:host) {
+    if ((entry < 0i64) || (entry >= ir.entries.count)) { fail EShdUnsupported; }
+    IrFunc:f = ir.funcs[ir.entries[entry].func_id.id => int64];
+    List<int32>:out = raw list_init::<int32>(host.len +% 1i64);
+    List<Pending>:todo = raw list_init::<Pending>(16i64);
+    if (f.param_count > 3i32) {
+        drop list_push(@todo, Pending{ ty: ir.params[(f.param_start => int64) +% 3i64].ty, has_range: false, lo: 0i64, hi: 0i64 });
+    }
+    int64:left = 65536i64;                                               // a block has 1,024 bytes at most
+    while ((todo.count > 0i64) && (left > 0i64)) decreases left {
+        left = left -% 1i64;
+        Pending:m = raw list_pop(@todo);
+        ShaderType:t = ir.types.types[m.ty.id => int64];
+        int64:k = 0i64;
+        if (t.kind == ShaderTypeKind.Struct) {
+            StructTypeMeta:sm = ir.types.structs[t.struct_idx => int64];
+            k = sm.field_count => int64;
+            while (k > 0i64) decreases k { k = k -% 1i64; drop list_push(@todo, raw pending_member(ir, ir.types.fields[(sm.field_start => int64) +% k])); }
+            continue;
+        }
+        if (t.kind == ShaderTypeKind.FixedArray) {
+            k = t.arr_len => int64;
+            m.ty = t.elem_type;
+            while (k > 0i64) decreases k { k = k -% 1i64; drop list_push(@todo, m); }
+            continue;
+        }
+        k = is (t.kind == ShaderTypeKind.Scalar) : 1i64 : (t.lanes => int64);
+        if (t.kind == ShaderTypeKind.Matrix) { k = k *% (t.cols => int64); }
+        while (k > 0i64) decreases k {
+            k = k -% 1i64;
+            if (out.count >= host.len) { fail EShdLayout; }
+            int32:v = raw converted(host[out.count], t.scalar, m);
+            drop list_push(@out, v);
+        }
+    }
+    if (out.count != host.len) { fail EShdLayout; }
+    pass out;
+};

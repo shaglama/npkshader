@@ -28,8 +28,9 @@ pub struct:EvalWords = {
     int32[16]:w;
 };
 
+// One of them.
 #[derive(Copy)]
-struct:EvalWord = { bool:ok; int32:v; };
+pub struct:EvalWord = { bool:ok; int32:v; };
 
 pub func:eval_nothing = EvalWords() pure never fails {
     int32[16]:none = [0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32];
@@ -69,7 +70,7 @@ func:spread_word = int32(EvalWords:v, int64:count, int64:k) pure never fails {
     pass raw at_word(v, is (count == 1i64) : 0i64 : k);
 };
 
-func:int_binary = EvalWord(BinaryOp:bop, bool:u, int32:a, int32:b) pure never fails {
+pub func:int_binary = EvalWord(BinaryOp:bop, bool:u, int32:a, int32:b) pure never fails {
     bool:less = is (u) : ((raw u32_less(a, b)) != 0i32) : (a < b);
     bool:more = is (u) : ((raw u32_less(b, a)) != 0i32) : (a > b);
     pick (bop) {
@@ -94,7 +95,7 @@ func:int_binary = EvalWord(BinaryOp:bop, bool:u, int32:a, int32:b) pure never fa
     }
 };
 
-func:q16_binary = EvalWord(BinaryOp:bop, int32:a, int32:b) pure never fails {
+pub func:q16_binary = EvalWord(BinaryOp:bop, int32:a, int32:b) pure never fails {
     pick (bop) {
         (BinaryOp.Add) { pass raw word(raw q16_add(a, b)); },
         (BinaryOp.Sub) { pass raw word(raw q16_sub(a, b)); },
@@ -201,7 +202,7 @@ pub func:eval_unary = EvalWords(EvalMode:mode, UnaryOp:uop, ShaderType:dt, EvalW
     pass out;
 };
 
-func:cast_word = EvalWord(EvalMode:mode, ScalarKind:from, ScalarKind:to, int32:x) pure never fails {
+pub func:cast_word = EvalWord(EvalMode:mode, ScalarKind:from, ScalarKind:to, int32:x) pure never fails {
     bool:cpu = (mode == EvalMode.Cpu);
     if (from == to) { pass raw word(x); }
     if (from == ScalarKind.Bool) {
@@ -271,7 +272,7 @@ pub func:eval_select = EvalWords(ShaderType:ct, ShaderType:dt, EvalWords:c, Eval
     pass out;
 };
 
-func:int_builtin = EvalWord(BuiltinFunc:bf, bool:u, int32:a, int32:b, int32:c) pure never fails {
+pub func:int_builtin = EvalWord(BuiltinFunc:bf, bool:u, int32:a, int32:b, int32:c) pure never fails {
     bool:less = is (u) : ((raw u32_less(a, b)) != 0i32) : (a < b);
     pick (bf) {
         (BuiltinFunc.Abs)   { pass raw word(is (u) : a : (raw i32_abs(a))); },
@@ -287,7 +288,7 @@ func:int_builtin = EvalWord(BuiltinFunc:bf, bool:u, int32:a, int32:b, int32:c) p
     }
 };
 
-func:q16_builtin = EvalWord(BuiltinFunc:bf, int32:a, int32:b, int32:c) pure never fails {
+pub func:q16_builtin = EvalWord(BuiltinFunc:bf, int32:a, int32:b, int32:c) pure never fails {
     pick (bf) {
         (BuiltinFunc.Abs)         { pass raw word(raw q16_abs(a)); },
         (BuiltinFunc.Min)         { pass raw word(raw q16_min(a, b)); },

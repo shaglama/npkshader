@@ -1,0 +1,252 @@
+// WP-SHD-34 (AT-SHD-26, and at Tier 0 AT-SHD-09, AT-SHD-10): the interpreter of @gui_fragment IR.
+//
+//   test_interp_kernel_bitexact                  what indices, divisors, shifts and conversions out of range give, and
+//        which arguments are refused
+//   test_interp_kernel_bitexact draw FILE.npksl (ENTRY WIDTH HEIGHT TIME_Q16 PARAMS OUT)...
+//        draws entry points of a shader; PARAMS holds the memory of the host struct, OUT gets the `Bgra8Premul` pixels.
+//        Each image is also drawn in tiles, which must give the same.
+//
+// tests/wp34_interp/wp34_interp.py compares the images with those of the compiled kernels. Exit code 0, or the number of
+// the check that failed.
+mod:test_interp_kernel_bitexact;
+
+use "../src/api_cli/compiler_driver.npk".*;
+use "../src/backends/interp_q16.npk".*;
+use "../src/rt/q16_rt.npk".{q16_from_f32_bits_clamped};
+
+func:text_of = string(cstring:s) never fails {
+    pass string_concat(string_from_bytes(s.ptr, s.len), "");
+};
+
+func:number = int64(cstring:s) never fails {
+    int64:v = 0i64;
+    int64:i = 0i64;
+    while (i < s.len) decreases (s.len - i) {
+        uint8:c = s.ptr[i] =>! uint8;
+        if ((c >= 48u8) && (c <= 57u8)) { v = v *% 10i64 +% ((c => int64) -% 48i64); }
+        i = i +% 1i64;
+    }
+    pass v;
+};
+
+func:kernel_of = CompiledShaderBundle(string:src) {
+    CompileOptions:o = raw default_compile_options("m");
+    o.targets = 12u32;                              // the CPU kernel and its host module
+    ShaderSourceSet:set = raw source_set_new();
+    discard(relay source_set_add(@set, "m", src, o.limits));
+    CompiledShaderBundle:b = raw compile_npksl_to_bundle(@set, "m", @o);
+    if (!b.ok) { fail EShdType; }
+    pass move(b);
+};
+
+// --- Values ----------------------------------------------------------------
+
+// One pixel of entry point 0 with these parameters, as `r g b a`.
+func:pixel = uint32(CompiledShaderBundle->:b, fixed int32[]:params) {
+    uint8[4]:px = [0u8, 0u8, 0u8, 0u8];
+    relay interp_gui_fragment_tile_q16(@b.kernel.ir, 0i64, px[0i64...4i64], 4i64, 0i32, 0i32, 1i32, 1i32, 1i32, 1i32, 0i32, params);
+    pass ((px[2i64] => uint32) << 24u32) | ((px[1i64] => uint32) << 16u32) | ((px[0i64] => uint32) << 8u32) | (px[3i64] => uint32);
+};
+
+func:rgba = uint32(uint32:r, uint32:g, uint32:b, uint32:a) pure never fails {
+    pass (r << 24u32) | (g << 16u32) | (b << 8u32) | a;
+};
+
+// An index from outside goes to the nearest element, for reading and for writing, and touches no other.
+func:test_indices = int32() {
+    string:src = "struct P { i: i32, page: i32, };\n@gui_fragment fn g(uv: vec2<f32>, r: vec2<f32>, t: f32, p: P) -> vec4<f32> {\n  var a = array<i32, 4>(10, 20, 30, 40);\n  var v = vec4<f32>(50.0, 60.0, 70.0, 80.0);\n  let from_let = array<i32, 4>(90, 100, 110, 120);\n  var m = mat2x2<f32>(vec2<f32>(1.0, 2.0), vec2<f32>(3.0, 4.0));\n  if p.page == 0 { return vec4<f32>(f32(a[p.i]), v[p.i], f32(from_let[p.i]), m[p.i].y) / 255.0; }\n  if p.page == 1 { a[p.i] = 200; return vec4<f32>(f32(a[0]), f32(a[1]), f32(a[2]), f32(a[3])) / 255.0; }\n  if p.page == 2 { v[p.i] = 200.0; return v / 255.0; }\n  m[p.i][p.i] = 200.0;\n  return vec4<f32>(m[0], m[1]) / 255.0;\n}\n";
+    CompiledShaderBundle:b = relay kernel_of(src);
+    fixed int32[6]:AT = [-5i32, 0i32, 2i32, 3i32, 99999i32, -2147483647i32];
+    int64:k = 0i64;
+    while (k < 6i64) decreases (6i64 - k) {
+        int32:i = AT[k];
+        uint32:e = is (i < 0i32) : 0u32 : (is (i > 3i32) : 3u32 : (i =>! uint32));
+        uint32:c = is (e > 1u32) : 1u32 : e;
+        int32[2]:p = [i, 0i32];
+        if ((relay pixel(@b, p[0i64...2i64])) != (raw rgba(10u32 +% e *% 10u32, 50u32 +% e *% 10u32, 90u32 +% e *% 10u32, 2u32 +% c *% 2u32))) { pass 10i32 +% (k =>! int32); }
+        p[1i64] = 1i32;
+        if ((relay pixel(@b, p[0i64...2i64])) != (raw rgba(is (e == 0u32) : 200u32 : 10u32, is (e == 1u32) : 200u32 : 20u32, is (e == 2u32) : 200u32 : 30u32, is (e == 3u32) : 200u32 : 40u32))) { pass 20i32 +% (k =>! int32); }
+        p[1i64] = 2i32;
+        if ((relay pixel(@b, p[0i64...2i64])) != (raw rgba(is (e == 0u32) : 200u32 : 50u32, is (e == 1u32) : 200u32 : 60u32, is (e == 2u32) : 200u32 : 70u32, is (e == 3u32) : 200u32 : 80u32))) { pass 30i32 +% (k =>! int32); }
+        p[1i64] = 3i32;
+        if ((relay pixel(@b, p[0i64...2i64])) != (raw rgba(is (c == 0u32) : 200u32 : 1u32, 2u32, 3u32, is (c == 1u32) : 200u32 : 4u32))) { pass 40i32 +% (k =>! int32); }
+        k = k +% 1i64;
+    }
+    pass 0i32;
+};
+
+#[derive(Copy)]
+struct:Sum = { int32:a; int32:d; int32:s; int32:f; int32:quotient; int32:rest; int32:shifted; int32:whole; int32:unsigned; };
+
+// Section 2.2: no divisor, shift or conversion is undefined. `f` is in `Q16.16`, as the host hands it over; what is outside
+// the range of that is the largest or smallest number, and the largest or smallest integer when converted.
+func:test_arithmetic = int32() {
+    string:src = "struct P { a: i32, d: i32, s: u32, f: f32, quotient: i32, rest: i32, shifted: i32, whole: i32, unsigned: u32, };\n@gui_fragment fn g(uv: vec2<f32>, r: vec2<f32>, t: f32, p: P) -> vec4<f32> {\n  let to_u = u32(p.f) == p.unsigned && u32(p.a) / u32(p.d) == u32(p.a) / u32(p.d);\n  return vec4<f32>(f32(p.a / p.d == p.quotient), f32(p.a % p.d == p.rest), f32((p.a << p.s) == p.shifted), f32(i32(p.f) == p.whole && to_u));\n}\n";
+    CompiledShaderBundle:b = relay kernel_of(src);
+    fixed int32:LOWEST = -2147483647i32 -% 1i32;
+    int32:big = raw q16_from_f32_bits_clamped(1328730206i32);        // 3.0e9
+    int32:low = raw q16_from_f32_bits_clamped(-818753442i32);        // -3.0e9
+    int32:nan = raw q16_from_f32_bits_clamped(2143289344i32);
+    fixed Sum[7]:SUMS = [
+        Sum{ a: 42i32, d: 0i32, s: 0i32, f: 65536i32, quotient: 42i32, rest: 0i32, shifted: 42i32, whole: 1i32, unsigned: 1i32 },
+        Sum{ a: LOWEST, d: -1i32, s: 64i32, f: -65536i32, quotient: LOWEST, rest: 0i32, shifted: LOWEST, whole: -1i32, unsigned: 0i32 },
+        Sum{ a: -7i32, d: 2i32, s: 33i32, f: -163840i32, quotient: -3i32, rest: -1i32, shifted: -14i32, whole: -2i32, unsigned: 0i32 },
+        Sum{ a: 7i32, d: -2i32, s: 31i32, f: 163839i32, quotient: -3i32, rest: 1i32, shifted: LOWEST, whole: 2i32, unsigned: 2i32 },
+        Sum{ a: LOWEST, d: 0i32, s: 32i32, f: big, quotient: LOWEST, rest: 0i32, shifted: LOWEST, whole: 2147483647i32, unsigned: -1i32 },
+        Sum{ a: 1i32, d: 1i32, s: 1i32, f: low, quotient: 1i32, rest: 0i32, shifted: 2i32, whole: LOWEST, unsigned: 0i32 },
+        Sum{ a: 0i32, d: 0i32, s: 95i32, f: nan, quotient: 0i32, rest: 0i32, shifted: 0i32, whole: 0i32, unsigned: 0i32 }
+    ];
+    int64:k = 0i64;
+    while (k < 7i64) decreases (7i64 - k) {
+        Sum:x = SUMS[k];
+        int32[9]:p = [x.a, x.d, x.s, x.f, x.quotient, x.rest, x.shifted, x.whole, x.unsigned];
+        if ((relay pixel(@b, p[0i64...9i64])) != (raw rgba(255u32, 255u32, 255u32, 255u32))) { pass 50i32 +% (k =>! int32); }
+        k = k +% 1i64;
+    }
+    pass 0i32;
+};
+
+func:test_arguments = int32() {
+    CompiledShaderBundle:b = relay kernel_of("struct P { k: f32, };\n@gui_fragment fn g(uv: vec2<f32>, r: vec2<f32>, t: f32, p: P) -> vec4<f32> { return vec4<f32>(uv, p.k, 1.0); }\n@compute @workgroup_size(1) fn cs() { }\n");
+    List<uint8>:px = raw list_init::<uint8>(64i64);
+    while (px.count < 64i64) decreases (64i64 - px.count) { drop list_push(@px, 7u8); }
+    int32[2]:p = [65536i32, 0i32];
+    Result<GuiProgram>:no_entry = prepare_gui_program(@b.kernel.ir, 2i64);
+    if (!no_entry.is_error) { pass 60i32; }
+    Result<GuiProgram>:below = prepare_gui_program(@b.kernel.ir, -1i64);
+    if (!below.is_error) { pass 61i32; }
+    Result<GuiProgram>:compute = prepare_gui_program(@b.kernel.ir, 1i64);
+    if (!compute.is_error) { pass 62i32; }
+    GuiProgram:g = relay prepare_gui_program(@b.kernel.ir, 0i64);
+    Result<NIL>:long = run_gui_program(@g, px[0i64...64i64], 16i64, 0i32, 0i32, 4i32, 4i32, 4i32, 4i32, 0i32, p[0i64...2i64]);
+    if (!long.is_error) { pass 63i32; }
+    Result<NIL>:none = run_gui_program(@g, px[0i64...64i64], 16i64, 0i32, 0i32, 4i32, 4i32, 4i32, 4i32, 0i32, p[0i64...0i64]);
+    if (!none.is_error) { pass 64i32; }
+    Result<NIL>:short = run_gui_program(@g, px[0i64...63i64], 16i64, 0i32, 0i32, 4i32, 4i32, 4i32, 4i32, 0i32, p[0i64...1i64]);
+    if (!short.is_error) { pass 65i32; }
+    Result<NIL>:outside = run_gui_program(@g, px[0i64...64i64], 16i64, 1i32, 0i32, 4i32, 4i32, 4i32, 4i32, 0i32, p[0i64...1i64]);
+    if (!outside.is_error) { pass 66i32; }
+    int64:k = 0i64;
+    while (k < 64i64) decreases (64i64 - k) { if (px[k] != 7u8) { pass 67i32; } k = k +% 1i64; }
+    // An empty tile is fine and writes nothing; a whole one writes every pixel.
+    relay run_gui_program(@g, px[0i64...64i64], 16i64, 4i32, 4i32, 0i32, 0i32, 4i32, 4i32, 0i32, p[0i64...1i64]);
+    if (px[0i64] != 7u8) { pass 68i32; }
+    relay run_gui_program(@g, px[0i64...64i64], 16i64, 0i32, 0i32, 4i32, 4i32, 4i32, 4i32, 0i32, p[0i64...1i64]);
+    if ((px[0i64] != 255u8) || (px[1i64] != 32u8) || (px[2i64] != 32u8) || (px[3i64] != 255u8) || (px[62i64] != 223u8)) { pass 69i32; }
+    pass 0i32;
+};
+
+// --- Images ----------------------------------------------------------------
+
+func:words_of_file = List<uint32>(string:data) never fails {
+    fixed uint8[]:b = string_bytes(data);
+    List<uint32>:w = raw list_init::<uint32>(16i64);
+    int64:i = 0i64;
+    while ((i +% 4i64) <= b.len) decreases (b.len - i) {
+        drop list_push(@w, (b[i] => uint32) | ((b[i +% 1i64] => uint32) << 8u32) | ((b[i +% 2i64] => uint32) << 16u32) | ((b[i +% 3i64] => uint32) << 24u32));
+        i = i +% 4i64;
+    }
+    pass w;
+};
+
+func:zeros = List<uint8>(int64:n) never fails {
+    List<uint8>:b = raw list_init::<uint8>(n +% 1i64);
+    while (b.count < n) decreases (n - b.count) { drop list_push(@b, 0u8); }
+    pass b;
+};
+
+func:draw = int32(cstring[]:argv) {
+    CompiledShaderBundle:b = relay kernel_of(relay read_file(argv[2i64]));
+    int64:i = 3i64;
+    while ((i +% 5i64) < argv.len) decreases (argv.len - i) {
+        string:name = raw text_of(argv[i]);
+        int64:entry = 0i64;
+        while (entry < b.entries.count) decreases (b.entries.count - entry) { if (string_equals(b.entries[entry].name, name)) { break; } entry = entry +% 1i64; }
+        int32:w = (raw number(argv[i +% 1i64])) =>! int32;
+        int32:h = (raw number(argv[i +% 2i64])) =>! int32;
+        int32:t = (raw number(argv[i +% 3i64])) =>! int32;
+        GuiProgram:g = relay prepare_gui_program(@b.kernel.ir, entry);
+        List<uint32>:host = raw words_of_file(relay read_file(argv[i +% 4i64]));
+        if (g.param_words == 0i64) { drop list_truncate(@host, 0i64); }
+        List<uint32>:padded = move(host);
+        drop list_push(@padded, 0u32);              // a slice needs something to point to
+        List<int32>:params = relay gui_params_from_host_words(@b.kernel.ir, entry, padded[0i64...(padded.count -% 1i64)]);
+        drop list_push(@params, 0i32);
+
+        int64:stride = (w => int64) *% 4i64;
+        List<uint8>:whole = raw zeros(stride *% (h => int64));
+        relay run_gui_program(@g, whole[0i64...whole.count], stride, 0i32, 0i32, w, h, w, h, t, params[0i64...(params.count -% 1i64)]);
+        // The same in tiles of 13 by 7.
+        List<uint8>:tiled = raw zeros(whole.count);
+        int32:y = 0i32;
+        while (y < h) decreases (h - y) {
+            int32:th = is ((h - y) < 7i32) : (h - y) : 7i32;
+            int32:x = 0i32;
+            while (x < w) decreases (w - x) {
+                int32:tw = is ((w - x) < 13i32) : (w - x) : 13i32;
+                int64:from = ((y => int64) *% stride) +% ((x => int64) *% 4i64);
+                relay run_gui_program(@g, tiled[from...tiled.count], stride, x, y, tw, th, w, h, t, params[0i64...(params.count -% 1i64)]);
+                x = x + tw;
+            }
+            y = y + th;
+        }
+        int64:k = 0i64;
+        while (k < whole.count) decreases (whole.count - k) { if (whole[k] != tiled[k]) { pass 80i32; } k = k +% 1i64; }
+        fixed uint8[]:v = whole[0i64...whole.count];
+        relay write_file(argv[i +% 5i64], string_from_bytes(v.ptr, v.len));
+        i = i +% 6i64;
+    }
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len > 2i64) {
+        int32:d = draw(argv) ?! EShdIrInvalid;
+        exit d;
+    }
+    int32:a = test_indices() ?! EShdIrInvalid;
+    if (a != 0i32) { exit a; }
+    int32:b = test_arithmetic() ?! EShdIrInvalid;
+    if (b != 0i32) { exit b; }
+    int32:c = test_arguments() ?! EShdIrInvalid;
+    exit c;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (EShdType)           { exit 220i32; },
+        (EShdLimit)          { exit 221i32; },
+        (EShdLayout)         { exit 222i32; },
+        (EShdIrInvalid)      { exit 223i32; },
+        (EShdRecursion)      { exit 224i32; },
+        (EShdPurity)         { exit 225i32; },
+        (EShdLoopBound)      { exit 226i32; },
+        (EShdUniformity)     { exit 227i32; },
+        (EShdImport)         { exit 228i32; },
+        (EShdLex)            { exit 229i32; },
+        (EShdParse)          { exit 230i32; },
+        (EShdUnsupported)    { exit 231i32; },
+        (EShdTargetDeferred) { exit 232i32; },
+        (EShdModuleTooLarge) { exit 233i32; },
+        (EShdBundleCorrupt)  { exit 235i32; },
+        (EShdCpuRange)       { exit 234i32; },
+        (CastRange)          { exit 90i32; },
+        (EShdKernelSpan)     { exit 236i32; },
+        (*)                  { exit 99i32; }
+    }
+    exit 9i32;
+};
