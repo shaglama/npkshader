@@ -1,1 +1,8 @@
-{}
+{
+  "wp07_typechecker": {
+    "domains": [
+      "interval"
+    ],
+    "unproven": {}
+  }
+}

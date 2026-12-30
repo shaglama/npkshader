@@ -1,0 +1,375 @@
+// WP-SHD-07 (PORT-SHD-04, AT-SHD-06): Strict zero-implicit-conversion NpkSL/WGSL
+// typechecker, closed Section 2.1 built-in signature table, iterative call-graph cycle
+// & depth-16 validator, transitive @gui_fragment purity gate, multi-module lowering,
+// and FULL END-TO-END pipeline verification across all 35 corpus shaders
+// (WP-SHD-04/05 -> WP-SHD-07 -> WP-SHD-08 -> WP-SHD-09 -> verify_ir_module -> WP-SHD-10).
+mod:wp07_typechecker;
+
+use "../../src/sema_safety/typechecker.npk".*;
+use "../../src/sema_safety/uniformity_loops.npk".*;
+use "../../src/sema_safety/bounds_arith_sanitize.npk".*;
+use "../../src/sema_safety/layout_solver.npk".*;
+
+// --- Helpers ---------------------------------------------------------------
+
+func:has_diag_code = bool(DiagList->:dl, DiagCode:want) never fails {
+    int64:n = dl.items.count;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        if (dl.items[i].code == want) { pass true; }
+        i = i +% 1i64;
+    }
+    pass false;
+};
+
+// Parses + typechecks a single source string, returning 0 on success or an error tag:
+//   1 = EShdType, 2 = EShdPurity, 3 = EShdRecursion, 4 = EShdLimit, 5 = EShdLayout, 6 = other
+func:compile_src_status = int32(string:src, ShaderLimits:lim, DiagList->:dl) never fails {
+    Result<AstModule>:pm = parse_npksl_module(src, 0i32, lim, dl);
+    if (pm.is_error) { pass 6i32; }
+    AstModule:m = move(pm.value);
+    if (m.error_count > 0i32) { pass 6i32; }
+
+    Result<NpkShaderIR>:ri = lower_single_module(@m, lim, dl);
+    if (ri.is_error) {
+        pick (ri.err) {
+            (EShdType)      { pass 1i32; },
+            (EShdPurity)    { pass 2i32; },
+            (EShdRecursion) { pass 3i32; },
+            (EShdLimit)     { pass 4i32; },
+            (EShdLayout)    { pass 5i32; },
+            (*)             { pass 6i32; }
+        }
+    }
+    if (ri.value.funcs.count <= 0i64) { pass 6i32; }
+    pass 0i32;
+};
+
+func:expect_status = bool(string:src, int32:want_rc, DiagCode:want_diag) never fails {
+    ShaderLimits:lim = SHADER_DEFAULT_LIMITS;
+    DiagList:dl = raw diag_list_new(64i64);
+    int32:got = raw compile_src_status(src, lim, @dl);
+    if (got != want_rc) { pass false; }
+    if (want_rc == 0i32) { pass (dl.items.count == 0i64); }
+    pass raw has_diag_code(@dl, want_diag);
+};
+
+// --- 1. Pure Helpers & Closed 67-Built-In Table ----------------------------
+
+func:test_pure_helpers = int32() never fails {
+    SwizzleInfo:s1 = raw parse_swizzle_mask("x", 2i32);
+    if ((!s1.valid) || (s1.out_lanes != 1i32) || (s1.packed_mask != 0u32)) { pass 10i32; }
+    SwizzleInfo:s2 = raw parse_swizzle_mask("wzyx", 4i32);
+    if ((!s2.valid) || (s2.out_lanes != 4i32) || (s2.packed_mask != 27u32)) { pass 11i32; }
+    SwizzleInfo:s3 = raw parse_swizzle_mask("rgba", 4i32);
+    if ((!s3.valid) || (s3.out_lanes != 4i32) || (s3.packed_mask != 228u32)) { pass 12i32; }
+    if ((raw parse_swizzle_mask("", 4i32)).valid)      { pass 13i32; }
+    if ((raw parse_swizzle_mask("xyzwx", 4i32)).valid) { pass 14i32; }
+    if ((raw parse_swizzle_mask("xr", 4i32)).valid)    { pass 15i32; }
+    if ((raw parse_swizzle_mask("z", 2i32)).valid)     { pass 16i32; }
+    if ((raw parse_swizzle_mask("w", 3i32)).valid)     { pass 17i32; }
+    if ((raw parse_swizzle_mask("q", 4i32)).valid)     { pass 18i32; }
+    if ((raw parse_swizzle_mask("x", 1i32)).valid)     { pass 19i32; }
+
+    if (!(raw check_wg_invocations(64i64, 1i64, 1i64, 256i64)))       { pass 20i32; }
+    if (!(raw check_wg_invocations(16i64, 16i64, 1i64, 256i64)))      { pass 21i32; }
+    if (!(raw check_wg_invocations(8i64, 8i64, 2i64, 128i64)))        { pass 22i32; }
+    if (raw check_wg_invocations(0i64, 1i64, 1i64, 256i64))           { pass 23i32; }
+    if (raw check_wg_invocations(-1i64, 1i64, 1i64, 256i64))          { pass 24i32; }
+    if (raw check_wg_invocations(16i64, 16i64, 2i64, 256i64))         { pass 25i32; }
+    if (raw check_wg_invocations(16i64, 16i64, 1i64, 128i64))         { pass 26i32; }
+    if (raw check_wg_invocations(100000i64, 100000i64, 1i64, 256i64)) { pass 27i32; }
+
+    fixed string[67]:ALL_BUILTINS = [
+        "abs", "min", "max", "clamp", "saturate", "sign", "floor", "ceil", "round", "trunc", "fract",
+        "mix", "step", "smoothstep", "select", "all", "any",
+        "sqrt", "inverseSqrt", "pow", "exp", "exp2", "log", "log2",
+        "sin", "cos", "tan", "atan", "atan2", "asin", "acos",
+        "length", "distance", "dot", "cross", "normalize", "reflect", "determinant", "transpose",
+        "dpdx", "dpdy", "fwidth", "dpdxCoarse", "dpdyCoarse", "fwidthCoarse", "dpdxFine", "dpdyFine", "fwidthFine",
+        "textureSample", "textureSampleLevel", "textureLoad", "textureDimensions", "textureNumLevels", "textureStore",
+        "arrayLength",
+        "atomicLoad", "atomicStore", "atomicAdd", "atomicSub", "atomicMax", "atomicMin", "atomicAnd", "atomicOr", "atomicXor", "atomicExchange",
+        "workgroupBarrier", "storageBarrier"
+    ];
+    int64:bi = 0i64;
+    while (bi < 67i64) decreases (67i64 - bi) {
+        BuiltinLookup:bl = raw lookup_builtin_func(ALL_BUILTINS[bi]);
+        if (!bl.found) { pass 30i32; }
+        bi = bi +% 1i64;
+    }
+
+    if ((raw lookup_builtin_func("subgroupAdd")).found)               { pass 36i32; }
+    if ((raw lookup_builtin_func("textureSampleBias")).found)         { pass 37i32; }
+    if ((raw lookup_builtin_func("atomicCompareExchangeWeak")).found) { pass 38i32; }
+    if ((raw lookup_builtin_func("fma")).found)                       { pass 39i32; }
+    pass 0i32;
+};
+
+// --- 2. Strict Zero-Implicit-Conversion Matrix (`EShdType`) ----------------
+
+func:test_zero_implicit_conversions = int32() never fails {
+    if (!(raw expect_status("@fragment fn f() -> @location(0) vec4<f32> { let x = 1 + 1.0; return vec4<f32>(x); }\n", 1i32, DiagCode.EShdType))) { pass 40i32; }
+    if (!(raw expect_status("@fragment fn f() -> @location(0) vec4<f32> { let x = 1u + 1; return vec4<f32>(f32(x)); }\n", 1i32, DiagCode.EShdType))) { pass 41i32; }
+    if (!(raw expect_status("@fragment fn f() -> @location(0) vec4<f32> { let x = 1.0 + 2; return vec4<f32>(x); }\n", 1i32, DiagCode.EShdType))) { pass 42i32; }
+    if (!(raw expect_status("@fragment fn f() -> @location(0) vec4<f32> { let x = true + 1; return vec4<f32>(f32(x)); }\n", 1i32, DiagCode.EShdType))) { pass 43i32; }
+    if (!(raw expect_status("@fragment fn f() -> @location(0) vec4<f32> { return vec4<f32>(1, 0.0, 0.0, 1.0); }\n", 1i32, DiagCode.EShdType))) { pass 44i32; }
+    if (!(raw expect_status("@fragment fn f() -> @location(0) vec4<f32> { var x: f32 = 1; return vec4<f32>(x); }\n", 1i32, DiagCode.EShdType))) { pass 45i32; }
+    if (!(raw expect_status("@fragment fn f() -> @location(0) vec4<f32> { let y: u32 = 1; return vec4<f32>(f32(y)); }\n", 1i32, DiagCode.EShdType))) { pass 46i32; }
+    if (!(raw expect_status("fn h(a: f32) -> f32 { return a; }\n@fragment fn f() -> @location(0) vec4<f32> { return vec4<f32>(h(1)); }\n", 1i32, DiagCode.EShdType))) { pass 47i32; }
+    if (!(raw expect_status("@fragment fn f() -> @location(0) vec4<f32> { if 1 { return vec4<f32>(1.0); } return vec4<f32>(0.0); }\n", 1i32, DiagCode.EShdType))) { pass 48i32; }
+    if (!(raw expect_status("@fragment fn f() -> @location(0) vec4<f32> { let a = array<f32, 2>(1.0, 2.0); return vec4<f32>(a[0.0]); }\n", 1i32, DiagCode.EShdType))) { pass 49i32; }
+    if (!(raw expect_status("fn h(a: f32) -> f32 { return a; }\nfn h(a: i32) -> i32 { return a; }\n@fragment fn f() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }\n", 1i32, DiagCode.EShdType))) { pass 50i32; }
+    if (!(raw expect_status("@fragment fn f(@location(0) id: u32) -> @location(0) vec4<f32> { return vec4<f32>(f32(id)); }\n", 1i32, DiagCode.EShdType))) { pass 51i32; }
+    if (!(raw expect_status("@fragment fn f(@location(0) @interpolate(flat) id: u32) -> @location(0) vec4<f32> { return vec4<f32>(f32(id)); }\n", 0i32, DiagCode.EShdType))) { pass 52i32; }
+    if (!(raw expect_status("@compute @workgroup_size(16, 16, 2) fn c() { }\n", 4i32, DiagCode.EShdLimit))) { pass 53i32; }
+    if (!(raw expect_status("@fragment fn f() -> @location(0) vec4<f32> { let x = subgroupAdd(1u); return vec4<f32>(f32(x)); }\n", 1i32, DiagCode.EShdType))) { pass 54i32; }
+    if (!(raw expect_status("@fragment fn f() -> @location(0) vec4<f32> {\n  let a = f32(1) + 1.0;\n  let b = u32(2) + 3u;\n  let v = vec2<f32>(vec2<i32>(1, 2)) + a;\n  return vec4<f32>(v.x, v.y, f32(b), 1.0);\n}\n", 0i32, DiagCode.EShdType))) { pass 55i32; }
+    pass 0i32;
+};
+
+// --- 3. Call-Graph Recursion & Depth-16 Gate (`EShdRecursion`) -------------
+
+func:gen_call_chain = string(int64:depth) never fails {
+    fixed string[10]:DIGS = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+    string:src = "fn h00(x: f32) -> f32 { return x + 1.0; }\n";
+    int64:k = 1i64;
+    while (k <= depth) decreases (depth + 1i64 - k) {
+        int64:p = k -% 1i64;
+        string:ck = string_concat("h", string_concat(DIGS[k / 10i64], DIGS[k % 10i64]));
+        string:cp = string_concat("h", string_concat(DIGS[p / 10i64], DIGS[p % 10i64]));
+        src = string_concat(src, string_concat("fn ", string_concat(ck, string_concat("(x: f32) -> f32 { return ", string_concat(cp, "(x); }\n")))));
+        k = k +% 1i64;
+    }
+    string:top = string_concat("h", string_concat(DIGS[depth / 10i64], DIGS[depth % 10i64]));
+    src = string_concat(src, string_concat("@fragment fn f() -> @location(0) vec4<f32> { return vec4<f32>(", string_concat(top, "(1.0)); }\n")));
+    pass src;
+};
+
+func:test_recursion_and_depth = int32() never fails {
+    if (!(raw expect_status("fn r(x: i32) -> i32 { return r(x - 1); }\n@fragment fn f() -> @location(0) vec4<f32> { return vec4<f32>(f32(r(3))); }\n", 3i32, DiagCode.EShdRecursion))) { pass 60i32; }
+    if (!(raw expect_status("fn a(x: i32) -> i32 { return b(x); }\nfn b(x: i32) -> i32 { return a(x); }\n@fragment fn f() -> @location(0) vec4<f32> { return vec4<f32>(f32(a(1))); }\n", 3i32, DiagCode.EShdRecursion))) { pass 61i32; }
+    if (!(raw expect_status(raw gen_call_chain(15i64), 0i32, DiagCode.EShdRecursion))) { pass 62i32; }
+    if (!(raw expect_status(raw gen_call_chain(16i64), 3i32, DiagCode.EShdRecursion))) { pass 63i32; }
+    pass 0i32;
+};
+
+// --- 4. AT-SHD-06 `@gui_fragment` Purity Gate Matrix (`EShdPurity`) --------
+
+func:test_gui_fragment_purity = int32() never fails {
+    // 1. textureSample in @gui_fragment
+    if (!(raw expect_status("@group(0) @binding(0) var tex: texture_2d<f32>;\n@group(0) @binding(1) var samp: sampler;\n@gui_fragment fn g(uv: vec2<f32>, rect: vec2<f32>, t: f32) -> vec4<f32> { return textureSample(tex, samp, uv); }\n", 2i32, DiagCode.EShdPurity))) { pass 70i32; }
+    // 2. textureLoad in @gui_fragment
+    if (!(raw expect_status("@group(0) @binding(0) var tex: texture_2d<f32>;\n@gui_fragment fn g(uv: vec2<f32>, rect: vec2<f32>, t: f32) -> vec4<f32> { return textureLoad(tex, vec2<i32>(0, 0), 0); }\n", 2i32, DiagCode.EShdPurity))) { pass 71i32; }
+    // 3. Storage write in @gui_fragment
+    if (!(raw expect_status("struct Buf { v: array<f32>, };\n@group(0) @binding(0) var<storage, read_write> b: Buf;\n@gui_fragment fn g(uv: vec2<f32>, rect: vec2<f32>, t: f32) -> vec4<f32> { b.v[0] = 1.0; return vec4<f32>(uv.x, uv.y, t, 1.0); }\n", 2i32, DiagCode.EShdPurity))) { pass 72i32; }
+    // 4. Storage read in @gui_fragment
+    if (!(raw expect_status("struct Buf { v: array<f32>, };\n@group(0) @binding(0) var<storage, read> b: Buf;\n@gui_fragment fn g(uv: vec2<f32>, rect: vec2<f32>, t: f32) -> vec4<f32> { return vec4<f32>(b.v[0]); }\n", 2i32, DiagCode.EShdPurity))) { pass 73i32; }
+    // 5. Workgroup variable in @gui_fragment
+    if (!(raw expect_status("var<workgroup> wg: array<f32, 4>;\n@gui_fragment fn g(uv: vec2<f32>, rect: vec2<f32>, t: f32) -> vec4<f32> { return vec4<f32>(wg[0]); }\n", 2i32, DiagCode.EShdPurity))) { pass 74i32; }
+    // 6. atomicAdd in @gui_fragment
+    if (!(raw expect_status("struct At { cnt: atomic<u32>, };\n@group(0) @binding(0) var<storage, read_write> a: At;\n@gui_fragment fn g(uv: vec2<f32>, rect: vec2<f32>, t: f32) -> vec4<f32> { _ = atomicAdd(&a.cnt, 1u); return vec4<f32>(1.0); }\n", 2i32, DiagCode.EShdPurity))) { pass 75i32; }
+    // 7. workgroupBarrier in @gui_fragment
+    if (!(raw expect_status("@gui_fragment fn g(uv: vec2<f32>, rect: vec2<f32>, t: f32) -> vec4<f32> { workgroupBarrier(); return vec4<f32>(1.0); }\n", 2i32, DiagCode.EShdPurity))) { pass 76i32; }
+    // 8. dpdx derivative in @gui_fragment
+    if (!(raw expect_status("@gui_fragment fn g(uv: vec2<f32>, rect: vec2<f32>, t: f32) -> vec4<f32> { let d = dpdx(uv.x); return vec4<f32>(d); }\n", 2i32, DiagCode.EShdPurity))) { pass 77i32; }
+    // 9. fwidth derivative in @gui_fragment
+    if (!(raw expect_status("@gui_fragment fn g(uv: vec2<f32>, rect: vec2<f32>, t: f32) -> vec4<f32> { return vec4<f32>(fwidth(uv.x)); }\n", 2i32, DiagCode.EShdPurity))) { pass 78i32; }
+    // 10. discard in @gui_fragment
+    if (!(raw expect_status("@gui_fragment fn g(uv: vec2<f32>, rect: vec2<f32>, t: f32) -> vec4<f32> { if uv.x < 0.5 { discard; } return vec4<f32>(1.0); }\n", 2i32, DiagCode.EShdPurity))) { pass 79i32; }
+    // 11. arrayLength in @gui_fragment
+    if (!(raw expect_status("struct Buf { v: array<f32>, };\n@group(0) @binding(0) var<storage, read> b: Buf;\n@gui_fragment fn g(uv: vec2<f32>, rect: vec2<f32>, t: f32) -> vec4<f32> { return vec4<f32>(f32(arrayLength(&b.v))); }\n", 2i32, DiagCode.EShdPurity))) { pass 80i32; }
+    // 12. GPU-only math built-in (`asin`, `cross`) in @gui_fragment
+    if (!(raw expect_status("@gui_fragment fn g(uv: vec2<f32>, rect: vec2<f32>, t: f32) -> vec4<f32> { return vec4<f32>(asin(uv.x)); }\n", 2i32, DiagCode.EShdPurity))) { pass 81i32; }
+    if (!(raw expect_status("@gui_fragment fn g(uv: vec2<f32>, rect: vec2<f32>, t: f32) -> vec4<f32> { let c = cross(vec3<f32>(uv.x, uv.y, 0.0), vec3<f32>(0.0, 0.0, 1.0)); return vec4<f32>(c.x, c.y, c.z, 1.0); }\n", 2i32, DiagCode.EShdPurity))) { pass 82i32; }
+    // 13. TRANSITIVE purity: @gui_fragment calling helper that calls `dpdx`
+    if (!(raw expect_status("fn sneaky_deriv(x: f32) -> f32 { return dpdx(x); }\n@gui_fragment fn g(uv: vec2<f32>, rect: vec2<f32>, t: f32) -> vec4<f32> { return vec4<f32>(sneaky_deriv(uv.x)); }\n", 2i32, DiagCode.EShdPurity))) { pass 83i32; }
+    // 14. TRANSITIVE purity: @gui_fragment calling helper that executes `discard;`
+    if (!(raw expect_status("fn sneaky_discard(x: f32) -> f32 { if x < 0.0 { discard; } return x; }\n@gui_fragment fn g(uv: vec2<f32>, rect: vec2<f32>, t: f32) -> vec4<f32> { return vec4<f32>(sneaky_discard(uv.x)); }\n", 2i32, DiagCode.EShdPurity))) { pass 84i32; }
+    // 15. TRANSITIVE stage check: @vertex calling helper that executes `discard;`
+    if (!(raw expect_status("fn sneaky_discard(x: f32) -> f32 { if x < 0.0 { discard; } return x; }\n@vertex fn v(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> { return vec4<f32>(sneaky_discard(f32(vid)), 0.0, 0.0, 1.0); }\n", 2i32, DiagCode.EShdPurity))) { pass 85i32; }
+    pass 0i32;
+};
+
+// --- 5. Multi-Module `ResolvedProgram` + `@if` Pruning (`lower_and_typecheck`) ---
+
+func:test_multimodule_and_if_pruning = int32() {
+    ShaderLimits:lim = SHADER_DEFAULT_LIMITS;
+    DiagList:dl = raw diag_list_new(64i64);
+
+    ShaderSourceSet:ss = raw source_set_new();
+    discard(relay source_set_add(
+        @ss, "math",
+        "fn scale_col(c: vec4<f32>, k: f32) -> vec4<f32> { return vec4<f32>(c.rgb * k, c.a); }\n",
+        lim
+    ));
+    discard(relay source_set_add(
+        @ss, "main",
+        "import math::{scale_col};\nstruct GuiP {\n  @range(0.0, 1.0) tint: vec4<f32>,\n  @if(ENABLE_DEAD) bad_field: UnknownPrunedType,\n};\n@if(ENABLE_DEAD)\nfn dead_fn() -> vec4<f32> { return 1 + 1.0; }\n@gui_fragment\nfn main_gui(in_uv: vec2<f32>, rect_px: vec2<f32>, time_s: f32, p: GuiP) -> vec4<f32> {\n  let k = clamp(in_uv.x + sin(time_s) * 0.1, 0.0, 1.0);\n  @if(ENABLE_DEAD) { let broken = 1 + 1.0; }\n  return scale_col(p.tint, k);\n}\n",
+        lim
+    ));
+    FeatureFlag[1]:flags = [FeatureFlag{ name: "ENABLE_DEAD", enabled: false }];
+
+    ResolvedProgram:prog = relay resolve_static_if_imports(
+        @ss, "main", flags[0i64...1i64], lim, @dl
+    );
+    if ((prog.error_count != 0i32) || (dl.items.count != 0i64)) { pass 90i32; }
+
+    Result<NpkShaderIR>:rir = lower_and_typecheck(@prog, lim, @dl);
+    if (rir.is_error) { pass 95i32; }
+    NpkShaderIR:ir = move(rir.value);
+    if ((ir.funcs.count != 2i64) || (ir.entries.count != 1i64)) { pass 91i32; }
+
+    Result<PassS2S3Report>:r8r = verify_uniformity_and_loops(@ir, lim, @dl);
+    if (r8r.is_error) { pass 96i32; }
+    if (r8r.value.loops.total_loops != 0i32) { pass 92i32; }
+    Result<PassS1S4Report>:r9r = inject_bounds_and_div_sanitizers(@ir, lim);
+    if (r9r.is_error) { pass 97i32; }
+    if (r9r.value.arith.gui_domain_pins < 0i32) { pass 93i32; }
+    Result<NIL>:rv = verify_ir_module(@ir, lim);
+    if (rv.is_error) { pass 98i32; }
+    Result<ModuleLayoutPlan>:rlp = solve_module_layouts(@ir, BundleLayout.Scalar, lim, @dl);
+    if (rlp.is_error) { pass 99i32; }
+    if (rlp.value.structs.count != 1i64) { pass 94i32; }
+    pass 0i32;
+};
+
+// --- 6. Full End-to-End Pipeline Across ALL 35 Corpus Shaders --------------
+
+func:test_all_35_corpus_end_to_end = int32(cstring[]:argv) {
+    if (argv.len < 36i64) { pass 100i32; }
+    ShaderLimits:lim = SHADER_DEFAULT_LIMITS;
+    int64:total_funcs = 0i64;
+    int64:total_insts = 0i64;
+    int64:i = 0i64;
+    while (i < 35i64) decreases (35i64 - i) {
+        string:src = relay read_file(argv[i +% 1i64]);
+        DiagList:dl = raw diag_list_new(64i64);
+        Result<AstModule>:rm = parse_npksl_module(src, i =>! int32, lim, @dl);
+        if (rm.is_error) { pass (101i32 +% (i =>! int32)); }
+        AstModule:m = move(rm.value);
+        if ((m.error_count != 0i32) || (dl.items.count != 0i64)) {
+            pass (101i32 +% (i =>! int32));
+        }
+        Result<NpkShaderIR>:rir = lower_single_module(@m, lim, @dl);
+        if (rir.is_error) { pass (140i32 +% (i =>! int32)); }
+        if (dl.items.count != 0i64) { pass (140i32 +% (i =>! int32)); }
+        NpkShaderIR:ir = move(rir.value);
+        Result<PassS2S3Report>:r8r = verify_uniformity_and_loops(@ir, lim, @dl);
+        if (r8r.is_error) { pass (175i32 +% (i =>! int32)); }
+        if (dl.items.count != 0i64) { pass (175i32 +% (i =>! int32)); }
+        Result<PassS1S4Report>:r9r = inject_bounds_and_div_sanitizers(@ir, lim);
+        if (r9r.is_error) { pass (210i32 +% (i =>! int32)); }
+        if (r9r.value.bounds.fixed_array_clamps < 0i32) {
+            pass (210i32 +% (i =>! int32));
+        }
+        Result<NIL>:rv = verify_ir_module(@ir, lim);
+        if (rv.is_error) { pass (210i32 +% (i =>! int32)); }
+        Result<ModuleLayoutPlan>:lp_sc = solve_module_layouts(@ir, BundleLayout.Scalar, lim, @dl);
+        if (lp_sc.is_error) { pass (210i32 +% (i =>! int32)); }
+        Result<ModuleLayoutPlan>:lp_st = solve_module_layouts(@ir, BundleLayout.Std, lim, @dl);
+        if (lp_st.is_error) { pass (210i32 +% (i =>! int32)); }
+        if ((lp_sc.value.structs.count != lp_st.value.structs.count) || (dl.items.count != 0i64)) {
+            pass (210i32 +% (i =>! int32));
+        }
+        total_funcs = total_funcs +% ir.funcs.count;
+        total_insts = total_insts +% ir.insts.count;
+        i = i +% 1i64;
+    }
+    if ((total_funcs < 35i64) || (total_insts < 500i64)) { pass 250i32; }
+    pass 0i32;
+};
+
+// --- Concrete & Symbolic NIKOS Harnesses -----------------------------------
+
+pub func:nikos_proof_harness = int32() pure never fails {
+    SwizzleInfo:s1 = raw parse_swizzle_mask("xyzw", 4i32);
+    SwizzleInfo:s2 = raw parse_swizzle_mask("rgba", 4i32);
+    SwizzleInfo:s3 = raw parse_swizzle_mask("xr", 4i32);
+    bool:w1 = raw check_wg_invocations(16i64, 16i64, 1i64, 256i64);
+    bool:w2 = raw check_wg_invocations(16i64, 16i64, 2i64, 256i64);
+    bool:p1 = raw check_builtin_stage_allowed(BuiltinFunc.Sin, true);
+    bool:p2 = raw check_builtin_stage_allowed(BuiltinFunc.Dpdx, true);
+    if ((!s1.valid) || (!s2.valid) || s3.valid || (!w1) || w2 || (!p1) || p2) { pass 1i32; }
+    pass 0i32;
+};
+
+pub func:nikos_symbolic_typechecker_harness = int32(
+    int32:src_lanes, int64:wx, int64:wy, int64:wz, int64:max_inv, bool:is_gui
+) pure never fails {
+    SwizzleInfo:a = raw parse_swizzle_mask("xyzw", src_lanes);
+    SwizzleInfo:b = raw parse_swizzle_mask("rgb", src_lanes);
+    SwizzleInfo:c = raw parse_swizzle_mask("xz", src_lanes);
+    SwizzleInfo:d = raw parse_swizzle_mask("xr", src_lanes);
+    bool:wg_ok = raw check_wg_invocations(wx, wy, wz, max_inv);
+    bool:p_sin = raw check_builtin_stage_allowed(BuiltinFunc.Sin, is_gui);
+    bool:p_dpdx = raw check_builtin_stage_allowed(BuiltinFunc.Dpdx, is_gui);
+    bool:p_tex = raw check_builtin_stage_allowed(BuiltinFunc.TextureSample, is_gui);
+    bool:p_atm = raw check_builtin_stage_allowed(BuiltinFunc.AtomicAdd, is_gui);
+    int32:acc = 0i32;
+    if (a.valid)  { acc = acc +% a.out_lanes; }
+    if (b.valid)  { acc = acc +% b.out_lanes; }
+    if (c.valid)  { acc = acc +% c.out_lanes; }
+    if (d.valid)  { acc = acc +% 1i32; }
+    if (wg_ok)    { acc = acc +% 1i32; }
+    if (p_sin)    { acc = acc +% 1i32; }
+    if (p_dpdx)   { acc = acc +% 1i32; }
+    if (p_tex)    { acc = acc +% 1i32; }
+    if (p_atm)    { acc = acc +% 1i32; }
+    if (acc == 123456789i32) { pass 1i32; }
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    int32:r0 = raw nikos_proof_harness();
+    if (r0 != 0i32) { exit r0; }
+    int32:r1 = raw test_pure_helpers();
+    if (r1 != 0i32) { exit r1; }
+    int32:r2 = raw test_zero_implicit_conversions();
+    if (r2 != 0i32) { exit r2; }
+    int32:r3 = raw test_recursion_and_depth();
+    if (r3 != 0i32) { exit r3; }
+    int32:r4 = raw test_gui_fragment_purity();
+    if (r4 != 0i32) { exit r4; }
+    int32:r5 = test_multimodule_and_if_pruning() ?! EShdIrInvalid;
+    if (r5 != 0i32) { exit r5; }
+    if (argv.len >= 2i64) {
+        int32:r6 = test_all_35_corpus_end_to_end(argv) ?! EShdIrInvalid;
+        if (r6 != 0i32) { exit r6; }
+    }
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (EShdType)          { exit 120i32; },
+        (EShdLimit)         { exit 121i32; },
+        (EShdLayout)        { exit 122i32; },
+        (EShdIrInvalid)     { exit 123i32; },
+        (EShdRecursion)     { exit 124i32; },
+        (EShdPurity)        { exit 125i32; },
+        (EShdLoopBound)     { exit 126i32; },
+        (EShdUniformity)    { exit 127i32; },
+        (EShdImport)        { exit 128i32; },
+        (EShdLex)           { exit 129i32; },
+        (EShdParse)          { exit 130i32; },
+        (EShdUnsupported)    { exit 131i32; },
+        (EShdTargetDeferred) { exit 132i32; },
+        (*)                  { exit 99i32; }
+    }
+    exit 9i32;
+};
