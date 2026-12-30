@@ -1,0 +1,233 @@
+// WP-SHD-14 (PORT-SHD-09, AT-SHD-16): host reflection generator tests.
+//
+//   wp14_npk_reflection                                unit tests
+//   wp14_npk_reflection RT_IMPORT (SRC SCALAR_MODULE SCALAR.npk STD_MODULE STD.npk)...
+//        unit tests, then the host module of every SRC under both block layouts, for
+//        wp14_npk_reflection.py to check, compile and run.
+mod:wp14_npk_reflection;
+
+use "../../src/sema_safety/typechecker.npk".*;
+use "../../src/sema_safety/layout_solver.npk".*;
+use "../../src/backends/emit_npk_reflection.npk".*;
+use "../../src/rt/q16_rt.npk".{q16_from_f32_clamped, q16_from_f32_bits_clamped};
+
+func:reflect = string(string:src, BundleLayout:bundle, string:module_name, string:rt_import, DiagList->:dl) {
+    ShaderLimits:lim = SHADER_DEFAULT_LIMITS;
+    AstModule:m = relay parse_npksl_module(src, 0i32, lim, dl);
+    NpkShaderIR:ir = relay lower_single_module(@m, lim, dl);
+    ModuleLayoutPlan:plan = relay solve_module_layouts(@ir, bundle, lim, dl);
+    pass relay emit_nitpick_reflection_npk(@ir, @plan, module_name, rt_import, dl);
+};
+
+// --- 1. Bounds of a @range -------------------------------------------------
+
+func:f32_of = flt32(uint32:bits) never fails {
+    uint32:v = bits;
+    wild flt32->:p = (@v) =>! wild flt32->;
+    pass <-p;
+};
+
+func:test_bounds = int32() never fails {
+    // 1.2, 9.9, -1.5, 2^32, 3.0, -0.0, the least subnormal and its negative, infinity.
+    if ((raw int_from_f32_bits(1067030938u32, true)) != 2i64)  { pass 10i32; }
+    if ((raw int_from_f32_bits(1067030938u32, false)) != 1i64) { pass 11i32; }
+    if ((raw int_from_f32_bits(1092511334u32, false)) != 9i64) { pass 12i32; }
+    if ((raw int_from_f32_bits(3217031168u32, true)) != -1i64) { pass 13i32; }
+    if ((raw int_from_f32_bits(3217031168u32, false)) != -2i64) { pass 14i32; }
+    if ((raw int_from_f32_bits(1333788672u32, false)) != 4294967296i64) { pass 15i32; }
+    if (((raw int_from_f32_bits(1077936128u32, true)) != 3i64) || ((raw int_from_f32_bits(1077936128u32, false)) != 3i64)) { pass 16i32; }
+    if ((raw int_from_f32_bits(2147483648u32, true)) != 0i64) { pass 17i32; }
+    if (((raw int_from_f32_bits(1u32, true)) != 1i64) || ((raw int_from_f32_bits(1u32, false)) != 0i64)) { pass 18i32; }
+    if (((raw int_from_f32_bits(2147483649u32, true)) != 0i64) || ((raw int_from_f32_bits(2147483649u32, false)) != -1i64)) { pass 19i32; }
+    if ((raw int_from_f32_bits(2139095040u32, false)) != 1099511627776i64) { pass 20i32; }
+
+    if (!(raw f32_bits_le(3217031168u32, 1067030938u32))) { pass 21i32; }      // -1.5 <= 1.2
+    if (raw f32_bits_le(1067030938u32, 3217031168u32))    { pass 22i32; }
+    if (raw f32_bits_le(3217031168u32, 3221225472u32))    { pass 23i32; }      // -1.5 <= -2.0
+    if (!(raw f32_bits_le(2147483648u32, 0u32)) || !(raw f32_bits_le(0u32, 2147483648u32))) { pass 24i32; }
+
+    // The bounds are converted from their bits, the values by the runtime: the two must be one function.
+    // A step coprime to 2^32 visits every exponent and sign; the second loop is every exact half near 0.
+    uint32:b = 0u32;
+    int64:left = 200000i64;
+    while (left > 0i64) decreases left {
+        left = left -% 1i64;
+        if ((raw q16_from_f32_clamped(raw f32_of(b))) != (raw q16_from_f32_bits_clamped(b =>! int32))) { pass 25i32; }
+        b = b +% 2654435769u32;
+    }
+    flt32:half = 0.00000762939453125f32;
+    int64:k = -2001i64;
+    while (k <= 2001i64) decreases (2002i64 - k) {
+        flt32:x = (k =>! flt32) * half;
+        wild int32->:p = (@x) =>! wild int32->;
+        if ((raw q16_from_f32_clamped(x)) != (raw q16_from_f32_bits_clamped(<-p))) { pass 26i32; }
+        k = k +% 2i64;
+    }
+    pass 0i32;
+};
+
+// --- 2. Names --------------------------------------------------------------
+
+func:test_names = int32() never fails {
+    if (!string_equals(raw snake_name("BadgeParams", true), "BADGE_PARAMS"))  { pass 30i32; }
+    if (!string_equals(raw snake_name("vec3Data", true), "VEC3_DATA"))        { pass 31i32; }
+    if (!string_equals(raw snake_name("fg_color", true), "FG_COLOR"))         { pass 32i32; }
+    if (!string_equals(raw snake_name("HTTPServer", false), "httpserver"))    { pass 33i32; }
+    if (!string_equals(raw pascal_name("gui_badge_sdf"), "GuiBadgeSdf"))      { pass 34i32; }
+    if (!string_equals(raw pascal_name("vsMain"), "VsMain"))                  { pass 35i32; }
+    if (!string_equals(raw pascal_name("_x__y2_"), "XY2"))                    { pass 36i32; }
+    if ((!(raw is_prelude_type_name("Path"))) || (raw is_prelude_type_name("path"))) { pass 37i32; }
+    pass 0i32;
+};
+
+// --- 3. What the Generator Refuses -----------------------------------------
+
+func:starts_with = bool(string:text, string:head) never fails {
+    fixed uint8[]:t = string_bytes(text);
+    fixed uint8[]:h = string_bytes(head);
+    if (t.len < h.len) { pass false; }
+    int64:i = 0i64;
+    while (i < h.len) decreases (h.len - i) {
+        if (t[i] != h[i]) { pass false; }
+        i = i +% 1i64;
+    }
+    pass true;
+};
+
+// True when `src` is refused with exactly one diagnostic of code `want` starting with `head`.
+func:refused = bool(string:src, string:module_name, string:rt, DiagCode:want, string:head) never fails {
+    DiagList:dl = raw diag_list_new(64i64);
+    Result<string>:r = reflect(src, BundleLayout.Scalar, module_name, rt, @dl);
+    if (!r.is_error) { pass false; }
+    pass ((dl.items.count == 1i64) && (dl.items[0i64].code == want) && (raw starts_with(dl.items[0i64].message, head)));
+};
+
+func:test_refusals = int32() never fails {
+    string:c = "@compute @workgroup_size(1) fn c() { }\n";
+    string:gui = "@gui_fragment fn g(uv: vec2<f32>, r: vec2<f32>, t: f32, p: P) -> vec4<f32> { return vec4<f32>(uv, r); }\n";
+    DiagCode:un = DiagCode.EShdUnsupported;
+
+    if (!(raw refused(c, "2d_refl", "./q.npk", un, "not a usable module name: 2d_refl")))   { pass 40i32; }
+    if (!(raw refused(c, "a;b", "./q.npk", un, "not a usable module name")))                { pass 41i32; }
+    if (!(raw refused(c, "", "./q.npk", un, "not a usable module name")))                   { pass 42i32; }
+    if (!(raw refused(string_concat("struct P { a: f32, };\n", gui), "m_refl", "a\"b", un, "not a usable import path"))) { pass 43i32; }
+
+    // Names that meet: member constants, reserved words with their suffix, structs with generated types.
+    string:u = "@group(0) @binding(0) var<uniform> u: S;\n";
+    if (!(raw refused(string_concat("struct S { fgColor: f32, fg_color: f32, };\n", string_concat(u, c)), "m_refl", "", un, "two names of the shader become the same host name, rename one: S_FG_COLOR_OFFSET"))) { pass 44i32; }
+    if (!(raw refused(string_concat("struct S { on: f32, on_: f32, };\n", string_concat(u, c)), "m_refl", "", un, "two members become the same host member, rename one: on_"))) { pass 45i32; }
+    if (!(raw refused(string_concat("struct MBinding { a: f32, };\n@group(0) @binding(0) var<uniform> u: MBinding;\n", c), "m_refl", "", un, "two names of the shader become the same host name, rename one: MBinding"))) { pass 46i32; }
+
+    // Bounds that say nothing.
+    if (!(raw refused(string_concat("struct P { @range(2.0, 1.0) a: f32, };\n", gui), "m_refl", "./q.npk", DiagCode.EShdType, "@range needs a numeric member and lo <= hi: a"))) { pass 47i32; }
+    if (!(raw refused(string_concat("struct P { @range(1.2, 1.8) a: i32, };\n", gui), "m_refl", "./q.npk", DiagCode.EShdType, "@range holds no value of the member's type: a"))) { pass 48i32; }
+    if (!(raw refused(string_concat("struct Q { a: f32, };\nstruct P { @range(0.0, 1.0) q: Q, };\n", gui), "m_refl", "./q.npk", DiagCode.EShdType, "@range needs a numeric member"))) { pass 49i32; }
+    pass 0i32;
+};
+
+func:test_foreign_plan = int32() {
+    ShaderLimits:lim = SHADER_DEFAULT_LIMITS;
+    DiagList:dl = raw diag_list_new(64i64);
+    AstModule:ma = relay parse_npksl_module("@compute @workgroup_size(1) fn c() { }\n", 0i32, lim, @dl);
+    NpkShaderIR:a = relay lower_single_module(@ma, lim, @dl);
+    AstModule:mb = relay parse_npksl_module("struct S { a: f32, };\n@group(0) @binding(0) var<uniform> u: S;\n@compute @workgroup_size(1) fn c() { }\n", 0i32, lim, @dl);
+    NpkShaderIR:b = relay lower_single_module(@mb, lim, @dl);
+    ModuleLayoutPlan:plan = relay solve_module_layouts(@a, BundleLayout.Scalar, lim, @dl);
+    Result<string>:r = emit_nitpick_reflection_npk(@b, @plan, "m_refl", "", @dl);
+    if (!r.is_error) { pass 50i32; }
+    pass 0i32;
+};
+
+// --- Concrete & Symbolic NIKOS Harnesses -----------------------------------
+
+pub func:nikos_proof_harness = int32() pure never fails {
+    int64:up = raw int_from_f32_bits(1067030938u32, true);
+    int64:down = raw int_from_f32_bits(3217031168u32, false);
+    bool:le = raw f32_bits_le(3217031168u32, 1067030938u32);
+    if ((up != 2i64) || (down != -2i64) || (!le)) { pass 1i32; }
+    pass 0i32;
+};
+
+pub func:nikos_symbolic_reflection_harness = int32(uint32:lo_bits, uint32:hi_bits) pure never fails {
+    int64:lo = raw int_from_f32_bits(lo_bits, true);
+    int64:hi = raw int_from_f32_bits(hi_bits, false);
+    bool:le = raw f32_bits_le(lo_bits, hi_bits);
+    if (le && (lo == 123456789i64) && (hi == 5i64)) { pass 1i32; }
+    pass 0i32;
+};
+
+// --- Host Modules for the Script -------------------------------------------
+
+// Arguments: RT_IMPORT, then (SRC, SCALAR_MODULE, SCALAR.npk, STD_MODULE, STD.npk)... Returns 0, or 100 + the
+// index of the first source that was refused, whose first diagnostic is then in its SCALAR.npk.
+func:write_modules = int32(cstring[]:argv) {
+    DiagList:dl = raw diag_list_new(64i64);
+    string:rt = string_concat(string_from_bytes(argv[1i64].ptr, argv[1i64].len), "");
+    int64:i = 2i64;
+    while ((i +% 4i64) < argv.len) decreases (argv.len - i) {
+        string:src = relay read_file(argv[i]);
+        Result<string>:r = reflect(src, BundleLayout.Scalar, string_concat(string_from_bytes(argv[i +% 1i64].ptr, argv[i +% 1i64].len), ""), rt, @dl);
+        if (r.is_error) {
+            if (dl.items.count > 0i64) { relay write_file(argv[i +% 2i64], dl.items[0i64].message); }
+            pass (100i32 +% (((i -% 2i64) / 5i64) =>! int32));
+        }
+        relay write_file(argv[i +% 2i64], r.value);
+        string:st = relay reflect(src, BundleLayout.Std, string_concat(string_from_bytes(argv[i +% 3i64].ptr, argv[i +% 3i64].len), ""), rt, @dl);
+        relay write_file(argv[i +% 4i64], st);
+        i = i +% 5i64;
+    }
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    int32:r0 = raw nikos_proof_harness();
+    if (r0 != 0i32) { exit r0; }
+    int32:r1 = raw test_bounds();
+    if (r1 != 0i32) { exit r1; }
+    int32:r2 = raw test_names();
+    if (r2 != 0i32) { exit r2; }
+    int32:r3 = raw test_refusals();
+    if (r3 != 0i32) { exit r3; }
+    int32:r4 = test_foreign_plan() ?! EShdIrInvalid;
+    if (r4 != 0i32) { exit r4; }
+    if (argv.len >= 2i64) {
+        int32:r = write_modules(argv) ?! EShdIrInvalid;
+        if (r != 0i32) { exit r; }
+    }
+    exit 0i32;
+};
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (EShdType)           { exit 220i32; },
+        (EShdLimit)          { exit 221i32; },
+        (EShdLayout)         { exit 222i32; },
+        (EShdIrInvalid)      { exit 223i32; },
+        (EShdRecursion)      { exit 224i32; },
+        (EShdPurity)         { exit 225i32; },
+        (EShdLoopBound)      { exit 226i32; },
+        (EShdUniformity)     { exit 227i32; },
+        (EShdImport)         { exit 228i32; },
+        (EShdLex)            { exit 229i32; },
+        (EShdParse)          { exit 230i32; },
+        (EShdUnsupported)    { exit 231i32; },
+        (EShdTargetDeferred) { exit 232i32; },
+        (EShdModuleTooLarge) { exit 233i32; },
+        (CastRange)          { exit 90i32; },
+        (*)                  { exit 99i32; }
+    }
+    exit 9i32;
+};

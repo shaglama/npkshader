@@ -10,5 +10,11 @@
       "interval"
     ],
     "unproven": {}
+  },
+  "wp14_npk_reflection": {
+    "domains": [
+      "interval"
+    ],
+    "unproven": {}
   }
 }

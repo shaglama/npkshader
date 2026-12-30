@@ -1,0 +1,126 @@
+// A host program using the module generated from cases/r02_gui_params.npksl. wp14_npk_reflection.py fills
+// in @LAYOUT@ (`scalar`, `std`) and @TABLE@ and builds it once per layout: only strides differ, and they
+// are read from the generated constants.
+mod:knob_face_@LAYOUT@;
+
+use "./r02_gui_params_@LAYOUT@_refl.npk".*;
+
+func:zero_knob = Knob() never fails {
+    int64:n = #size_of<Knob>();
+    wild int8->:m = alloc(n);
+    discard(memset(m, 0, n));
+    Knob:k = <-(m =>! wild Knob->);
+    dalloc(m);
+    pass k;
+};
+
+func:filled = Knob() never fails {
+    Knob:k = raw zero_knob();
+    k.level = 5.0f32;
+    k._pad0 = [1.0f32, -0.5f32, 1.0e9f32];
+    k.count = 100i32;
+    k.mask = 7u32;
+    k.offsets = [-3i32, 2147483647i32];
+    int64:i = 0i64;
+    while (i < 3i64) decreases (3i64 - i) {
+        k.weights[i * (KNOB_WEIGHTS_STRIDE / 4i64)] = (i + 1i64) =>! flt32;
+        int64:r = 0i64;
+        while (r < 3i64) decreases (3i64 - r) {
+            k.warp[(i * (KNOB_WARP_COLUMN_STRIDE / 4i64)) + r] = ((i * 3i64) + r) =>! flt32;
+            r = r + 1i64;
+        }
+        i = i + 1i64;
+    }
+    i = 0i64;
+    while (i < 2i64) decreases (2i64 - i) {
+        k.pairs[i * (KNOB_PAIRS_STRIDE / 4i64)] = (10i64 + i) =>! uint32;
+        k.pairs[(i * (KNOB_PAIRS_STRIDE / 4i64)) + 1i64] = (20i64 + i) =>! uint32;
+        int64:c = 0i64;
+        while (c < 2i64) decreases (2i64 - c) {
+            int64:r = 0i64;
+            while (r < 3i64) decreases (3i64 - r) {
+                k.warps[(i * (KNOB_WARPS_STRIDE / 4i64)) + (c * (KNOB_WARPS_COLUMN_STRIDE / 4i64)) + r] = ((i * 6i64) + (c * 3i64) + r) =>! flt32;
+                r = r + 1i64;
+            }
+            c = c + 1i64;
+        }
+        k.stops[i].at_pos = (i + 2i64) =>! flt32;
+        k.stops[i].color = [0.25f32, 2.0f32, -1.0f32];
+        i = i + 1i64;
+    }
+    k.head.at_pos = -7.0f32;
+    k.head.color = [0.5f32, 0.5f32, 0.5f32];
+    k.wide = [-50000.0f32, 50000.0f32];
+    k.raw_u = 4000000000u32;
+    pass k;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (!(raw r02_gui_params_@LAYOUT@_refl_layout_holds())) { exit 1i32; }
+    KnobFaceParamsQ16:q = raw knob_face_params_to_q16(raw filled());
+    if ((q.level != 163840i32) || (q.count != 9i32) || (q.mask != 7u32)) { exit 10i32; }
+    if ((q._pad0[0i64] != 65536i32) || (q._pad0[1i64] != -32768i32) || (q._pad0[2i64] != 2147483647i32)) { exit 11i32; }
+    if ((q.offsets[0i64] != -3i32) || (q.offsets[1i64] != 2147483647i32)) { exit 12i32; }
+    int64:i = 0i64;
+    while (i < 3i64) decreases (3i64 - i) {
+        if (q.weights[i] != (((i + 1i64) * 65536i64) =>! int32)) { exit 13i32; }
+        i = i + 1i64;
+    }
+    if ((q.pairs[0i64] != 10u32) || (q.pairs[1i64] != 20u32) || (q.pairs[2i64] != 11u32) || (q.pairs[3i64] != 21u32)) { exit 14i32; }
+    i = 0i64;
+    while (i < 9i64) decreases (9i64 - i) {
+        if (q.warp[i] != ((i * 65536i64) =>! int32)) { exit 15i32; }
+        i = i + 1i64;
+    }
+    i = 0i64;
+    while (i < 12i64) decreases (12i64 - i) {
+        if (q.warps[i] != ((i * 65536i64) =>! int32)) { exit 16i32; }
+        i = i + 1i64;
+    }
+    if ((q.head.at_pos != -458752i32) || (q.head.color[2i64] != 32768i32)) { exit 17i32; }
+    StopQ16:s1 = q.stops[1i64];
+    if ((s1.at_pos != 196608i32) || (s1.color[0i64] != 16384i32) || (s1.color[1i64] != 65536i32) || (s1.color[2i64] != 0i32)) { exit 18i32; }
+    if ((q.wide[0i64] != (-2147483647i32 -% 1i32)) || (q.wide[1i64] != 2147483647i32) || (q.raw_u != 4000000000u32)) { exit 19i32; }
+
+    // The lower ends of the ranges, and a NaN, which is 0 even where 0 is outside the range of its member.
+    Knob:low = raw filled();
+    flt32:zero = low.head.at_pos + 7.0f32;
+    low.level = zero / zero;
+    low.count = -100i32;
+    low.stops[0i64].color[0i64] = zero / zero;
+    KnobFaceParamsQ16:ql = raw knob_face_params_to_q16(low);
+    if ((ql.level != 0i32) || (ql.count != 2i32) || (ql.stops[0i64].color[0i64] != 0i32)) { exit 20i32; }
+    low.level = -1.0f32 / zero;
+    if ((raw knob_face_params_to_q16(low)).level != -98304i32) { exit 21i32; }
+
+    // The parameter block of the interpreter: 51 words without padding.
+    if (#size_of<KnobFaceParamsQ16>() != 204i64) { exit 22i32; }
+    if ((KNOB_FACE_PARAMS_GROUP != 0i64) || (KNOB_FACE_PARAMS_BINDING != 0i64) || (@TABLE@_BINDINGS[0i64].size_bytes != KNOB_BYTES)) { exit 23i32; }
+    if (@TABLE@_BINDINGS[0i64].stages != 16u32) { exit 24i32; }
+    if (!(string_equals(KNOB_FACE_ENTRY_NAME, "main"))) { exit 25i32; }
+    KnobFacePush:push = KnobFacePush{ rect_px: [640.0f32, 480.0f32], time_s: 1.5f32 };
+    if (push.time_s != 1.5f32) { exit 26i32; }
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (CastRange)         { exit 90i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

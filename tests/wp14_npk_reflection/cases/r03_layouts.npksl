@@ -1,0 +1,25 @@
+// One struct as uniform and as storage block (two host structs under std, one under scalar), one whose
+// two layouts agree, bool members, arrays of arrays, atomics, runtime arrays with and without a prefix,
+// push constants, and vertex inputs from a struct and from parameters.
+struct Light { pos: vec3<f32>, on: bool, cone: array<f32, 2>, };
+struct Same { a: vec4<f32>, b: vec4<u32>, };
+struct Grid { cells: array<array<vec3<f32>, 2>, 3>, lights: array<array<Light, 2>, 2>, m: mat4x3<f32>, tail: f32, };
+struct Items { count: atomic<u32>, flags: vec3<bool>, list: array<Light>, };
+struct Bare { v: array<vec3<f32>>, };
+struct Push { mvp: mat4x4<f32>, tint: vec3<f32>, on: u32, };
+@group(0) @binding(0) var<uniform> u_grid: Grid;
+@group(0) @binding(1) var<storage, read> s_grid: Grid;
+@group(0) @binding(2) var<uniform> u_same: Same;
+@group(0) @binding(3) var<storage, read_write> s_same: Same;
+@group(1) @binding(0) var<storage, read_write> items: Items;
+@group(1) @binding(7) var<storage, read> bare: Bare;
+@group(2) @binding(0) var albedo: texture_2d<f32>;
+@group(2) @binding(1) var smp: sampler;
+@group(2) @binding(2) var target_img: texture_storage_2d<rgba8unorm, write>;
+@push_constant var pc: Push;
+struct Vert { @location(0) pos: vec3<f32>, @location(3) uv: vec2<f32>, @builtin(vertex_index) vi: u32, };
+@vertex fn vsMain(v: Vert, @location(5) @interpolate(flat) ids: vec4<u32>, @location(6) w: f32, @location(7) s: vec2<i32>) -> @builtin(position) vec4<f32> {
+    return pc.mvp * vec4<f32>(v.pos, w);
+}
+@fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(pc.tint, 1.0); }
+@compute @workgroup_size(8, 4) fn cs_main() { }

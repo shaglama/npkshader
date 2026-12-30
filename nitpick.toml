@@ -89,6 +89,11 @@ stage = "program"
 path  = "tests/wp11_emit_spirv"
 
 [[test]]
+name  = "wp14"
+stage = "program"
+path  = "tests/wp14_npk_reflection"
+
+[[test]]
 name  = "wp33"
 stage = "program"
 path  = "tests/wp33_q16_rt"

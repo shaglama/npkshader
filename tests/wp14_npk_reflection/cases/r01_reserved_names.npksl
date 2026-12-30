@@ -1,0 +1,287 @@
+// Every Nitpick keyword NpkSL allows as a member name, and every prelude type name as a struct name.
+// Written from the two tables in the compiler; wp14_npk_reflection.py checks that it still covers them.
+struct Words0 {
+    fd: f32,
+    in: f32,
+    is: f32,
+    on: f32,
+    ERR: f32,
+    NIL: f32,
+    any: f32,
+    cfg: f32,
+    dyn: f32,
+    end: f32,
+    gid: f32,
+    nit: f32,
+    old: f32,
+    pid: f32,
+    raw: f32,
+    tid: f32,
+    uid: f32,
+    bool: f32,
+    drop: f32,
+    exit: f32,
+    fail: f32,
+    fall: f32,
+    func: f32,
+    give: f32,
+    int8: f32,
+    nyte: f32,
+    pick: f32,
+    prot: f32,
+    pure: f32,
+    simd: f32,
+    tbb8: f32,
+    then: f32,
+    till: f32,
+    trit: f32,
+    unit: f32,
+    when: f32,
+    wild: f32,
+    Guard: f32,
+    Mutex: f32,
+    Rules: f32,
+    arena: f32,
+    array: f32,
+    assoc: f32,
+    char8: f32,
+    defer: f32,
+    error: f32,
+    fails: f32,
+    fixed: f32,
+    flt32: f32,
+    flt64: f32,
+    fmode: f32,
+    frac8: f32,
+    gives: f32,
+    int16: f32,
+    int32: f32,
+    int64: f32,
+    joins: f32,
+    limit: f32,
+    never: f32,
+    prove: f32,
+    relay: f32,
+    stack: f32,
+    tbb16: f32,
+    tbb32: f32,
+    tbb64: f32,
+    tfp32: f32,
+    tfp64: f32,
+    tryte: f32,
+    uint8: f32,
+    wildx: f32,
+    Future: f32,
+    Handle: f32,
+    RGuard: f32,
+    Result: f32,
+    RwLock: f32,
+    atomic: f32,
+    buffer: f32,
+    char16: f32,
+    char32: f32,
+    derive: f32,
+    dim256: f32,
+    flt128: f32,
+    flt256: f32,
+    flt512: f32,
+    frac16: f32,
+    frac32: f32,
+    frac64: f32,
+    hidden: f32,
+    int128: f32,
+    int256: f32,
+    int512: f32,
+    is_err: f32,
+    mflags: f32,
+    nodrop: f32,
+    oflags: f32,
+    opaque: f32,
+    sealed: f32,
+    string: f32,
+    tbb128: f32,
+    tbb256: f32,
+};
+struct Words1 {
+    result: f32,
+    tfp128: f32,
+    tfp256: f32,
+    thread: f32,
+    uint16: f32,
+    uint32: f32,
+    uint64: f32,
+    Barrier: f32,
+    Channel: f32,
+    CondVar: f32,
+    OwnedFd: f32,
+    acq_rel: f32,
+    acquire: f32,
+    complex: f32,
+    cstring: f32,
+    ensures: f32,
+    int1024: f32,
+    int2048: f32,
+    int4096: f32,
+    relaxed: f32,
+    release: f32,
+    seq_cst: f32,
+    uint128: f32,
+    uint256: f32,
+    uint512: f32,
+    Optional: f32,
+    acquires: f32,
+    comptime: f32,
+    defaults: f32,
+    uint1024: f32,
+    uint2048: f32,
+    uint4096: f32,
+    decreases: f32,
+    invariant: f32,
+    unbounded: f32,
+    shared_arena: f32,
+    assert_static: f32,
+};
+struct Advice { x: f32, };
+struct ByteReader { x: f32, };
+struct ByteWriter { x: f32, };
+struct Clone { x: f32, };
+struct Copy { x: f32, };
+struct CplxF32 { x: f32, };
+struct CplxF64 { x: f32, };
+struct CplxT32 { x: f32, };
+struct CplxT64 { x: f32, };
+struct Debug { x: f32, };
+struct Duration { x: f32, };
+struct Eq { x: f32, };
+struct Error { x: f32, };
+struct Fcmd { x: f32, };
+struct FracParts { x: f32, };
+struct Hash { x: f32, };
+struct Iterator { x: f32, };
+struct LineBufWriter { x: f32, };
+struct LineEnding { x: f32, };
+struct List { x: f32, };
+struct ListLen { x: f32, };
+struct Ord { x: f32, };
+struct Ordering { x: f32, };
+struct PartialOrd { x: f32, };
+struct Path { x: f32, };
+struct Reader { x: f32, };
+struct TextReader { x: f32, };
+struct TextWriter { x: f32, };
+struct ToString { x: f32, };
+struct Whence { x: f32, };
+struct Writer { x: f32, };
+struct BadPath { x: f32, };
+struct BadStep { x: f32, };
+struct BorrowOverlap { x: f32, };
+struct CastRange { x: f32, };
+struct ChannelClosed { x: f32, };
+struct CrossDevice { x: f32, };
+struct DeadlineExceeded { x: f32, };
+struct DecreasesViolated { x: f32, };
+struct DivByZero { x: f32, };
+struct DivOverflow { x: f32, };
+struct DriverLeak { x: f32, };
+struct EnsuresViolated { x: f32, };
+struct Exists { x: f32, };
+struct HeapBadRequest { x: f32, };
+struct HeapOom { x: f32, };
+struct Interrupted { x: f32, };
+struct IntOverflow { x: f32, };
+struct InvariantViolated { x: f32, };
+struct IoEof { x: f32, };
+struct LimitViolated { x: f32, };
+struct MachineFault { x: f32, };
+struct NotFound { x: f32, };
+struct OutOfBounds { x: f32, };
+struct RequiresViolated { x: f32, };
+struct ShiftRange { x: f32, };
+struct StackExhausted { x: f32, };
+struct StaleHandle { x: f32, };
+struct TbbErr { x: f32, };
+struct Unreachable { x: f32, };
+struct WildLeak { x: f32, };
+struct WouldBlock { x: f32, };
+struct OwnedFd { x: f32, };
+struct Optional { x: f32, };
+struct Result { x: f32, };
+struct Future { x: f32, };
+struct Handle { x: f32, };
+struct Channel { x: f32, };
+struct Mutex { x: f32, };
+struct AllTypes {
+    m0: Advice,
+    m1: ByteReader,
+    m2: ByteWriter,
+    m3: Clone,
+    m4: Copy,
+    m5: CplxF32,
+    m6: CplxF64,
+    m7: CplxT32,
+    m8: CplxT64,
+    m9: Debug,
+    m10: Duration,
+    m11: Eq,
+    m12: Error,
+    m13: Fcmd,
+    m14: FracParts,
+    m15: Hash,
+    m16: Iterator,
+    m17: LineBufWriter,
+    m18: LineEnding,
+    m19: List,
+    m20: ListLen,
+    m21: Ord,
+    m22: Ordering,
+    m23: PartialOrd,
+    m24: Path,
+    m25: Reader,
+    m26: TextReader,
+    m27: TextWriter,
+    m28: ToString,
+    m29: Whence,
+    m30: Writer,
+    m31: BadPath,
+    m32: BadStep,
+    m33: BorrowOverlap,
+    m34: CastRange,
+    m35: ChannelClosed,
+    m36: CrossDevice,
+    m37: DeadlineExceeded,
+    m38: DecreasesViolated,
+    m39: DivByZero,
+    m40: DivOverflow,
+    m41: DriverLeak,
+    m42: EnsuresViolated,
+    m43: Exists,
+    m44: HeapBadRequest,
+    m45: HeapOom,
+    m46: Interrupted,
+    m47: IntOverflow,
+    m48: InvariantViolated,
+    m49: IoEof,
+    m50: LimitViolated,
+    m51: MachineFault,
+    m52: NotFound,
+    m53: OutOfBounds,
+    m54: RequiresViolated,
+    m55: ShiftRange,
+    m56: StackExhausted,
+    m57: StaleHandle,
+    m58: TbbErr,
+    m59: Unreachable,
+    m60: WildLeak,
+    m61: WouldBlock,
+    m62: OwnedFd,
+    m63: Optional,
+    m64: Result,
+    m65: Future,
+    m66: Handle,
+    m67: Channel,
+    m68: Mutex,
+};
+@group(0) @binding(0) var<uniform> words0: Words0;
+@group(0) @binding(1) var<uniform> words1: Words1;
+@group(1) @binding(0) var<storage, read> all_types: AllTypes;
+@compute @workgroup_size(1) fn touch() { }

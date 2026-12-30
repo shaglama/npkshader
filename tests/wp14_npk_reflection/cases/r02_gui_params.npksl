@@ -1,0 +1,22 @@
+// @gui_fragment parameters of every kind: strided arrays under std140, matrices with padded columns,
+// nested structs alone and in arrays, integers with a @range, and a member that is already called _pad0.
+struct Stop { at_pos: f32, @range(0.0, 1.0) color: vec3<f32>, };
+struct Knob {
+    @range(-1.5, 2.5) level: f32,
+    _pad0: vec3<f32>,
+    @range(1.2, 9.9) count: i32,
+    @range(0.0, 4294967296.0) mask: u32,
+    offsets: vec2<i32>,
+    weights: array<f32, 3>,
+    pairs: array<vec2<u32>, 2>,
+    warp: mat3x3<f32>,
+    warps: array<mat2x3<f32>, 2>,
+    head: Stop,
+    stops: array<Stop, 2>,
+    @range(-40000.0, 40000.0) wide: vec2<f32>,
+    raw_u: u32,
+};
+@gui_fragment
+fn knob_face(in_uv: vec2<f32>, rect_px: vec2<f32>, time_s: f32, params: Knob) -> vec4<f32> {
+    return vec4<f32>(params.stops[0].color * params.level, params.weights[2]);
+}
