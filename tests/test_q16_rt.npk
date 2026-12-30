@@ -1,0 +1,501 @@
+// WP-SHD-33 (PORT-SHD-14, AT-SHD-25): Complete Q16.16 Runtime Test Suite:
+//   1. NIKOS proof harness exercising scalar and 4-lane q16_rt functions.
+//   2. 65,792 checked-in golden vectors (16 functions x 4,112 vectors from exact
+//      80-digit rational/Decimal math) checking Section 2.5 accuracy bounds AND
+//      bit-exact scalar == _x4 lane equality on every single vector.
+//   3. Vector length/dot Q32.32 saturation, shaping functions, and host f32 conversion.
+//   4. 1,000,000 pseudo-random int32 inputs per function (fixed seed) checking
+//      100% bit-exact scalar == _x4 lane equality.
+//   5. 2^20-point (1,048,576) full int32 range sweep per function verifying 0 traps.
+mod:test_q16_rt;
+
+use "../src/rt/q16_rt.npk".*;
+use "./golden/q16_rt_vectors.npk".*;
+
+// Loop-free symbolic NIKOS proof harness over ALL non-loop q16_rt scalar & 4-lane functions.
+// Parameters are unknown int32/flt32 values so NIKOS proves LUT bounds & div-by-zero for ALL inputs!
+pub func:nikos_proof_harness = int32(int32:x, int32:y, int32:z, flt32:fx) never fails {
+    simd<int32, 4>:a = simd(x, y, z, x ^ y);
+    simd<int32, 4>:b = simd(y, z, x, y +% z);
+    simd<int32, 4>:c = simd(z, x, y, x -% z);
+
+    int32:acc = 0i32;
+    acc = acc +% (raw q16_add(x, y)) +% (raw q16_add_x4(a, b))[0i64];
+    acc = acc +% (raw q16_sub(x, y)) +% (raw q16_sub_x4(a, b))[1i64];
+    acc = acc +% (raw q16_neg(x)) +% (raw q16_neg_x4(b))[3i64];
+    acc = acc +% (raw q16_abs(x)) +% (raw q16_abs_x4(b))[3i64];
+    acc = acc +% (raw q16_clamp(x, y, z)) +% (raw q16_clamp_x4(a, b, c))[2i64];
+    acc = acc +% (raw q16_saturate(x)) +% (raw q16_saturate_x4(a))[0i64];
+    acc = acc +% (raw q16_sign(x)) +% (raw q16_sign_x4(b))[2i64];
+    acc = acc +% (raw q16_floor(x)) +% (raw q16_floor_x4(a))[1i64];
+    acc = acc +% (raw q16_ceil(x)) +% (raw q16_ceil_x4(a))[3i64];
+    acc = acc +% (raw q16_round(x)) +% (raw q16_round_x4(a))[1i64];
+    acc = acc +% (raw q16_trunc(x)) +% (raw q16_trunc_x4(a))[1i64];
+    acc = acc +% (raw q16_fract(x)) +% (raw q16_fract_x4(a))[1i64];
+    acc = acc +% (raw q16_mix(x, y, z)) +% (raw q16_mix_x4(a, b, c))[0i64];
+    acc = acc +% (raw q16_step(x, y)) +% (raw q16_step_x4(a, b))[0i64];
+    acc = acc +% (raw q16_smoothstep(x, y, z)) +% (raw q16_smoothstep_x4(c, a, b))[0i64];
+    acc = acc +% (raw q16_mul(x, y)) +% (raw q16_mul_x4(a, b))[3i64];
+    acc = acc +% (raw q16_div(x, y)) +% (raw q16_div_x4(a, b))[1i64];
+    acc = acc +% (raw q16_sin(x)) +% (raw q16_sin_x4(a))[2i64];
+    acc = acc +% (raw q16_cos(x)) +% (raw q16_cos_x4(a))[2i64];
+    acc = acc +% (raw q16_tan(x)) +% (raw q16_tan_x4(a))[2i64];
+    acc = acc +% (raw q16_atan(x)) +% (raw q16_atan_x4(a))[0i64];
+    acc = acc +% (raw q16_atan2(x, y)) +% (raw q16_atan2_x4(a, b))[1i64];
+    acc = acc +% (raw q16_exp2(x)) +% (raw q16_exp2_x4(a))[0i64];
+    acc = acc +% (raw q16_log2(x)) +% (raw q16_log2_x4(a))[0i64];
+    acc = acc +% (raw q16_exp(x)) +% (raw q16_exp_x4(a))[0i64];
+    acc = acc +% (raw q16_log(x)) +% (raw q16_log_x4(a))[0i64];
+    acc = acc +% (raw q16_pow(x, y)) +% (raw q16_pow_x4(a, b))[0i64];
+    acc = acc +% (raw q16_dot4(x, y, z, x, y, z, x, y));
+    acc = acc +% (raw q16_dot4_x4(a, b, c, a, b, c, a, b))[0i64];
+    acc = acc +% (raw q16_to_unorm8(x)) +% (raw q16_to_unorm8_x4(c))[2i64];
+    acc = acc +% (raw q16_from_f32_bits_clamped(x)) +% (raw q16_from_f32_bits_clamped_x4(a))[0i64];
+    acc = acc +% (raw q16_from_f32_clamped(fx)) +% (raw q16_from_f32_range(fx, 0.0f32, 1.0f32));
+    acc = acc +% (raw q16_from_f32_clamped_x4(simd(fx, 1.0f32, -1.0f32, 40000.0f32)))[1i64];
+    pass (acc & 0i32);
+};
+
+func:abs_diff64 = int64(int32:a, int32:b) pure never fails {
+    int64:d = (a => int64) -% (b => int64);
+    pass is (d < 0i64) : (0i64 -% d) : d;
+};
+
+func:rel_tol = int64(int32:expected) pure never fails {
+    int64:mag = expected => int64;
+    if (mag < 0i64) { mag = 0i64 -% mag; }
+    int64:rel = mag >> 12i64;   // 2^-12 relative
+    pass is (rel > 4i64) : rel : 4i64;
+};
+
+func:simd_eq = bool(simd<int32, 4>:a, simd<int32, 4>:b) pure never fails {
+    pass ((a[0i64] == b[0i64]) && (a[1i64] == b[1i64])
+        && (a[2i64] == b[2i64]) && (a[3i64] == b[3i64]));
+};
+
+// Test 1: Check all 16 x 4,112 = 65,792 golden vectors against Section 2.5 bounds
+// AND assert bit-exact scalar == _x4 lane equality on every single vector!
+func:test_golden_vectors = int32() never fails {
+    int64:n = Q16_VEC_COUNT;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        int64:i1 = i +% 1i64;
+        int64:i2 = i +% 2i64;
+        int64:i3 = i +% 3i64;
+
+        // 1. mul (<= 1 step)
+        {
+            simd<int32, 4>:va = simd(VEC_MUL_A[i], VEC_MUL_A[i1], VEC_MUL_A[i2], VEC_MUL_A[i3]);
+            simd<int32, 4>:vb = simd(VEC_MUL_B[i], VEC_MUL_B[i1], VEC_MUL_B[i2], VEC_MUL_B[i3]);
+            simd<int32, 4>:v4 = raw q16_mul_x4(va, vb);
+            int32:s0 = raw q16_mul(va[0i64], vb[0i64]);
+            int32:s1 = raw q16_mul(va[1i64], vb[1i64]);
+            int32:s2 = raw q16_mul(va[2i64], vb[2i64]);
+            int32:s3 = raw q16_mul(va[3i64], vb[3i64]);
+            if (!(raw simd_eq(v4, simd(s0, s1, s2, s3)))) { pass 10i32; }
+            if (((raw abs_diff64(s0, VEC_MUL_EXP[i])) > 1i64) || ((raw abs_diff64(s1, VEC_MUL_EXP[i1])) > 1i64)
+                || ((raw abs_diff64(s2, VEC_MUL_EXP[i2])) > 1i64) || ((raw abs_diff64(s3, VEC_MUL_EXP[i3])) > 1i64)) { pass 11i32; }
+        }
+
+        // 2. div (<= 1 step, exact saturation on /0)
+        {
+            simd<int32, 4>:va = simd(VEC_DIV_A[i], VEC_DIV_A[i1], VEC_DIV_A[i2], VEC_DIV_A[i3]);
+            simd<int32, 4>:vb = simd(VEC_DIV_B[i], VEC_DIV_B[i1], VEC_DIV_B[i2], VEC_DIV_B[i3]);
+            simd<int32, 4>:v4 = raw q16_div_x4(va, vb);
+            int32:s0 = raw q16_div(va[0i64], vb[0i64]);
+            int32:s1 = raw q16_div(va[1i64], vb[1i64]);
+            int32:s2 = raw q16_div(va[2i64], vb[2i64]);
+            int32:s3 = raw q16_div(va[3i64], vb[3i64]);
+            if (!(raw simd_eq(v4, simd(s0, s1, s2, s3)))) { pass 12i32; }
+            if (((raw abs_diff64(s0, VEC_DIV_EXP[i])) > 1i64) || ((raw abs_diff64(s1, VEC_DIV_EXP[i1])) > 1i64)
+                || ((raw abs_diff64(s2, VEC_DIV_EXP[i2])) > 1i64) || ((raw abs_diff64(s3, VEC_DIV_EXP[i3])) > 1i64)) { pass 13i32; }
+        }
+
+        // 3. sqrt (<= 1 step)
+        {
+            simd<int32, 4>:vx = simd(VEC_SQRT_IN[i], VEC_SQRT_IN[i1], VEC_SQRT_IN[i2], VEC_SQRT_IN[i3]);
+            simd<int32, 4>:v4 = raw q16_sqrt_x4(vx);
+            int32:s0 = raw q16_sqrt(vx[0i64]);
+            int32:s1 = raw q16_sqrt(vx[1i64]);
+            int32:s2 = raw q16_sqrt(vx[2i64]);
+            int32:s3 = raw q16_sqrt(vx[3i64]);
+            if (!(raw simd_eq(v4, simd(s0, s1, s2, s3)))) { pass 14i32; }
+            if (((raw abs_diff64(s0, VEC_SQRT_EXP[i])) > 1i64) || ((raw abs_diff64(s1, VEC_SQRT_EXP[i1])) > 1i64)
+                || ((raw abs_diff64(s2, VEC_SQRT_EXP[i2])) > 1i64) || ((raw abs_diff64(s3, VEC_SQRT_EXP[i3])) > 1i64)) { pass 15i32; }
+        }
+
+        // 4. inv_sqrt (<= max(4, 2^-12 rel))
+        {
+            simd<int32, 4>:vx = simd(VEC_ISQRT_IN[i], VEC_ISQRT_IN[i1], VEC_ISQRT_IN[i2], VEC_ISQRT_IN[i3]);
+            simd<int32, 4>:v4 = raw q16_inv_sqrt_x4(vx);
+            int32:s0 = raw q16_inv_sqrt(vx[0i64]);
+            int32:s1 = raw q16_inv_sqrt(vx[1i64]);
+            int32:s2 = raw q16_inv_sqrt(vx[2i64]);
+            int32:s3 = raw q16_inv_sqrt(vx[3i64]);
+            if (!(raw simd_eq(v4, simd(s0, s1, s2, s3)))) { pass 16i32; }
+            if (((raw abs_diff64(s0, VEC_ISQRT_EXP[i])) > (raw rel_tol(VEC_ISQRT_EXP[i])))
+                || ((raw abs_diff64(s1, VEC_ISQRT_EXP[i1])) > (raw rel_tol(VEC_ISQRT_EXP[i1])))
+                || ((raw abs_diff64(s2, VEC_ISQRT_EXP[i2])) > (raw rel_tol(VEC_ISQRT_EXP[i2])))
+                || ((raw abs_diff64(s3, VEC_ISQRT_EXP[i3])) > (raw rel_tol(VEC_ISQRT_EXP[i3])))) { pass 17i32; }
+        }
+
+        // 5. sin (<= 2 steps across entire int32 range)
+        {
+            simd<int32, 4>:vx = simd(VEC_SIN_IN[i], VEC_SIN_IN[i1], VEC_SIN_IN[i2], VEC_SIN_IN[i3]);
+            simd<int32, 4>:v4 = raw q16_sin_x4(vx);
+            int32:s0 = raw q16_sin(vx[0i64]);
+            int32:s1 = raw q16_sin(vx[1i64]);
+            int32:s2 = raw q16_sin(vx[2i64]);
+            int32:s3 = raw q16_sin(vx[3i64]);
+            if (!(raw simd_eq(v4, simd(s0, s1, s2, s3)))) { pass 18i32; }
+            if (((raw abs_diff64(s0, VEC_SIN_EXP[i])) > 2i64) || ((raw abs_diff64(s1, VEC_SIN_EXP[i1])) > 2i64)
+                || ((raw abs_diff64(s2, VEC_SIN_EXP[i2])) > 2i64) || ((raw abs_diff64(s3, VEC_SIN_EXP[i3])) > 2i64)) { pass 19i32; }
+        }
+
+        // 6. cos (<= 2 steps across entire int32 range)
+        {
+            simd<int32, 4>:vx = simd(VEC_COS_IN[i], VEC_COS_IN[i1], VEC_COS_IN[i2], VEC_COS_IN[i3]);
+            simd<int32, 4>:v4 = raw q16_cos_x4(vx);
+            int32:s0 = raw q16_cos(vx[0i64]);
+            int32:s1 = raw q16_cos(vx[1i64]);
+            int32:s2 = raw q16_cos(vx[2i64]);
+            int32:s3 = raw q16_cos(vx[3i64]);
+            if (!(raw simd_eq(v4, simd(s0, s1, s2, s3)))) { pass 20i32; }
+            if (((raw abs_diff64(s0, VEC_COS_EXP[i])) > 2i64) || ((raw abs_diff64(s1, VEC_COS_EXP[i1])) > 2i64)
+                || ((raw abs_diff64(s2, VEC_COS_EXP[i2])) > 2i64) || ((raw abs_diff64(s3, VEC_COS_EXP[i3])) > 2i64)) { pass 21i32; }
+        }
+
+        // 7. tan (<= max(4, 2^-12 rel))
+        {
+            simd<int32, 4>:vx = simd(VEC_TAN_IN[i], VEC_TAN_IN[i1], VEC_TAN_IN[i2], VEC_TAN_IN[i3]);
+            simd<int32, 4>:v4 = raw q16_tan_x4(vx);
+            int32:s0 = raw q16_tan(vx[0i64]);
+            int32:s1 = raw q16_tan(vx[1i64]);
+            int32:s2 = raw q16_tan(vx[2i64]);
+            int32:s3 = raw q16_tan(vx[3i64]);
+            if (!(raw simd_eq(v4, simd(s0, s1, s2, s3)))) { pass 22i32; }
+            if (((raw abs_diff64(s0, VEC_TAN_EXP[i])) > (raw rel_tol(VEC_TAN_EXP[i])))
+                || ((raw abs_diff64(s1, VEC_TAN_EXP[i1])) > (raw rel_tol(VEC_TAN_EXP[i1])))
+                || ((raw abs_diff64(s2, VEC_TAN_EXP[i2])) > (raw rel_tol(VEC_TAN_EXP[i2])))
+                || ((raw abs_diff64(s3, VEC_TAN_EXP[i3])) > (raw rel_tol(VEC_TAN_EXP[i3])))) { pass 23i32; }
+        }
+
+        // 8. atan (<= 4 steps)
+        {
+            simd<int32, 4>:vx = simd(VEC_ATAN_IN[i], VEC_ATAN_IN[i1], VEC_ATAN_IN[i2], VEC_ATAN_IN[i3]);
+            simd<int32, 4>:v4 = raw q16_atan_x4(vx);
+            int32:s0 = raw q16_atan(vx[0i64]);
+            int32:s1 = raw q16_atan(vx[1i64]);
+            int32:s2 = raw q16_atan(vx[2i64]);
+            int32:s3 = raw q16_atan(vx[3i64]);
+            if (!(raw simd_eq(v4, simd(s0, s1, s2, s3)))) { pass 24i32; }
+            if (((raw abs_diff64(s0, VEC_ATAN_EXP[i])) > 4i64) || ((raw abs_diff64(s1, VEC_ATAN_EXP[i1])) > 4i64)
+                || ((raw abs_diff64(s2, VEC_ATAN_EXP[i2])) > 4i64) || ((raw abs_diff64(s3, VEC_ATAN_EXP[i3])) > 4i64)) { pass 25i32; }
+        }
+
+        // 9. atan2 (<= 4 steps)
+        {
+            simd<int32, 4>:vy = simd(VEC_ATAN2_A[i], VEC_ATAN2_A[i1], VEC_ATAN2_A[i2], VEC_ATAN2_A[i3]);
+            simd<int32, 4>:vx = simd(VEC_ATAN2_B[i], VEC_ATAN2_B[i1], VEC_ATAN2_B[i2], VEC_ATAN2_B[i3]);
+            simd<int32, 4>:v4 = raw q16_atan2_x4(vy, vx);
+            int32:s0 = raw q16_atan2(vy[0i64], vx[0i64]);
+            int32:s1 = raw q16_atan2(vy[1i64], vx[1i64]);
+            int32:s2 = raw q16_atan2(vy[2i64], vx[2i64]);
+            int32:s3 = raw q16_atan2(vy[3i64], vx[3i64]);
+            if (!(raw simd_eq(v4, simd(s0, s1, s2, s3)))) { pass 26i32; }
+            if (((raw abs_diff64(s0, VEC_ATAN2_EXP[i])) > 4i64) || ((raw abs_diff64(s1, VEC_ATAN2_EXP[i1])) > 4i64)
+                || ((raw abs_diff64(s2, VEC_ATAN2_EXP[i2])) > 4i64) || ((raw abs_diff64(s3, VEC_ATAN2_EXP[i3])) > 4i64)) { pass 27i32; }
+        }
+
+        // 10. exp2 (<= max(4, 2^-12 rel))
+        {
+            simd<int32, 4>:vx = simd(VEC_EXP2_IN[i], VEC_EXP2_IN[i1], VEC_EXP2_IN[i2], VEC_EXP2_IN[i3]);
+            simd<int32, 4>:v4 = raw q16_exp2_x4(vx);
+            int32:s0 = raw q16_exp2(vx[0i64]);
+            int32:s1 = raw q16_exp2(vx[1i64]);
+            int32:s2 = raw q16_exp2(vx[2i64]);
+            int32:s3 = raw q16_exp2(vx[3i64]);
+            if (!(raw simd_eq(v4, simd(s0, s1, s2, s3)))) { pass 28i32; }
+            if (((raw abs_diff64(s0, VEC_EXP2_EXP[i])) > (raw rel_tol(VEC_EXP2_EXP[i])))
+                || ((raw abs_diff64(s1, VEC_EXP2_EXP[i1])) > (raw rel_tol(VEC_EXP2_EXP[i1])))
+                || ((raw abs_diff64(s2, VEC_EXP2_EXP[i2])) > (raw rel_tol(VEC_EXP2_EXP[i2])))
+                || ((raw abs_diff64(s3, VEC_EXP2_EXP[i3])) > (raw rel_tol(VEC_EXP2_EXP[i3])))) { pass 29i32; }
+        }
+
+        // 11. log2 (<= max(4, 2^-12 rel))
+        {
+            simd<int32, 4>:vx = simd(VEC_LOG2_IN[i], VEC_LOG2_IN[i1], VEC_LOG2_IN[i2], VEC_LOG2_IN[i3]);
+            simd<int32, 4>:v4 = raw q16_log2_x4(vx);
+            int32:s0 = raw q16_log2(vx[0i64]);
+            int32:s1 = raw q16_log2(vx[1i64]);
+            int32:s2 = raw q16_log2(vx[2i64]);
+            int32:s3 = raw q16_log2(vx[3i64]);
+            if (!(raw simd_eq(v4, simd(s0, s1, s2, s3)))) { pass 30i32; }
+            if (((raw abs_diff64(s0, VEC_LOG2_EXP[i])) > (raw rel_tol(VEC_LOG2_EXP[i])))
+                || ((raw abs_diff64(s1, VEC_LOG2_EXP[i1])) > (raw rel_tol(VEC_LOG2_EXP[i1])))
+                || ((raw abs_diff64(s2, VEC_LOG2_EXP[i2])) > (raw rel_tol(VEC_LOG2_EXP[i2])))
+                || ((raw abs_diff64(s3, VEC_LOG2_EXP[i3])) > (raw rel_tol(VEC_LOG2_EXP[i3])))) { pass 31i32; }
+        }
+
+        // 12. exp (<= max(4, 2^-12 rel))
+        {
+            simd<int32, 4>:vx = simd(VEC_EXP_IN[i], VEC_EXP_IN[i1], VEC_EXP_IN[i2], VEC_EXP_IN[i3]);
+            simd<int32, 4>:v4 = raw q16_exp_x4(vx);
+            int32:s0 = raw q16_exp(vx[0i64]);
+            int32:s1 = raw q16_exp(vx[1i64]);
+            int32:s2 = raw q16_exp(vx[2i64]);
+            int32:s3 = raw q16_exp(vx[3i64]);
+            if (!(raw simd_eq(v4, simd(s0, s1, s2, s3)))) { pass 32i32; }
+            if (((raw abs_diff64(s0, VEC_EXP_EXP[i])) > (raw rel_tol(VEC_EXP_EXP[i])))
+                || ((raw abs_diff64(s1, VEC_EXP_EXP[i1])) > (raw rel_tol(VEC_EXP_EXP[i1])))
+                || ((raw abs_diff64(s2, VEC_EXP_EXP[i2])) > (raw rel_tol(VEC_EXP_EXP[i2])))
+                || ((raw abs_diff64(s3, VEC_EXP_EXP[i3])) > (raw rel_tol(VEC_EXP_EXP[i3])))) { pass 33i32; }
+        }
+
+        // 13. log (<= max(4, 2^-12 rel))
+        {
+            simd<int32, 4>:vx = simd(VEC_LOG_IN[i], VEC_LOG_IN[i1], VEC_LOG_IN[i2], VEC_LOG_IN[i3]);
+            simd<int32, 4>:v4 = raw q16_log_x4(vx);
+            int32:s0 = raw q16_log(vx[0i64]);
+            int32:s1 = raw q16_log(vx[1i64]);
+            int32:s2 = raw q16_log(vx[2i64]);
+            int32:s3 = raw q16_log(vx[3i64]);
+            if (!(raw simd_eq(v4, simd(s0, s1, s2, s3)))) { pass 34i32; }
+            if (((raw abs_diff64(s0, VEC_LOG_EXP[i])) > (raw rel_tol(VEC_LOG_EXP[i])))
+                || ((raw abs_diff64(s1, VEC_LOG_EXP[i1])) > (raw rel_tol(VEC_LOG_EXP[i1])))
+                || ((raw abs_diff64(s2, VEC_LOG_EXP[i2])) > (raw rel_tol(VEC_LOG_EXP[i2])))
+                || ((raw abs_diff64(s3, VEC_LOG_EXP[i3])) > (raw rel_tol(VEC_LOG_EXP[i3])))) { pass 35i32; }
+        }
+
+        // 14. pow (<= max(4, 2^-12 rel))
+        {
+            simd<int32, 4>:va = simd(VEC_POW_A[i], VEC_POW_A[i1], VEC_POW_A[i2], VEC_POW_A[i3]);
+            simd<int32, 4>:vb = simd(VEC_POW_B[i], VEC_POW_B[i1], VEC_POW_B[i2], VEC_POW_B[i3]);
+            simd<int32, 4>:v4 = raw q16_pow_x4(va, vb);
+            int32:s0 = raw q16_pow(va[0i64], vb[0i64]);
+            int32:s1 = raw q16_pow(va[1i64], vb[1i64]);
+            int32:s2 = raw q16_pow(va[2i64], vb[2i64]);
+            int32:s3 = raw q16_pow(va[3i64], vb[3i64]);
+            if (!(raw simd_eq(v4, simd(s0, s1, s2, s3)))) { pass 36i32; }
+            if (((raw abs_diff64(s0, VEC_POW_EXP[i])) > (raw rel_tol(VEC_POW_EXP[i])))
+                || ((raw abs_diff64(s1, VEC_POW_EXP[i1])) > (raw rel_tol(VEC_POW_EXP[i1])))
+                || ((raw abs_diff64(s2, VEC_POW_EXP[i2])) > (raw rel_tol(VEC_POW_EXP[i2])))
+                || ((raw abs_diff64(s3, VEC_POW_EXP[i3])) > (raw rel_tol(VEC_POW_EXP[i3])))) { pass 37i32; }
+        }
+
+        // 15. to_unorm8 (exact)
+        {
+            simd<int32, 4>:vx = simd(VEC_UNORM8_IN[i], VEC_UNORM8_IN[i1], VEC_UNORM8_IN[i2], VEC_UNORM8_IN[i3]);
+            simd<int32, 4>:v4 = raw q16_to_unorm8_x4(vx);
+            int32:s0 = raw q16_to_unorm8(vx[0i64]);
+            int32:s1 = raw q16_to_unorm8(vx[1i64]);
+            int32:s2 = raw q16_to_unorm8(vx[2i64]);
+            int32:s3 = raw q16_to_unorm8(vx[3i64]);
+            if (!(raw simd_eq(v4, simd(s0, s1, s2, s3)))) { pass 38i32; }
+            if ((s0 != VEC_UNORM8_EXP[i]) || (s1 != VEC_UNORM8_EXP[i1])
+                || (s2 != VEC_UNORM8_EXP[i2]) || (s3 != VEC_UNORM8_EXP[i3])) { pass 39i32; }
+        }
+
+        // 16. from_f32_bits_clamped (exact)
+        {
+            simd<int32, 4>:vx = simd(VEC_F32BITS_IN[i], VEC_F32BITS_IN[i1], VEC_F32BITS_IN[i2], VEC_F32BITS_IN[i3]);
+            simd<int32, 4>:v4 = raw q16_from_f32_bits_clamped_x4(vx);
+            int32:s0 = raw q16_from_f32_bits_clamped(vx[0i64]);
+            int32:s1 = raw q16_from_f32_bits_clamped(vx[1i64]);
+            int32:s2 = raw q16_from_f32_bits_clamped(vx[2i64]);
+            int32:s3 = raw q16_from_f32_bits_clamped(vx[3i64]);
+            if (!(raw simd_eq(v4, simd(s0, s1, s2, s3)))) { pass 40i32; }
+            if ((s0 != VEC_F32BITS_EXP[i]) || (s1 != VEC_F32BITS_EXP[i1])
+                || (s2 != VEC_F32BITS_EXP[i2]) || (s3 != VEC_F32BITS_EXP[i3])) { pass 41i32; }
+        }
+
+        i = i +% 4i64;
+    }
+    pass 0i32;
+};
+
+// Test 2: Vector length/dot Q32.32 accumulation (4 components < 16384 exact, larger saturates),
+// shaping functions, round ties-to-even, smoothstep e0==e1 pin, and host f32 conversion.
+func:test_extra_contracts = int32() never fails {
+    // 4 components of 16000 (< 16384) -> length4 = 32000.0 (2097152000) exact!
+    int32:c16k = 16000i32 *% 65536i32;
+    if ((raw q16_length4(c16k, c16k, c16k, c16k)) != (32000i32 *% 65536i32)) { pass 50i32; }
+    // 4 components of 20000 -> length4 = 40000 -> saturates to Q16_MAX!
+    int32:c20k = 20000i32 *% 65536i32;
+    if ((raw q16_length4(c20k, c20k, c20k, c20k)) != Q16_MAX) { pass 51i32; }
+    // 4 components of Q16_MIN -> zero overflow, saturates to Q16_MAX!
+    if ((raw q16_length4(Q16_MIN, Q16_MIN, Q16_MIN, Q16_MIN)) != Q16_MAX) { pass 52i32; }
+    // 3-4-5 right triangle: length2(3, 4) == 5.0 exact!
+    if ((raw q16_length2(3i32 *% 65536i32, 4i32 *% 65536i32)) != (5i32 *% 65536i32)) { pass 53i32; }
+
+    // WGSL round ties-to-even: 0.5 -> 0, 1.5 -> 2, 2.5 -> 2, -0.5 -> 0, -1.5 -> -2
+    if ((raw q16_round(32768i32)) != 0i32) { pass 54i32; }
+    if ((raw q16_round(98304i32)) != 131072i32) { pass 54i32; }
+    if ((raw q16_round(163840i32)) != 131072i32) { pass 54i32; }
+    if ((raw q16_round(-32768i32)) != 0i32) { pass 54i32; }
+    if ((raw q16_round(-98304i32)) != -131072i32) { pass 54i32; }
+
+    // smoothstep e0 == e1 behaves as step(e0, x) (Section 2.2 Pass S4)
+    if ((raw q16_smoothstep(Q16_HALF, Q16_HALF, Q16_HALF)) != Q16_ONE) { pass 55i32; }
+    if ((raw q16_smoothstep(Q16_HALF, Q16_HALF, Q16_HALF -% 1i32)) != Q16_ZERO) { pass 55i32; }
+    if ((raw q16_smoothstep(Q16_ZERO, Q16_ONE, Q16_HALF)) != Q16_HALF) { pass 55i32; }
+
+    // Host flt32 conversions: normal, clamped, NaN -> 0, @range(lo, hi)
+    flt32:z0 = 0.0f32;
+    flt32:nan_f = z0 / z0;
+    flt32:pinf = 1.0f32 / z0;
+    flt32:ninf = -1.0f32 / z0;
+    if ((raw q16_from_f32_clamped(nan_f)) != 0i32) { pass 56i32; }
+    if ((raw q16_from_f32_clamped(pinf)) != Q16_MAX) { pass 56i32; }
+    if ((raw q16_from_f32_clamped(ninf)) != Q16_MIN) { pass 56i32; }
+    if ((raw q16_from_f32_clamped(1.5f32)) != 98304i32) { pass 56i32; }
+    if ((raw q16_from_f32_clamped(-1.5f32)) != -98304i32) { pass 56i32; }
+    if ((raw q16_from_f32_range(5.0f32, 0.0f32, 1.0f32)) != Q16_ONE) { pass 57i32; }
+    if ((raw q16_from_f32_range(nan_f, 0.0f32, 1.0f32)) != 0i32) { pass 57i32; }
+    simd<int32, 4>:fx4 = raw q16_from_f32_clamped_x4(simd(nan_f, pinf, ninf, 0.5f32));
+    if (!(raw simd_eq(fx4, simd(0i32, Q16_MAX, Q16_MIN, Q16_HALF)))) { pass 58i32; }
+    pass 0i32;
+};
+
+// Fixed-seed xorshift64* PRNG for AT-SHD-25 (1,000,000 random inputs per function).
+func:prng_next = uint64(uint64:s) pure never fails {
+    uint64:x = s;
+    x = x ^ (x >> 12u64);
+    x = x ^ (x << 25u64);
+    x = x ^ (x >> 27u64);
+    pass (x *% 2685821657736338717u64);
+};
+
+// Test 3: AT-SHD-25 1,000,000 pseudo-random int32 inputs per function (250,000 4-lane batches)
+// verifying 100% bit-exact scalar == _x4 lane equality AND zero traps.
+func:test_prng_1m_lane_equality = int32() never fails {
+    uint64:st = 5850516601667022417u64;
+    int64:batches = 250000i64;   // 250,000 * 4 = 1,000,000 inputs per function!
+    int64:k = 0i64;
+    while (k < batches) decreases (batches - k) {
+        st = raw prng_next(st);
+        int32:a0 = (st & 4294967295u64) =>! int32;
+        int32:a1 = (st >> 32u64) =>! int32;
+        st = raw prng_next(st);
+        int32:a2 = (st & 4294967295u64) =>! int32;
+        int32:a3 = (st >> 32u64) =>! int32;
+        st = raw prng_next(st);
+        int32:b0 = (st & 4294967295u64) =>! int32;
+        int32:b1 = (st >> 32u64) =>! int32;
+        st = raw prng_next(st);
+        int32:b2 = (st & 4294967295u64) =>! int32;
+        int32:b3 = (st >> 32u64) =>! int32;
+
+        simd<int32, 4>:va = simd(a0, a1, a2, a3);
+        simd<int32, 4>:vb = simd(b0, b1, b2, b3);
+
+        if (!(raw simd_eq(raw q16_add_x4(va, vb), simd(raw q16_add(a0, b0), raw q16_add(a1, b1), raw q16_add(a2, b2), raw q16_add(a3, b3))))) { pass 60i32; }
+        if (!(raw simd_eq(raw q16_sub_x4(va, vb), simd(raw q16_sub(a0, b0), raw q16_sub(a1, b1), raw q16_sub(a2, b2), raw q16_sub(a3, b3))))) { pass 61i32; }
+        if (!(raw simd_eq(raw q16_mul_x4(va, vb), simd(raw q16_mul(a0, b0), raw q16_mul(a1, b1), raw q16_mul(a2, b2), raw q16_mul(a3, b3))))) { pass 62i32; }
+        if (!(raw simd_eq(raw q16_div_x4(va, vb), simd(raw q16_div(a0, b0), raw q16_div(a1, b1), raw q16_div(a2, b2), raw q16_div(a3, b3))))) { pass 63i32; }
+        if (!(raw simd_eq(raw q16_sqrt_x4(va), simd(raw q16_sqrt(a0), raw q16_sqrt(a1), raw q16_sqrt(a2), raw q16_sqrt(a3))))) { pass 64i32; }
+        if (!(raw simd_eq(raw q16_inv_sqrt_x4(va), simd(raw q16_inv_sqrt(a0), raw q16_inv_sqrt(a1), raw q16_inv_sqrt(a2), raw q16_inv_sqrt(a3))))) { pass 65i32; }
+        if (!(raw simd_eq(raw q16_sin_x4(va), simd(raw q16_sin(a0), raw q16_sin(a1), raw q16_sin(a2), raw q16_sin(a3))))) { pass 66i32; }
+        if (!(raw simd_eq(raw q16_cos_x4(va), simd(raw q16_cos(a0), raw q16_cos(a1), raw q16_cos(a2), raw q16_cos(a3))))) { pass 67i32; }
+        if (!(raw simd_eq(raw q16_tan_x4(va), simd(raw q16_tan(a0), raw q16_tan(a1), raw q16_tan(a2), raw q16_tan(a3))))) { pass 68i32; }
+        if (!(raw simd_eq(raw q16_atan_x4(va), simd(raw q16_atan(a0), raw q16_atan(a1), raw q16_atan(a2), raw q16_atan(a3))))) { pass 69i32; }
+        if (!(raw simd_eq(raw q16_atan2_x4(va, vb), simd(raw q16_atan2(a0, b0), raw q16_atan2(a1, b1), raw q16_atan2(a2, b2), raw q16_atan2(a3, b3))))) { pass 70i32; }
+        if (!(raw simd_eq(raw q16_exp2_x4(va), simd(raw q16_exp2(a0), raw q16_exp2(a1), raw q16_exp2(a2), raw q16_exp2(a3))))) { pass 71i32; }
+        if (!(raw simd_eq(raw q16_log2_x4(va), simd(raw q16_log2(a0), raw q16_log2(a1), raw q16_log2(a2), raw q16_log2(a3))))) { pass 72i32; }
+        if (!(raw simd_eq(raw q16_exp_x4(va), simd(raw q16_exp(a0), raw q16_exp(a1), raw q16_exp(a2), raw q16_exp(a3))))) { pass 73i32; }
+        if (!(raw simd_eq(raw q16_log_x4(va), simd(raw q16_log(a0), raw q16_log(a1), raw q16_log(a2), raw q16_log(a3))))) { pass 74i32; }
+        if (!(raw simd_eq(raw q16_pow_x4(va, vb), simd(raw q16_pow(a0, b0), raw q16_pow(a1, b1), raw q16_pow(a2, b2), raw q16_pow(a3, b3))))) { pass 75i32; }
+        if (!(raw simd_eq(raw q16_round_x4(va), simd(raw q16_round(a0), raw q16_round(a1), raw q16_round(a2), raw q16_round(a3))))) { pass 76i32; }
+        if (!(raw simd_eq(raw q16_to_unorm8_x4(va), simd(raw q16_to_unorm8(a0), raw q16_to_unorm8(a1), raw q16_to_unorm8(a2), raw q16_to_unorm8(a3))))) { pass 77i32; }
+        if (!(raw simd_eq(raw q16_from_f32_bits_clamped_x4(va), simd(raw q16_from_f32_bits_clamped(a0), raw q16_from_f32_bits_clamped(a1), raw q16_from_f32_bits_clamped(a2), raw q16_from_f32_bits_clamped(a3))))) { pass 78i32; }
+        if (!(raw simd_eq(raw q16_length2_x4(va, vb), simd(raw q16_length2(a0, b0), raw q16_length2(a1, b1), raw q16_length2(a2, b2), raw q16_length2(a3, b3))))) { pass 79i32; }
+        if (!(raw simd_eq(raw q16_dot2_x4(va, vb, vb, va), simd(raw q16_dot2(a0, b0, b0, a0), raw q16_dot2(a1, b1, b1, a1), raw q16_dot2(a2, b2, b2, a2), raw q16_dot2(a3, b3, b3, a3))))) { pass 80i32; }
+        if (!(raw simd_eq(raw q16_smoothstep_x4(va, vb, va ^ vb), simd(raw q16_smoothstep(a0, b0, a0 ^ b0), raw q16_smoothstep(a1, b1, a1 ^ b1), raw q16_smoothstep(a2, b2, a2 ^ b2), raw q16_smoothstep(a3, b3, a3 ^ b3))))) { pass 81i32; }
+
+        k = k +% 1i64;
+    }
+    pass 0i32;
+};
+
+// Test 4: AT-SHD-25 2^20-point (1,048,576) uniform sweep across the FULL int32 range
+// [-2147483648, 2147483647] per function confirming ZERO traps (never reaches failsafe).
+func:test_2p20_full_int32_trap_sweep = int32() never fails {
+    int64:batches = 262144i64;   // 262,144 * 4 = 1,048,576 = 2^20 points!
+    int32:sink = 0i32;
+    int64:k = 0i64;
+    while (k < batches) decreases (batches - k) {
+        int32:base = Q16_MIN +% ((k =>! int32) *% 16384i32);
+        simd<int32, 4>:vx = simd(base, base +% 4096i32, base +% 8192i32, base +% 12287i32);
+        simd<int32, 4>:vy = simd(0i32 -% base, base ^ -1i32, 0i32, Q16_MIN);
+
+        simd<int32, 4>:acc = raw q16_add_x4(vx, vy);
+        acc = acc ^ (raw q16_sub_x4(vx, vy));
+        acc = acc ^ (raw q16_neg_x4(vx));
+        acc = acc ^ (raw q16_abs_x4(vx));
+        acc = acc ^ (raw q16_ceil_x4(vx));
+        acc = acc ^ (raw q16_floor_x4(vx));
+        acc = acc ^ (raw q16_round_x4(vx));
+        acc = acc ^ (raw q16_trunc_x4(vx));
+        acc = acc ^ (raw q16_fract_x4(vx));
+        acc = acc ^ (raw q16_mul_x4(vx, vy));
+        acc = acc ^ (raw q16_div_x4(vx, vy));
+        acc = acc ^ (raw q16_sqrt_x4(vx));
+        acc = acc ^ (raw q16_inv_sqrt_x4(vx));
+        acc = acc ^ (raw q16_sin_x4(vx));
+        acc = acc ^ (raw q16_cos_x4(vx));
+        acc = acc ^ (raw q16_tan_x4(vx));
+        acc = acc ^ (raw q16_atan_x4(vx));
+        acc = acc ^ (raw q16_atan2_x4(vx, vy));
+        acc = acc ^ (raw q16_exp2_x4(vx));
+        acc = acc ^ (raw q16_log2_x4(vx));
+        acc = acc ^ (raw q16_exp_x4(vx));
+        acc = acc ^ (raw q16_log_x4(vx));
+        acc = acc ^ (raw q16_pow_x4(vx, vy));
+        acc = acc ^ (raw q16_length4_x4(vx, vy, vx, vy));
+        acc = acc ^ (raw q16_dot4_x4(vx, vy, vx, vy, vy, vx, vy, vx));
+        acc = acc ^ (raw q16_to_unorm8_x4(vx));
+        acc = acc ^ (raw q16_from_f32_bits_clamped_x4(vx));
+        acc = acc ^ (raw q16_smoothstep_x4(vx, vy, vx ^ vy));
+        sink = sink ^ acc[0i64] ^ acc[1i64] ^ acc[2i64] ^ acc[3i64];
+        k = k +% 1i64;
+    }
+    // Never fail on sink; just prevent DCE.
+    pass (sink & 0i32);
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 0i64) { exit 2i32; }
+    int32:r0 = raw nikos_proof_harness(65536i32, -98304i32, 205887i32, 1.5f32);
+    if (r0 != 0i32) { exit r0; }
+    int32:r1 = raw test_golden_vectors();
+    if (r1 != 0i32) { exit r1; }
+    int32:r2 = raw test_extra_contracts();
+    if (r2 != 0i32) { exit r2; }
+    int32:r3 = raw test_prng_1m_lane_equality();
+    if (r3 != 0i32) { exit r3; }
+    int32:r4 = raw test_2p20_full_int32_trap_sweep();
+    if (r4 != 0i32) { exit r4; }
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 134i32; },
+        (IntOverflow)       { exit 133i32; },
+        (DivByZero)         { exit 137i32; },
+        (DivOverflow)       { exit 138i32; },
+        (ShiftRange)        { exit 145i32; },
+        (CastRange)         { exit 146i32; },
+        (LimitViolated)     { exit 139i32; },
+        (DecreasesViolated) { exit 140i32; },
+        (HeapOom)           { exit 132i32; },
+        (HeapBadRequest)    { exit 131i32; },
+        (StackExhausted)    { exit 136i32; },
+        (MachineFault)      { exit 137i32; },
+        (Unreachable)       { exit 135i32; },
+        (WildLeak)          { exit 141i32; },
+        (DriverLeak)        { exit 143i32; },
+        (*)                 { exit 199i32; }
+    }
+    exit 9i32;
+};
