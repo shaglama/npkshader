@@ -681,7 +681,7 @@ pub func:type_register_struct = ShaderTypeId(
 ) {
     int64:fc = flds.len;
     if (fc <= 0i64) { fail EShdLayout; }
-    if (fc > lim.max_struct_fields) { fail EShdLimit; }
+    if (fc > 256i64) { fail EShdLimit; }
     if (a.types.count >= lim.max_ir_nodes) { fail EShdLimit; }
 
     int32:max_child_depth = 0i32;
