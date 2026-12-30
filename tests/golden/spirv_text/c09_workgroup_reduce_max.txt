@@ -1,0 +1,106 @@
+; SPIR-V
+; Version: 1.6
+; Generator: Khronos; 0
+; Bound: 63
+; Schema: 0
+               OpCapability Shader
+          %1 = OpExtInstImport "GLSL.std.450"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %2 "cs_main" %gl_LocalInvocationIndex %gl_GlobalInvocationID %39 %59 %33
+               OpExecutionModeId %2 LocalSizeId %uint_64 %uint_1 %uint_1
+               OpDecorate %gl_LocalInvocationIndex BuiltIn LocalInvocationIndex
+               OpDecorate %gl_GlobalInvocationID BuiltIn GlobalInvocationId
+               OpDecorate %_runtimearr_uint ArrayStride 4
+               OpMemberDecorate %_struct_37 0 Offset 0
+               OpDecorate %_struct_37 Block
+               OpDecorate %39 DescriptorSet 0
+               OpDecorate %39 Binding 0
+               OpDecorate %39 NonWritable
+               OpMemberDecorate %_struct_57 0 Offset 0
+               OpDecorate %_struct_57 Block
+               OpDecorate %59 DescriptorSet 0
+               OpDecorate %59 Binding 1
+       %uint = OpTypeInt 32 0
+%_ptr_Input_uint = OpTypePointer Input %uint
+%gl_LocalInvocationIndex = OpVariable %_ptr_Input_uint Input
+     %v3uint = OpTypeVector %uint 3
+%_ptr_Input_v3uint = OpTypePointer Input %v3uint
+%gl_GlobalInvocationID = OpVariable %_ptr_Input_v3uint Input
+       %void = OpTypeVoid
+         %10 = OpTypeFunction %void
+%_ptr_Function_uint = OpTypePointer Function %uint
+     %uint_0 = OpConstant %uint 0
+       %bool = OpTypeBool
+%_ptr_Workgroup_uint = OpTypePointer Workgroup %uint
+         %32 = OpConstantNull %uint
+         %33 = OpVariable %_ptr_Workgroup_uint Workgroup %32
+     %uint_2 = OpConstant %uint 2
+   %uint_264 = OpConstant %uint 264
+%_runtimearr_uint = OpTypeRuntimeArray %uint
+ %_struct_37 = OpTypeStruct %_runtimearr_uint
+%_ptr_StorageBuffer__struct_37 = OpTypePointer StorageBuffer %_struct_37
+         %39 = OpVariable %_ptr_StorageBuffer__struct_37 StorageBuffer
+     %uint_1 = OpConstant %uint 1
+%_ptr_StorageBuffer_uint = OpTypePointer StorageBuffer %uint
+ %_struct_57 = OpTypeStruct %uint
+%_ptr_StorageBuffer__struct_57 = OpTypePointer StorageBuffer %_struct_57
+         %59 = OpVariable %_ptr_StorageBuffer__struct_57 StorageBuffer
+    %uint_64 = OpConstant %uint 64
+          %2 = OpFunction %void None %10
+         %11 = OpLabel
+         %25 = OpVariable %_ptr_Function_uint Function
+         %26 = OpLoad %uint %gl_LocalInvocationIndex
+         %27 = OpLoad %v3uint %gl_GlobalInvocationID
+         %30 = OpIEqual %bool %26 %uint_0
+               OpSelectionMerge %14 None
+               OpBranchConditional %30 %12 %13
+         %12 = OpLabel
+               OpAtomicStore %33 %uint_2 %uint_0 %uint_0
+               OpBranch %14
+         %13 = OpLabel
+               OpBranch %14
+         %14 = OpLabel
+               OpControlBarrier %uint_2 %uint_2 %uint_264
+         %40 = OpArrayLength %uint %39 0
+         %41 = OpCompositeExtract %uint %27 0
+         %42 = OpULessThan %bool %41 %40
+               OpSelectionMerge %20 None
+               OpBranchConditional %42 %15 %19
+         %15 = OpLabel
+         %43 = OpCompositeExtract %uint %27 0
+         %44 = OpArrayLength %uint %39 0
+         %45 = OpUGreaterThan %bool %44 %uint_0
+               OpSelectionMerge %18 None
+               OpBranchConditional %45 %16 %17
+         %16 = OpLabel
+         %47 = OpISub %uint %44 %uint_1
+         %48 = OpUGreaterThan %bool %43 %47
+         %49 = OpSelect %uint %48 %47 %43
+         %51 = OpAccessChain %_ptr_StorageBuffer_uint %39 %uint_0 %49
+         %52 = OpLoad %uint %51
+               OpStore %25 %52
+               OpBranch %18
+         %17 = OpLabel
+               OpStore %25 %32
+               OpBranch %18
+         %18 = OpLabel
+         %53 = OpLoad %uint %25
+         %54 = OpAtomicUMax %uint %33 %uint_2 %uint_0 %53
+               OpBranch %20
+         %19 = OpLabel
+               OpBranch %20
+         %20 = OpLabel
+               OpControlBarrier %uint_2 %uint_2 %uint_264
+         %55 = OpIEqual %bool %26 %uint_0
+               OpSelectionMerge %23 None
+               OpBranchConditional %55 %21 %22
+         %21 = OpLabel
+         %56 = OpAtomicLoad %uint %33 %uint_2 %uint_0
+         %60 = OpAccessChain %_ptr_StorageBuffer_uint %59 %uint_0
+         %61 = OpAtomicUMax %uint %60 %uint_1 %uint_0 %56
+               OpBranch %23
+         %22 = OpLabel
+               OpBranch %23
+         %23 = OpLabel
+               OpReturn
+               OpFunctionEnd

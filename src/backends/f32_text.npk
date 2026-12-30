@@ -1,0 +1,196 @@
+// Decimal text of an `f32` from its bits, for the SPIR-V disassembler (WP-SHD-23). Exact: the number is a fraction of
+// two 256-bit integers until its last digit is known.
+//
+// Zero C/C++ dependencies, zero floating-point ops, zero recursion, zero wildx.
+mod:f32_text;
+
+use "./text_out.npk".*;
+
+// 256-bit unsigned integers, least significant word first.
+func:big_from = uint32[8](uint32:v) pure never fails {
+    uint32[8]:r = [v, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    pass r;
+};
+
+func:big_times_10 = uint32[8](uint32[8]:a) pure never fails {
+    uint32[8]:r = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    uint64:carry = 0u64;
+    int64:i = 0i64;
+    while (i < 8i64) decreases (8i64 - i) {
+        uint64:t = (a[i] => uint64) *% 10u64 +% carry;
+        r[i] = (t & 4294967295u64) =>! uint32;
+        carry = t >> 32u64;
+        i = i +% 1i64;
+    }
+    pass r;
+};
+
+func:big_shifted = uint32[8](uint32[8]:a, int64:by) pure never fails {
+    uint32[8]:r = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    int64:b = is (by < 0i64) : 0i64 : (is (by > 255i64) : 255i64 : by);
+    int64:words = b / 32i64;
+    uint32:bits = (b % 32i64) =>! uint32;
+    int64:i = 7i64;
+    while (i >= words) decreases i {
+        int64:from = i -% words;
+        uint32:v = 0u32;
+        if ((from >= 0i64) && (from < 8i64)) { v = a[from] << bits; }
+        if ((bits > 0u32) && (from >= 1i64) && (from < 9i64)) { v = v | (a[from -% 1i64] >> (32u32 -% bits)); }
+        if ((i >= 0i64) && (i < 8i64)) { r[i] = v; }
+        i = i -% 1i64;
+    }
+    pass r;
+};
+
+// -1, 0 or 1 as `a` is below, equal to or above `b`.
+func:big_order = int32(uint32[8]:a, uint32[8]:b) pure never fails {
+    int64:i = 8i64;
+    while (i > 0i64) decreases i {
+        i = i -% 1i64;
+        if (a[i] < b[i]) { pass -1i32; }
+        if (a[i] > b[i]) { pass 1i32; }
+    }
+    pass 0i32;
+};
+
+func:big_minus = uint32[8](uint32[8]:a, uint32[8]:b) pure never fails {
+    uint32[8]:r = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    uint32:borrow = 0u32;
+    int64:i = 0i64;
+    while (i < 8i64) decreases (8i64 - i) {
+        uint32:d = a[i] -% b[i];
+        uint32:e = d -% borrow;
+        uint32:out = 0u32;
+        if (a[i] < b[i]) { out = 1u32; }
+        if (d < borrow) { out = 1u32; }
+        r[i] = e;
+        borrow = out;
+        i = i +% 1i64;
+    }
+    pass r;
+};
+
+// The first nine decimal digits of a normal number, rounded to nearest (ties to even) from its exact value, and the
+// power of ten of the first digit.
+#[derive(Copy)]
+pub struct:DecimalDigits = { int64:digits; int64:exponent; };
+
+pub func:nine_decimal_digits = DecimalDigits(uint32:bits) pure never fails {
+    int64:e = (((bits >> 23u32) & 255u32) => int64) -% 150i64;       // value = m * 2^e
+    uint32:m = (bits & 8388607u32) | 8388608u32;
+    // At most one below the true exponent, never above.
+    int64:scaled = (e +% 23i64) *% 30103i64;
+    int64:x = scaled / 100000i64;
+    if ((scaled < 0i64) && ((scaled % 100000i64) != 0i64)) { x = x -% 1i64; }
+
+    int64:tries = 2i64;
+    int64:q = 0i64;
+    while (tries > 0i64) decreases tries {
+        tries = tries -% 1i64;
+        uint32[8]:num = raw big_from(m);
+        uint32[8]:den = raw big_from(1u32);
+        if (e > 0i64) { num = raw big_shifted(num, e); } else { den = raw big_shifted(den, 0i64 -% e); }
+        int64:p = 8i64 -% x;
+        int64:k = is (p < 0i64) : (0i64 -% p) : p;
+        while (k > 0i64) decreases k {
+            k = k -% 1i64;
+            if (p > 0i64) { num = raw big_times_10(num); } else { den = raw big_times_10(den); }
+        }
+        q = 0i64;
+        int64:b = 35i64;
+        while (b > 0i64) decreases b {
+            b = b -% 1i64;
+            uint32[8]:t = raw big_shifted(den, b);
+            q = q *% 2i64;
+            if ((raw big_order(num, t)) >= 0i32) { num = raw big_minus(num, t); q = q +% 1i64; }
+        }
+        if ((q >= 1000000000i64) && (tries > 0i64)) { x = x +% 1i64; continue; }
+        int32:half = raw big_order(raw big_shifted(num, 1i64), den);
+        if ((half > 0i32) || ((half == 0i32) && ((q % 2i64) == 1i64))) { q = q +% 1i64; }
+        break;
+    }
+    if (q >= 1000000000i64) { q = q / 10i64; x = x +% 1i64; }
+    pass DecimalDigits{ digits: q, exponent: x };
+};
+
+func:put_digits = NIL(List<uint8>->:out, uint8[9]:d, int64:from, int64:stop) never fails {
+    int64:i = from;
+    while (i < stop) decreases (stop - i) {
+        if ((i >= 0i64) && (i < 9i64)) { drop list_push(out, d[i]); } else { drop list_push(out, 48u8); }
+        i = i +% 1i64;
+    }
+    pass NIL;
+};
+
+func:put_hex_digit = NIL(List<uint8>->:out, uint32:v) never fails {
+    uint32:h = v & 15u32;
+    drop list_push(out, is (h < 10u32) : ((48u32 +% h) =>! uint8) : ((87u32 +% h) =>! uint8));
+    pass NIL;
+};
+
+// The `f32` with these bits as SPIR-V tools write it: like C's `%.9g`, which reads back as the same number;
+// subnormal numbers, infinities and NaNs as hexadecimal floats.
+pub func:put_f32 = NIL(List<uint8>->:out, uint32:bits) never fails {
+    uint32:exp = (bits >> 23u32) & 255u32;
+    uint32:frac = bits & 8388607u32;
+    if ((bits >> 31u32) != 0u32) { drop put(out, "-"); }
+    if ((exp == 0u32) && (frac == 0u32)) { drop put(out, "0"); pass NIL; }
+
+    if ((exp == 0u32) || (exp == 255u32)) {
+        int64:power = (exp => int64) -% 127i64;
+        uint32:f = frac *% 2u32;                       // 24 bits after the point
+        if (exp == 0u32) {
+            int64:left = 24i64;
+            while ((left > 0i64) && ((f & 8388608u32) == 0u32)) decreases left {
+                left = left -% 1i64;
+                f = f *% 2u32;
+                power = power -% 1i64;
+            }
+            f = (f *% 2u32) & 16777215u32;             // the leading 1 stands before the point
+        }
+        drop put(out, "0x1");
+        int64:nibbles = 6i64;
+        while ((nibbles > 0i64) && ((f & 15u32) == 0u32)) decreases nibbles { nibbles = nibbles -% 1i64; f = f >> 4u32; }
+        if (nibbles > 0i64) { drop put(out, "."); }
+        while (nibbles > 0i64) decreases nibbles {
+            nibbles = nibbles -% 1i64;
+            drop put_hex_digit(out, f >> ((nibbles *% 4i64) =>! uint32));
+        }
+        drop put(out, is (power >= 0i64) : "p+" : "p");
+        drop put_int(out, power);
+        pass NIL;
+    }
+
+    DecimalDigits:d = raw nine_decimal_digits(bits);
+    uint8[9]:ch = [48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8];
+    int64:v = d.digits;
+    int64:i = 9i64;
+    while (i > 0i64) decreases i {
+        i = i -% 1i64;
+        ch[i] = (48i64 +% (v % 10i64)) =>! uint8;
+        v = v / 10i64;
+    }
+    int64:used = 9i64;                                 // without trailing zeros
+    while ((used > 1i64) && (ch[used -% 1i64] == 48u8)) decreases used { used = used -% 1i64; }
+
+    if ((d.exponent < -4i64) || (d.exponent >= 9i64)) {
+        drop put_digits(out, ch, 0i64, 1i64);
+        if (used > 1i64) { drop put(out, "."); drop put_digits(out, ch, 1i64, used); }
+        int64:x = is (d.exponent < 0i64) : (0i64 -% d.exponent) : d.exponent;
+        drop put(out, is (d.exponent < 0i64) : "e-" : "e+");
+        if (x < 10i64) { drop put(out, "0"); }
+        drop put_int(out, x);
+        pass NIL;
+    }
+    if (d.exponent < 0i64) {
+        drop put(out, "0.");
+        int64:zeros = -1i64 -% d.exponent;
+        while (zeros > 0i64) decreases zeros { zeros = zeros -% 1i64; drop put(out, "0"); }
+        drop put_digits(out, ch, 0i64, used);
+        pass NIL;
+    }
+    int64:whole = d.exponent +% 1i64;
+    drop put_digits(out, ch, 0i64, whole);
+    if (used > whole) { drop put(out, "."); drop put_digits(out, ch, whole, used); }
+    pass NIL;
+};

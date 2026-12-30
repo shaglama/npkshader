@@ -1,0 +1,757 @@
+// WP-SHD-23 (AT-SHD-12): SPIR-V as text, for reading the compiler's output and for `npkforge` to show what a line
+// of a shader became. No external tool is needed.
+//
+//   - `disassemble_spirv`       : a whole module in one of three styles. `RawIds` and `Names` are, letter for letter,
+//                                 what `spirv-dis --raw-id` and `spirv-dis` print; `Source` puts the lines of the
+//                                 shader between the instructions instead of the debug instructions themselves.
+//   - `disassemble_source_line` : the instructions one source line became.
+//
+// The last two need a module written by `emit_spirv_1_6_debug_words`. All read any words at all: at the first one
+// that is not SPIR-V the text stops, and `bad_word` says where. An opcode this compiler never writes is shown by
+// number, with its operands as numbers.
+//
+// Zero C/C++ dependencies, zero floating-point ops, zero recursion, zero wildx.
+mod:spirv_disasm_debug;
+
+use "./spirv_ops.npk".*;
+use "./text_out.npk".*;
+use "./f32_text.npk".{put_f32};
+
+pub enum:SpirvTextStyle = {
+    RawIds;
+    Names;
+    Source;
+};
+
+pub struct:SpirvText = {
+    string:text;
+    int64:bad_word;     // -1, or the index of the first word of the instruction the text stops at
+};
+
+fixed int64:MAX_IDS = 4194303i64;          // as ShaderLimits.max_spirv_ids
+fixed int64:MAX_NAME = 255i64;             // longer names are cut: names of types are built from names of types
+fixed int64:MAX_TEXT = 67108864i64;
+
+// --- Numbers as Names ------------------------------------------------------
+
+// Tables of `NUMBER NAME` pairs, with everything `emit_spirv_1_6` can write.
+fixed string[21]:OP_NAMES = [
+    "2 SourceContinued 3 Source 5 Name 6 MemberName 7 String 8 Line 11 ExtInstImport 12 ExtInst 14 MemoryModel",
+    "15 EntryPoint 16 ExecutionMode 17 Capability 19 TypeVoid 20 TypeBool 21 TypeInt 22 TypeFloat 23 TypeVector",
+    "24 TypeMatrix 25 TypeImage 26 TypeSampler 27 TypeSampledImage 28 TypeArray 29 TypeRuntimeArray 30 TypeStruct",
+    "32 TypePointer 33 TypeFunction 41 ConstantTrue 42 ConstantFalse 43 Constant 44 ConstantComposite 46 ConstantNull",
+    "54 Function 55 FunctionParameter 56 FunctionEnd 57 FunctionCall 59 Variable 61 Load 62 Store 65 AccessChain",
+    "68 ArrayLength 71 Decorate 72 MemberDecorate 77 VectorExtractDynamic 79 VectorShuffle 80 CompositeConstruct",
+    "81 CompositeExtract 82 CompositeInsert 84 Transpose 86 SampledImage 87 ImageSampleImplicitLod",
+    "88 ImageSampleExplicitLod 95 ImageFetch 99 ImageWrite 103 ImageQuerySizeLod 104 ImageQuerySize 106 ImageQueryLevels",
+    "109 ConvertFToU 110 ConvertFToS 111 ConvertSToF 112 ConvertUToF 124 Bitcast 126 SNegate 127 FNegate 128 IAdd 129 FAdd",
+    "130 ISub 131 FSub 132 IMul 133 FMul 134 UDiv 135 SDiv 136 FDiv 137 UMod 138 SRem 140 FRem 142 VectorTimesScalar",
+    "143 MatrixTimesScalar 144 VectorTimesMatrix 145 MatrixTimesVector 146 MatrixTimesMatrix 148 Dot 154 Any 155 All",
+    "156 IsNan 164 LogicalEqual 165 LogicalNotEqual 166 LogicalOr 167 LogicalAnd 168 LogicalNot 169 Select 170 IEqual",
+    "171 INotEqual 172 UGreaterThan 173 SGreaterThan 174 UGreaterThanEqual 175 SGreaterThanEqual 176 ULessThan",
+    "177 SLessThan 178 ULessThanEqual 179 SLessThanEqual 180 FOrdEqual 183 FUnordNotEqual 184 FOrdLessThan",
+    "186 FOrdGreaterThan 188 FOrdLessThanEqual 190 FOrdGreaterThanEqual 194 ShiftRightLogical 195 ShiftRightArithmetic",
+    "196 ShiftLeftLogical 197 BitwiseOr 198 BitwiseXor 199 BitwiseAnd 200 Not 207 DPdx 208 DPdy 209 Fwidth 210 DPdxFine",
+    "211 DPdyFine 212 FwidthFine 213 DPdxCoarse 214 DPdyCoarse 215 FwidthCoarse 224 ControlBarrier 227 AtomicLoad",
+    "228 AtomicStore 229 AtomicExchange 234 AtomicIAdd 235 AtomicISub 236 AtomicSMin 237 AtomicUMin 238 AtomicSMax",
+    "239 AtomicUMax 240 AtomicAnd 241 AtomicOr 242 AtomicXor 246 LoopMerge 247 SelectionMerge 248 Label 249 Branch",
+    "250 BranchConditional 251 Switch 253 Return 254 ReturnValue 255 Unreachable 331 ExecutionModeId 400 CopyLogical",
+    "5380 DemoteToHelperInvocation"
+];
+fixed string[9]:GLSL_NAMES = [
+    "1 Round 2 RoundEven 3 Trunc 4 FAbs 5 SAbs 6 FSign 7 SSign 8 Floor 9 Ceil 10 Fract 11 Radians 12 Degrees 13 Sin 14 Cos",
+    "15 Tan 16 Asin 17 Acos 18 Atan 19 Sinh 20 Cosh 21 Tanh 22 Asinh 23 Acosh 24 Atanh 25 Atan2 26 Pow 27 Exp 28 Log",
+    "29 Exp2 30 Log2 31 Sqrt 32 InverseSqrt 33 Determinant 34 MatrixInverse 35 Modf 36 ModfStruct 37 FMin 38 UMin 39 SMin",
+    "40 FMax 41 UMax 42 SMax 43 FClamp 44 UClamp 45 SClamp 46 FMix 47 IMix 48 Step 49 SmoothStep 50 Fma 51 Frexp",
+    "52 FrexpStruct 53 Ldexp 54 PackSnorm4x8 55 PackUnorm4x8 56 PackSnorm2x16 57 PackUnorm2x16 58 PackHalf2x16",
+    "59 PackDouble2x32 60 UnpackSnorm2x16 61 UnpackUnorm2x16 62 UnpackHalf2x16 63 UnpackSnorm4x8 64 UnpackUnorm4x8",
+    "65 UnpackDouble2x32 66 Length 67 Distance 68 Cross 69 Normalize 70 FaceForward 71 Reflect 72 Refract 73 FindILsb",
+    "74 FindSMsb 75 FindUMsb 76 InterpolateAtCentroid 77 InterpolateAtSample 78 InterpolateAtOffset 79 NMin 80 NMax",
+    "81 NClamp"
+];
+fixed string[1]:CAPABILITIES = [
+    "1 Shader 50 ImageQuery 51 DerivativeControl 5379 DemoteToHelperInvocation"
+];
+fixed string[2]:STORAGE_CLASSES = [
+    "0 UniformConstant 1 Input 2 Uniform 3 Output 4 Workgroup 5 CrossWorkgroup 6 Private 7 Function 8 Generic",
+    "9 PushConstant 10 AtomicCounter 11 Image 12 StorageBuffer"
+];
+fixed string[2]:DECORATIONS = [
+    "2 Block 4 RowMajor 5 ColMajor 6 ArrayStride 7 MatrixStride 11 BuiltIn 14 Flat 24 NonWritable 25 NonReadable",
+    "30 Location 32 Index 33 Binding 34 DescriptorSet 35 Offset"
+];
+fixed string[2]:BUILT_INS = [
+    "0 Position 15 FragCoord 17 FrontFacing 22 FragDepth 24 NumWorkgroups 26 WorkgroupId 27 LocalInvocationId",
+    "28 GlobalInvocationId 29 LocalInvocationIndex 42 VertexIndex 43 InstanceIndex"
+];
+// How GLSL spells them, which names a variable that has no name of its own.
+fixed string[2]:GL_NAMES = [
+    "0 gl_Position 15 gl_FragCoord 17 gl_FrontFacing 22 gl_FragDepth 24 gl_NumWorkGroups 26 gl_WorkGroupID",
+    "27 gl_LocalInvocationID 28 gl_GlobalInvocationID 29 gl_LocalInvocationIndex 42 gl_VertexIndex 43 gl_InstanceIndex"
+];
+fixed string[1]:EXECUTION_MODELS = [
+    "0 Vertex 4 Fragment 5 GLCompute"
+];
+fixed string[1]:EXECUTION_MODES = [
+    "7 OriginUpperLeft 12 DepthReplacing 17 LocalSize 38 LocalSizeId"
+];
+fixed string[1]:DIMS = [
+    "0 1D 1 2D 2 3D 3 Cube"
+];
+fixed string[1]:IMAGE_FORMATS = [
+    "0 Unknown 2 Rgba16f 3 R32f 4 Rgba8 33 R32ui"
+];
+
+// Writes the name `table` has for `number`; false if it has none.
+func:put_known_name = bool(List<uint8>->:out, fixed string[]:table, uint32:number) never fails {
+    int64:rows = table.len;
+    int64:row = 0i64;
+    while (row < rows) decreases (rows - row) {
+        fixed uint8[]:b = string_bytes(table[row]);
+        int64:n = b.len;
+        int64:i = 0i64;
+        int64:v = 0i64;
+        bool:in_name = false;
+        bool:found = false;
+        while (i < n) decreases (n - i) {
+            uint8:c = b[i];
+            i = i +% 1i64;
+            if (c == 32u8) {
+                if (found) { pass true; }
+                in_name = !in_name;
+                if (in_name) { found = (v == (number => int64)); } else { v = 0i64; }
+            }
+            else if (found)      { drop list_push(out, c); }
+            else if (!in_name)   { v = v *% 10i64 +% (c => int64) -% 48i64; }
+        }
+        if (found) { pass true; }
+        row = row +% 1i64;
+    }
+    pass false;
+};
+
+// The same, or the number where there is no name.
+func:put_name_or_number = NIL(List<uint8>->:out, fixed string[]:table, uint32:number) never fails {
+    if (!(raw put_known_name(out, table, number))) { drop put_int(out, number => int64); }
+    pass NIL;
+};
+
+// --- Strings ---------------------------------------------------------------
+
+// Words of the string at `at`, with its NUL, or 0 if it does not end before `stop`.
+func:string_words = int64(fixed uint32[]:words, int64:at, int64:stop) never fails {
+    int64:p = at;
+    while ((p < stop) && (p < words.len)) decreases (stop - p) {
+        uint32:w = words[p];
+        p = p +% 1i64;
+        if (((w & 255u32) == 0u32) || ((w & 65280u32) == 0u32) || ((w & 16711680u32) == 0u32) || ((w >> 24u32) == 0u32)) {
+            pass (p -% at);
+        }
+    }
+    pass 0i64;
+};
+
+// Appends the characters of a string, up to its NUL.
+func:put_string = NIL(List<uint8>->:out, fixed uint32[]:words, int64:at, int64:stop, bool:escaped) never fails {
+    int64:p = at;
+    while ((p < stop) && (p < words.len)) decreases (stop - p) {
+        uint32:w = words[p];
+        p = p +% 1i64;
+        int64:k = 0i64;
+        while (k < 4i64) decreases (4i64 - k) {
+            uint8:c = ((w >> ((k *% 8i64) =>! uint32)) & 255u32) =>! uint8;
+            if (c == 0u8) { pass NIL; }
+            if (escaped && ((c == 34u8) || (c == 92u8))) { drop list_push(out, 92u8); }
+            drop list_push(out, c);
+            k = k +% 1i64;
+        }
+    }
+    pass NIL;
+};
+
+// --- Names of Ids ----------------------------------------------------------
+
+#[derive(Copy)]
+struct:IdName = {
+    int64:off;           // in `pool`
+    int64:len;
+    uint32:hash;
+    int64:next_suffix;   // of the next id that wants this name
+};
+
+// A source module of the text: `OpString` id, and its name and text in `texts`.
+#[derive(Copy)]
+struct:SourceFile = {
+    uint32:id;
+    int64:name_off;
+    int64:name_len;
+    int64:line_start;    // in `lines`
+    int64:line_count;
+};
+
+struct:SpirvReader = {
+    SpirvTextStyle:style;
+    int64:bound;
+    int64:stop;               // the words before it are instructions that can be read
+    List<int32>:name_of;      // per id: its entry in `names`, or -1
+    List<uint8>:number_kind;  // per id: how a number of its type is written
+    List<IdName>:names;
+    List<uint8>:pool;
+    List<int32>:slots;        // open-addressing table over `names`: entry + 1
+    List<SourceFile>:files;
+    List<uint8>:texts;
+    List<int64>:lines;        // where each source line starts in `texts`
+};
+
+fixed uint8:NUMBER_U32 = 0u8;
+fixed uint8:NUMBER_I32 = 1u8;
+fixed uint8:NUMBER_F32 = 2u8;
+
+func:name_hash = uint32(fixed uint8[]:b) never fails {
+    uint32:h = 2166136261u32;
+    int64:n = b.len;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        h = (h ^ (b[i] => uint32)) *% 16777619u32;
+        h = h ^ (h >> 15u32);
+        i = i +% 1i64;
+    }
+    pass h;
+};
+
+// Entry of the name `b`, or -1.
+func:find_name = int64(SpirvReader->:rd, uint32:h, fixed uint8[]:b) never fails {
+    int64:cap = rd.slots.count;
+    int64:pos = (h => int64) & (cap -% 1i64);
+    int64:left = cap;
+    while (left > 0i64) decreases left {
+        left = left -% 1i64;
+        int64:e = (rd.slots[pos] => int64) -% 1i64;
+        if (e < 0i64) { pass -1i64; }
+        IdName:nm = rd.names[e];
+        if ((nm.hash == h) && (nm.len == b.len)) {
+            bool:same = true;
+            int64:i = 0i64;
+            while ((i < b.len) && same) decreases (b.len - i) {
+                if (rd.pool[nm.off +% i] != b[i]) { same = false; }
+                i = i +% 1i64;
+            }
+            if (same) { pass e; }
+        }
+        pos = (pos +% 1i64) & (cap -% 1i64);
+    }
+    pass -1i64;
+};
+
+func:put_slot = NIL(List<int32>->:slots, uint32:h, int64:entry) never fails {
+    int64:cap = slots.count;
+    int64:pos = (h => int64) & (cap -% 1i64);
+    int64:left = cap;
+    while (left > 0i64) decreases left {
+        left = left -% 1i64;
+        if ((<-slots)[pos] == 0i32) { (<-slots)[pos] = (entry +% 1i64) =>! int32; pass NIL; }
+        pos = (pos +% 1i64) & (cap -% 1i64);
+    }
+    pass NIL;
+};
+
+func:zero_slots = List<int32>(int64:n) never fails {
+    List<int32>:out = raw list_init::<int32>(n);
+    while (out.count < n) decreases (n - out.count) { drop list_push(@out, 0i32); }
+    pass out;
+};
+
+// Adds a name no entry has yet, and gives it to `id`.
+func:add_name = NIL(SpirvReader->:rd, int64:id, uint32:h, fixed uint8[]:b) never fails {
+    int64:e = rd.names.count;
+    int64:off = rd.pool.count;
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        drop list_push(@rd.pool, b[i]);
+        i = i +% 1i64;
+    }
+    drop list_push(@rd.names, IdName{ off: off, len: b.len, hash: h, next_suffix: 0i64 });
+    rd.name_of[id] = e =>! int32;
+    if ((rd.names.count *% 2i64) > rd.slots.count) {
+        List<int32>:grown = raw zero_slots(rd.slots.count *% 2i64);
+        int64:k = 0i64;
+        while (k < rd.names.count) decreases (rd.names.count - k) {
+            drop put_slot(@grown, rd.names[k].hash, k);
+            k = k +% 1i64;
+        }
+        rd.slots = move(grown);
+    } else {
+        drop put_slot(@rd.slots, h, e);
+    }
+    pass NIL;
+};
+
+// Names `id`, unless it has a name: `want` with every character a name cannot have as `_`, and `_0`, `_1`, ... after
+// it if another id has that name.
+func:save_name = NIL(SpirvReader->:rd, uint32:id_word, List<uint8>->:want) never fails {
+    int64:id = id_word => int64;
+    if ((id <= 0i64) || (id >= rd.name_of.count)) { pass NIL; }
+    if (rd.name_of[id] >= 0i32) { pass NIL; }
+    List<uint8>:nm = raw list_init::<uint8>(32i64);
+    int64:n = is (want.count > MAX_NAME) : MAX_NAME : want.count;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        uint8:c = (<-want)[i];
+        bool:ok = ((c >= 48u8) && (c <= 57u8)) || ((c >= 65u8) && (c <= 90u8)) || ((c >= 97u8) && (c <= 122u8)) || (c == 95u8);
+        drop list_push(@nm, is (ok) : c : 95u8);
+        i = i +% 1i64;
+    }
+    if (n == 0i64) { drop put(@nm, "_"); }
+    uint32:h = raw name_hash(nm[0i64...nm.count]);
+    int64:taken = raw find_name(rd, h, nm[0i64...nm.count]);
+    if (taken < 0i64) { drop add_name(rd, id, h, nm[0i64...nm.count]); pass NIL; }
+
+    int64:base = nm.count;
+    int64:tries = rd.names.count +% 1i64;
+    while (tries > 0i64) decreases tries {
+        tries = tries -% 1i64;
+        List<uint8>:cand = raw list_init::<uint8>(32i64);
+        drop put_text(@cand, @nm);
+        drop put(@cand, "_");
+        drop put_int(@cand, rd.names[taken].next_suffix);
+        rd.names[taken].next_suffix = rd.names[taken].next_suffix +% 1i64;
+        uint32:ch = raw name_hash(cand[0i64...cand.count]);
+        if ((raw find_name(rd, ch, cand[0i64...cand.count])) < 0i64) {
+            drop add_name(rd, id, ch, cand[0i64...cand.count]);
+            pass NIL;
+        }
+    }
+    pass NIL;
+};
+
+// The name of `id`, or its number.
+func:put_id_name = NIL(SpirvReader->:rd, List<uint8>->:out, uint32:id_word) never fails {
+    int64:id = id_word => int64;
+    if ((id > 0i64) && (id < rd.name_of.count)) {
+        int64:e = rd.name_of[id] => int64;
+        if (e >= 0i64) {
+            IdName:nm = rd.names[e];
+            int64:i = 0i64;
+            while (i < nm.len) decreases (nm.len - i) {
+                uint8:c = rd.pool[nm.off +% i];
+                drop list_push(out, c);
+                i = i +% 1i64;
+            }
+            pass NIL;
+        }
+    }
+    drop put_int(out, id);
+    pass NIL;
+};
+
+func:number_kind_of = uint8(SpirvReader->:rd, uint32:id_word) never fails {
+    int64:id = id_word => int64;
+    if ((id <= 0i64) || (id >= rd.number_kind.count)) { pass NUMBER_U32; }
+    pass rd.number_kind[id];
+};
+
+func:put_typed_number = NIL(List<uint8>->:out, uint8:kind, uint32:bits) never fails {
+    if (kind == NUMBER_F32) { drop put_f32(out, bits); pass NIL; }
+    int64:v = bits => int64;
+    if ((kind == NUMBER_I32) && (v >= 2147483648i64)) { v = v -% 4294967296i64; }
+    drop put_int(out, v);
+    pass NIL;
+};
+
+// What the instruction at `pc` says about the names of ids, in the order `spirv-dis` looks at it.
+func:learn_names = NIL(SpirvReader->:rd, fixed uint32[]:words, int64:pc, int64:wc, uint32:op, uint32:res_id) never fails {
+    List<uint8>:nm = raw list_init::<uint8>(32i64);
+    if ((op == OP_NAME) && (wc >= 3i64)) {
+        drop put_string(@nm, words, pc +% 2i64, pc +% wc, false);
+        drop save_name(rd, words[pc +% 1i64], @nm);
+        pass NIL;
+    }
+    if ((op == OP_DECORATE) && (wc >= 4i64)) {
+        if (words[pc +% 2i64] != DEC_BUILTIN) { pass NIL; }
+        if (raw put_known_name(@nm, GL_NAMES[0i64...2i64], words[pc +% 3i64])) { drop save_name(rd, words[pc +% 1i64], @nm); }
+        pass NIL;
+    }
+    if (res_id == 0u32) { pass NIL; }
+    if (op == OP_TYPE_VOID)         { drop put(@nm, "void"); }
+    else if (op == OP_TYPE_BOOL)    { drop put(@nm, "bool"); }
+    else if ((op == OP_TYPE_INT) && (wc >= 4i64)) {
+        bool:signed = (words[pc +% 3i64] != 0u32);
+        uint32:width = words[pc +% 2i64];
+        drop put(@nm, is (signed) : "int" : "uint");
+        if (width != 32u32) { drop put_int(@nm, width => int64); }
+        if (signed && (width == 32u32)) { rd.number_kind[res_id => int64] = NUMBER_I32; }
+    }
+    else if ((op == OP_TYPE_FLOAT) && (wc >= 3i64)) {
+        uint32:width = words[pc +% 2i64];
+        if (width == 32u32) { drop put(@nm, "float"); rd.number_kind[res_id => int64] = NUMBER_F32; }
+        else if (width == 16u32) { drop put(@nm, "half"); }
+        else if (width == 64u32) { drop put(@nm, "double"); }
+        else { drop put(@nm, "fp"); drop put_int(@nm, width => int64); }
+    }
+    else if (((op == OP_TYPE_VECTOR) || (op == OP_TYPE_MATRIX)) && (wc >= 4i64)) {
+        drop put(@nm, is (op == OP_TYPE_VECTOR) : "v" : "mat");
+        drop put_int(@nm, words[pc +% 3i64] => int64);
+        drop put_id_name(rd, @nm, words[pc +% 2i64]);
+    }
+    else if ((op == OP_TYPE_ARRAY) && (wc >= 4i64)) {
+        drop put(@nm, "_arr_");
+        drop put_id_name(rd, @nm, words[pc +% 2i64]);
+        drop put(@nm, "_");
+        drop put_id_name(rd, @nm, words[pc +% 3i64]);
+    }
+    else if ((op == OP_TYPE_RUNTIME_ARRAY) && (wc >= 3i64)) {
+        drop put(@nm, "_runtimearr_");
+        drop put_id_name(rd, @nm, words[pc +% 2i64]);
+    }
+    else if ((op == OP_TYPE_POINTER) && (wc >= 4i64)) {
+        drop put(@nm, "_ptr_");
+        drop put_name_or_number(@nm, STORAGE_CLASSES[0i64...2i64], words[pc +% 2i64]);
+        drop put(@nm, "_");
+        drop put_id_name(rd, @nm, words[pc +% 3i64]);
+    }
+    else if (op == OP_TYPE_STRUCT)    { drop put(@nm, "_struct_"); drop put_int(@nm, res_id => int64); }
+    else if (op == OP_CONSTANT_TRUE)  { drop put(@nm, "true"); }
+    else if (op == OP_CONSTANT_FALSE) { drop put(@nm, "false"); }
+    else if ((op == OP_CONSTANT) && (wc >= 4i64)) {
+        drop put_id_name(rd, @nm, words[pc +% 1i64]);
+        drop put(@nm, "_");
+        int64:from = nm.count;
+        drop put_typed_number(@nm, raw number_kind_of(rd, words[pc +% 1i64]), words[pc +% 3i64]);
+        int64:i = from;
+        while (i < nm.count) decreases (nm.count - i) {
+            if (nm[i] == 45u8) { nm[i] = 110u8; }      // `n` for a minus
+            i = i +% 1i64;
+        }
+    }
+    else { drop put_int(@nm, res_id => int64); }
+    drop save_name(rd, res_id, @nm);
+    pass NIL;
+};
+
+// --- Source Text -----------------------------------------------------------
+
+func:file_index = int64(SpirvReader->:rd, uint32:id) never fails {
+    int64:n = rd.files.count;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        if (rd.files[i].id == id) { pass i; }
+        i = i +% 1i64;
+    }
+    pass -1i64;
+};
+
+// `OpString`, `OpSource` and `OpSourceContinued`.
+func:learn_source = NIL(SpirvReader->:rd, fixed uint32[]:words, int64:pc, int64:wc, uint32:op) never fails {
+    if ((op == OP_STRING) && (wc >= 3i64)) {
+        int64:off = rd.texts.count;
+        drop put_string(@rd.texts, words, pc +% 2i64, pc +% wc, false);
+        drop list_push(@rd.files, SourceFile{
+            id: words[pc +% 1i64], name_off: off, name_len: rd.texts.count -% off, line_start: 0i64, line_count: 0i64
+        });
+        pass NIL;
+    }
+    int64:fi = rd.files.count -% 1i64;
+    int64:from = pc +% 1i64;
+    if ((op == OP_SOURCE) && (wc >= 5i64)) {
+        fi = raw file_index(rd, words[pc +% 3i64]);
+        if (fi < 0i64) { pass NIL; }
+        from = pc +% 4i64;
+        rd.files[fi].line_start = rd.lines.count;
+        rd.files[fi].line_count = 0i64;
+        drop list_push(@rd.lines, rd.texts.count);
+        // The rest of the text follows directly, so this file is the last one with lines.
+        SourceFile:last = rd.files[fi];
+        rd.files[fi] = rd.files[rd.files.count -% 1i64];
+        rd.files[rd.files.count -% 1i64] = last;
+        fi = rd.files.count -% 1i64;
+    } else {
+        if ((op != OP_SOURCE_CONTINUED) || (fi < 0i64)) { pass NIL; }
+        if (rd.lines.count == 0i64) { pass NIL; }
+        // Take back the end of the text so far.
+        discard(raw list_pop(@rd.lines));
+    }
+    int64:at = rd.texts.count;
+    drop put_string(@rd.texts, words, from, pc +% wc, false);
+    while (at < rd.texts.count) decreases (rd.texts.count - at) {
+        if (rd.texts[at] == 10u8) { drop list_push(@rd.lines, at +% 1i64); }
+        at = at +% 1i64;
+    }
+    drop list_push(@rd.lines, rd.texts.count +% 1i64);
+    rd.files[fi].line_count = rd.lines.count -% rd.files[fi].line_start -% 1i64;
+    pass NIL;
+};
+
+// `NAME:LINE`, and the line itself without the spaces around it when `with_text` and the module has it.
+func:put_place = NIL(SpirvReader->:rd, List<uint8>->:out, uint32:file_id, uint32:line, bool:with_text) never fails {
+    int64:fi = raw file_index(rd, file_id);
+    if (fi < 0i64) { drop put(out, "?:"); drop put_int(out, line => int64); pass NIL; }
+    SourceFile:f = rd.files[fi];
+    int64:i = 0i64;
+    while (i < f.name_len) decreases (f.name_len - i) {
+        uint8:c = rd.texts[f.name_off +% i];
+        drop list_push(out, c);
+        i = i +% 1i64;
+    }
+    drop put(out, ":");
+    drop put_int(out, line => int64);
+    int64:ln = line => int64;
+    if ((!with_text) || (ln < 1i64) || (ln > f.line_count)) { pass NIL; }
+    int64:from = rd.lines[f.line_start +% ln -% 1i64];
+    int64:stop = rd.lines[f.line_start +% ln] -% 1i64;
+    while ((from < stop) && (rd.texts[from] <= 32u8)) decreases (stop - from) { from = from +% 1i64; }
+    while ((from < stop) && (rd.texts[stop -% 1i64] <= 32u8)) decreases (stop - from) { stop = stop -% 1i64; }
+    if (from < stop) { drop put(out, ": "); }
+    while (from < stop) decreases (stop - from) {
+        uint8:c = rd.texts[from];
+        drop list_push(out, c);
+        from = from +% 1i64;
+    }
+    pass NIL;
+};
+
+// --- Reading ---------------------------------------------------------------
+
+// Reads the whole module once: where it stops being SPIR-V, the names of its ids, its source text.
+func:read_module = SpirvReader(fixed uint32[]:words, SpirvTextStyle:style) never fails {
+    int64:n = words.len;
+    SpirvReader:rd = SpirvReader{
+        style: style, bound: 0i64, stop: 0i64,
+        name_of: raw list_init::<int32>(1i64),
+        number_kind: raw list_init::<uint8>(1i64),
+        names: raw list_init::<IdName>(64i64),
+        pool: raw list_init::<uint8>(1024i64),
+        slots: raw zero_slots(256i64),
+        files: raw list_init::<SourceFile>(2i64),
+        texts: raw list_init::<uint8>(1024i64),
+        lines: raw list_init::<int64>(64i64)
+    };
+    if (n < SPIRV_HEADER_WORDS) { pass rd; }
+    if (words[0i64] != SPIRV_MAGIC) { pass rd; }
+    int64:bound = words[3i64] => int64;
+    if ((bound < 1i64) || (bound > MAX_IDS)) { pass rd; }
+    rd.bound = bound;
+    while (rd.name_of.count < bound) decreases (bound - rd.name_of.count) {
+        drop list_push(@rd.name_of, -1i32);
+        drop list_push(@rd.number_kind, NUMBER_U32);
+    }
+
+    int64:pc = SPIRV_HEADER_WORDS;
+    while (pc < n) decreases (n - pc) {
+        rd.stop = pc;
+        uint32:op = words[pc] & 65535u32;
+        int64:wc = (words[pc] >> 16u32) => int64;
+        if ((wc < 1i64) || (wc > (n -% pc))) { pass rd; }
+        SpirvOpShape:sh = raw spirv_op_shape(op);
+        if (sh.known && (!(raw spirv_word_count_ok(sh, wc)))) { pass rd; }
+
+        uint32:res_id = 0u32;
+        uint32:ty = 0u32;
+        int64:at = 1i64;                // the word asked for: a string counts as one
+        int64:p = pc +% 1i64;
+        int64:stop = pc +% wc;
+        while (p < stop) decreases (stop - p) {
+            SpirvWordKind:wk = raw spirv_word_kind(op, sh, at);
+            at = at +% 1i64;
+            if (wk == SpirvWordKind.Nothing) { pass rd; }
+            if (wk == SpirvWordKind.Text) {
+                int64:sw = raw string_words(words, p, stop);
+                if (sw < 1i64) { pass rd; }
+                p = p +% sw;
+                continue;
+            }
+            if ((wk == SpirvWordKind.Id) || (wk == SpirvWordKind.TypeId) || (wk == SpirvWordKind.ResultId)) {
+                int64:id = words[p] => int64;
+                if ((id < 1i64) || (id >= bound)) { pass rd; }
+                if (wk == SpirvWordKind.ResultId) { res_id = words[p]; }
+                if (wk == SpirvWordKind.TypeId)   { ty = words[p]; }
+            }
+            p = p +% 1i64;
+        }
+        if ((res_id != 0u32) && (ty != 0u32)) {
+            uint8:nk = rd.number_kind[ty => int64];
+            rd.number_kind[res_id => int64] = nk;
+        }
+        if (style != SpirvTextStyle.RawIds) { drop learn_names(@rd, words, pc, wc, op, res_id); }
+        else if ((op == OP_TYPE_INT) && (words[pc +% 3i64] == 1u32) && (words[pc +% 2i64] == 32u32)) { rd.number_kind[res_id => int64] = NUMBER_I32; }
+        else if ((op == OP_TYPE_FLOAT) && (words[pc +% 2i64] == 32u32)) { rd.number_kind[res_id => int64] = NUMBER_F32; }
+        if ((op == OP_STRING) || (op == OP_SOURCE) || (op == OP_SOURCE_CONTINUED)) { drop learn_source(@rd, words, pc, wc, op); }
+        pc = stop;
+    }
+    rd.stop = n;
+    pass rd;
+};
+
+// --- Writing ---------------------------------------------------------------
+
+// Bits a `Mask` of this opcode can have, in order.
+func:put_mask = NIL(List<uint8>->:out, uint32:op, uint32:v) never fails {
+    if (v == 0u32) { drop put(out, "None"); pass NIL; }
+    if ((op == OP_IMAGE_SAMPLE_EXPLICIT_LOD) || (op == OP_IMAGE_FETCH)) {
+        if (v == 2u32) { drop put(out, "Lod"); pass NIL; }
+    }
+    drop put_int(out, v => int64);
+    pass NIL;
+};
+
+func:put_word = NIL(SpirvReader->:rd, List<uint8>->:out, fixed uint32[]:words, int64:pc, int64:p, int64:stop, SpirvWordKind:wk, uint32:op) never fails {
+    uint32:w = words[p];
+    pick (wk) {
+        (SpirvWordKind.TypeId)        { drop put(out, "%"); drop put_id_name(rd, out, w); },
+        (SpirvWordKind.ResultId)      { drop put(out, "%"); drop put_id_name(rd, out, w); },
+        (SpirvWordKind.Id)            { drop put(out, "%"); drop put_id_name(rd, out, w); },
+        (SpirvWordKind.Text)          { drop put(out, "\""); drop put_string(out, words, p, stop, true); drop put(out, "\""); },
+        (SpirvWordKind.Capability)    { drop put_name_or_number(out, CAPABILITIES[0i64...1i64], w); },
+        (SpirvWordKind.Addressing)    { drop put(out, is (w == 0u32) : "Logical" : "?"); },
+        (SpirvWordKind.Memory)        { drop put(out, is (w == 1u32) : "GLSL450" : "?"); },
+        (SpirvWordKind.ExecModel)     { drop put_name_or_number(out, EXECUTION_MODELS[0i64...1i64], w); },
+        (SpirvWordKind.ExecMode)      { drop put_name_or_number(out, EXECUTION_MODES[0i64...1i64], w); },
+        (SpirvWordKind.Decoration)    { drop put_name_or_number(out, DECORATIONS[0i64...2i64], w); },
+        (SpirvWordKind.DecorationValue) {
+            if (words[p -% 1i64] == DEC_BUILTIN) { drop put_name_or_number(out, BUILT_INS[0i64...2i64], w); }
+            else { drop put_int(out, w => int64); }
+        },
+        (SpirvWordKind.StorageClass)  { drop put_name_or_number(out, STORAGE_CLASSES[0i64...2i64], w); },
+        (SpirvWordKind.Dim)           { drop put_name_or_number(out, DIMS[0i64...1i64], w); },
+        (SpirvWordKind.Format)        { drop put_name_or_number(out, IMAGE_FORMATS[0i64...1i64], w); },
+        (SpirvWordKind.Mask)          { drop put_mask(out, op, w); },
+        (SpirvWordKind.ImageOperands) { drop put_mask(out, op, w); },
+        (SpirvWordKind.ExtInst)       { drop put_name_or_number(out, GLSL_NAMES[0i64...9i64], w); },
+        (SpirvWordKind.ConstantValue) { drop put_typed_number(out, raw number_kind_of(rd, words[pc +% 1i64]), w); },
+        (SpirvWordKind.CaseValue)     { drop put_typed_number(out, raw number_kind_of(rd, words[pc +% 1i64]), w); },
+        (SpirvWordKind.Language)      { drop put(out, is (w == 0u32) : "Unknown" : "?"); },
+        (SpirvWordKind.Number)        { drop put_int(out, w => int64); },
+        (SpirvWordKind.Nothing)       { drop put(out, "?"); }
+    }
+    pass NIL;
+};
+
+// One line: `%result = OpCode operands`, the opcode at column 16 as `spirv-dis` has it.
+func:put_instruction = NIL(SpirvReader->:rd, List<uint8>->:out, fixed uint32[]:words, int64:pc) never fails {
+    uint32:op = words[pc] & 65535u32;
+    int64:stop = pc +% ((words[pc] >> 16u32) => int64);
+    SpirvOpShape:sh = raw spirv_op_shape(op);
+    int64:pad = 15i64;
+    if (sh.known && sh.has_result) {
+        List<uint8>:nm = raw list_init::<uint8>(32i64);
+        drop put_id_name(rd, @nm, words[pc +% (is (sh.has_type) : 2i64 : 1i64)]);
+        pad = 11i64 -% nm.count;
+        while (pad > 0i64) decreases pad { pad = pad -% 1i64; drop put(out, " "); }
+        drop put(out, "%");
+        drop put_text(out, @nm);
+        drop put(out, " = ");
+    }
+    while (pad > 0i64) decreases pad { pad = pad -% 1i64; drop put(out, " "); }
+    drop put(out, "Op");
+    if (!(raw put_known_name(out, OP_NAMES[0i64...21i64], op))) { drop put(out, "Unknown("); drop put_int(out, op => int64); drop put(out, ")"); }
+
+    int64:at = 1i64;
+    int64:p = pc +% 1i64;
+    while (p < stop) decreases (stop - p) {
+        SpirvWordKind:wk = raw spirv_word_kind(op, sh, at);
+        at = at +% 1i64;
+        if (wk != SpirvWordKind.ResultId) {
+            drop put(out, " ");
+            drop put_word(rd, out, words, pc, p, stop, wk, op);
+        }
+        int64:step = 1i64;
+        if (wk == SpirvWordKind.Text) { step = raw string_words(words, p, stop); }
+        p = p +% (is (step < 1i64) : 1i64 : step);
+    }
+    drop put(out, "\n");
+    pass NIL;
+};
+
+func:put_header = NIL(List<uint8>->:out, fixed uint32[]:words) never fails {
+    drop put(out, "; SPIR-V\n; Version: ");
+    drop put_int(out, ((words[1i64] >> 16u32) & 255u32) => int64);
+    drop put(out, ".");
+    drop put_int(out, ((words[1i64] >> 8u32) & 255u32) => int64);
+    drop put(out, "\n; Generator: ");
+    uint32:tool = words[2i64] >> 16u32;
+    if (tool == 0u32) { drop put(out, "Khronos"); } else { drop put(out, "Unknown("); drop put_int(out, tool => int64); drop put(out, ")"); }
+    drop put(out, "; ");
+    drop put_int(out, (words[2i64] & 65535u32) => int64);
+    drop put(out, "\n; Bound: ");
+    drop put_int(out, words[3i64] => int64);
+    drop put(out, "\n; Schema: ");
+    drop put_int(out, words[4i64] => int64);
+    drop put(out, "\n");
+    pass NIL;
+};
+
+// Where the instructions being written come from.
+#[derive(Copy)]
+struct:Place = { uint32:file; uint32:line; };
+
+// Moves `at` along with the instruction at `pc`: an `OpLine` holds until the next one or the end of its block.
+func:follow_place = Place(Place:at, fixed uint32[]:words, int64:pc, uint32:op) never fails {
+    if ((op == OP_LINE) && ((pc +% 2i64) < words.len)) { pass Place{ file: words[pc +% 1i64], line: words[pc +% 2i64] }; }
+    if ((op == OP_LABEL) || (op == OP_FUNCTION) || (op == OP_FUNCTION_END)) { pass Place{ file: 0u32, line: 0u32 }; }
+    pass at;
+};
+
+pub func:disassemble_spirv = SpirvText(fixed uint32[]:words, SpirvTextStyle:style) never fails {
+    SpirvReader:rd = raw read_module(words, style);
+    List<uint8>:out = raw list_init::<uint8>(4096i64);
+    if (rd.bound == 0i64) { pass SpirvText{ text: raw to_text(@out), bad_word: 0i64 }; }
+    drop put_header(@out, words);
+
+    Place:here = Place{ file: 0u32, line: 0u32 };
+    Place:shown = here;
+    int64:pc = SPIRV_HEADER_WORDS;
+    while ((pc < rd.stop) && (out.count < MAX_TEXT)) decreases (rd.stop - pc) {
+        uint32:op = words[pc] & 65535u32;
+        int64:wc = (words[pc] >> 16u32) => int64;
+        bool:skip = false;
+        if (style == SpirvTextStyle.Source) {
+            here = raw follow_place(here, words, pc, op);
+            skip = (op == OP_LINE) || (op == OP_NAME) || (op == OP_STRING) || (op == OP_SOURCE) || (op == OP_SOURCE_CONTINUED);
+            if ((!skip) && (here.line != 0u32) && ((here.line != shown.line) || (here.file != shown.file))) {
+                drop put(@out, "               ; ");
+                drop put_place(@rd, @out, here.file, here.line, true);
+                drop put(@out, "\n");
+                shown = here;
+            }
+        }
+        if (!skip) { drop put_instruction(@rd, @out, words, pc); }
+        pc = pc +% (is (wc < 1i64) : 1i64 : wc);
+    }
+    int64:bad = is (pc < words.len) : pc : -1i64;
+    if (bad >= 0i64) {
+        drop put(@out, is (pc < rd.stop) : "; the text is too long: it stops before word " : "; not SPIR-V from word ");
+        drop put_int(@out, bad);
+        drop put(@out, "\n");
+    }
+    pass SpirvText{ text: raw to_text(@out), bad_word: bad };
+};
+
+// The instructions that line `line` of the source module `file` became, in the style `Names`; "" if there are none, or
+// if the module has no debug information.
+pub func:disassemble_source_line = string(fixed uint32[]:words, string:file, int64:line) never fails {
+    SpirvReader:rd = raw read_module(words, SpirvTextStyle.Names);
+    List<uint8>:out = raw list_init::<uint8>(1024i64);
+    fixed uint8[]:want = string_bytes(file);
+    Place:here = Place{ file: 0u32, line: 0u32 };
+    int64:pc = SPIRV_HEADER_WORDS;
+    while ((pc < rd.stop) && (out.count < MAX_TEXT)) decreases (rd.stop - pc) {
+        uint32:op = words[pc] & 65535u32;
+        int64:wc = (words[pc] >> 16u32) => int64;
+        here = raw follow_place(here, words, pc, op);
+        if ((op != OP_LINE) && (here.line != 0u32) && ((here.line => int64) == line)) {
+            int64:fi = raw file_index(@rd, here.file);
+            bool:same = (fi >= 0i64);
+            if (same) {
+                SourceFile:f = rd.files[fi];
+                same = (f.name_len == want.len);
+                int64:i = 0i64;
+                while (same && (i < want.len)) decreases (want.len - i) {
+                    if (rd.texts[f.name_off +% i] != want[i]) { same = false; }
+                    i = i +% 1i64;
+                }
+            }
+            if (same) { drop put_instruction(@rd, @out, words, pc); }
+        }
+        pc = pc +% (is (wc < 1i64) : 1i64 : wc);
+    }
+    pass raw to_text(@out);
+};

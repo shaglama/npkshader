@@ -1,0 +1,52 @@
+; SPIR-V
+; Version: 1.6
+; Generator: Khronos; 0
+; Bound: 38
+; Schema: 0
+               OpCapability Shader
+          %1 = OpExtInstImport "GLSL.std.450"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Vertex %2 "main" %gl_VertexIndex %gl_Position %12
+               OpDecorate %gl_VertexIndex BuiltIn VertexIndex
+               OpDecorate %gl_Position BuiltIn Position
+               OpDecorate %12 Location 0
+       %uint = OpTypeInt 32 0
+%_ptr_Input_uint = OpTypePointer Input %uint
+%gl_VertexIndex = OpVariable %_ptr_Input_uint Input
+      %float = OpTypeFloat 32
+    %v4float = OpTypeVector %float 4
+%_ptr_Output_v4float = OpTypePointer Output %v4float
+%gl_Position = OpVariable %_ptr_Output_v4float Output
+    %v2float = OpTypeVector %float 2
+%_ptr_Output_v2float = OpTypePointer Output %v2float
+         %12 = OpVariable %_ptr_Output_v2float Output
+       %void = OpTypeVoid
+         %14 = OpTypeFunction %void
+     %uint_1 = OpConstant %uint 1
+     %uint_2 = OpConstant %uint 2
+    %float_2 = OpConstant %float 2
+   %float_n1 = OpConstant %float -1
+    %float_0 = OpConstant %float 0
+    %float_1 = OpConstant %float 1
+ %_struct_34 = OpTypeStruct %v4float %v2float
+          %2 = OpFunction %void None %14
+         %15 = OpLabel
+         %16 = OpLoad %uint %gl_VertexIndex
+         %19 = OpShiftLeftLogical %uint %16 %uint_1
+         %20 = OpBitwiseAnd %uint %19 %uint_2
+         %21 = OpBitwiseAnd %uint %16 %uint_2
+         %24 = OpConvertUToF %float %20
+         %25 = OpFMul %float %24 %float_2
+         %26 = OpFAdd %float %25 %float_n1
+         %27 = OpConvertUToF %float %21
+         %28 = OpFMul %float %27 %float_2
+         %29 = OpFAdd %float %28 %float_n1
+         %32 = OpCompositeConstruct %v4float %26 %29 %float_0 %float_1
+         %33 = OpCompositeConstruct %v2float %24 %27
+         %35 = OpCompositeConstruct %_struct_34 %32 %33
+         %36 = OpCompositeExtract %v4float %35 0
+               OpStore %gl_Position %36
+         %37 = OpCompositeExtract %v2float %35 1
+               OpStore %12 %37
+               OpReturn
+               OpFunctionEnd

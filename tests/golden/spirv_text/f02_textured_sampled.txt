@@ -1,0 +1,81 @@
+; SPIR-V
+; Version: 1.6
+; Generator: Khronos; 0
+; Bound: 56
+; Schema: 0
+               OpCapability Shader
+          %1 = OpExtInstImport "GLSL.std.450"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Fragment %2 "fs_main" %6 %9 %16 %29 %33
+               OpExecutionMode %2 OriginUpperLeft
+               OpDecorate %6 Location 0
+               OpDecorate %9 Location 0
+               OpMemberDecorate %_struct_14 0 Offset 0
+               OpMemberDecorate %_struct_14 1 Offset 8
+               OpMemberDecorate %_struct_14 2 Offset 16
+               OpDecorate %_struct_14 Block
+               OpDecorate %16 DescriptorSet 0
+               OpDecorate %16 Binding 0
+               OpDecorate %29 DescriptorSet 0
+               OpDecorate %29 Binding 1
+               OpDecorate %33 DescriptorSet 0
+               OpDecorate %33 Binding 2
+      %float = OpTypeFloat 32
+    %v2float = OpTypeVector %float 2
+%_ptr_Input_v2float = OpTypePointer Input %v2float
+          %6 = OpVariable %_ptr_Input_v2float Input
+    %v4float = OpTypeVector %float 4
+%_ptr_Output_v4float = OpTypePointer Output %v4float
+          %9 = OpVariable %_ptr_Output_v4float Output
+       %void = OpTypeVoid
+         %11 = OpTypeFunction %void
+ %_struct_14 = OpTypeStruct %v2float %v2float %float
+%_ptr_Uniform__struct_14 = OpTypePointer Uniform %_struct_14
+         %16 = OpVariable %_ptr_Uniform__struct_14 Uniform
+       %uint = OpTypeInt 32 0
+     %uint_0 = OpConstant %uint 0
+%_ptr_Uniform_v2float = OpTypePointer Uniform %v2float
+     %uint_1 = OpConstant %uint 1
+         %27 = OpTypeImage %float 2D 0 0 0 1 Unknown
+%_ptr_UniformConstant_27 = OpTypePointer UniformConstant %27
+         %29 = OpVariable %_ptr_UniformConstant_27 UniformConstant
+         %31 = OpTypeSampler
+%_ptr_UniformConstant_31 = OpTypePointer UniformConstant %31
+         %33 = OpVariable %_ptr_UniformConstant_31 UniformConstant
+         %35 = OpTypeSampledImage %27
+    %v3float = OpTypeVector %float 3
+     %uint_2 = OpConstant %uint 2
+%_ptr_Uniform_float = OpTypePointer Uniform %float
+         %49 = OpTypeFunction %v3float %v3float
+    %float_1 = OpConstant %float 1
+         %53 = OpConstantComposite %v3float %float_1 %float_1 %float_1
+          %2 = OpFunction %void None %11
+         %12 = OpLabel
+         %13 = OpLoad %v2float %6
+         %20 = OpAccessChain %_ptr_Uniform_v2float %16 %uint_0
+         %21 = OpLoad %v2float %20
+         %22 = OpFMul %v2float %13 %21
+         %24 = OpAccessChain %_ptr_Uniform_v2float %16 %uint_1
+         %25 = OpLoad %v2float %24
+         %26 = OpFAdd %v2float %22 %25
+         %30 = OpLoad %27 %29
+         %34 = OpLoad %31 %33
+         %36 = OpSampledImage %35 %30 %34
+         %37 = OpImageSampleImplicitLod %v4float %36 %26
+         %39 = OpVectorShuffle %v3float %37 %37 0 1 2
+         %42 = OpAccessChain %_ptr_Uniform_float %16 %uint_2
+         %43 = OpLoad %float %42
+         %44 = OpVectorTimesScalar %v3float %39 %43
+         %46 = OpFunctionCall %v3float %45 %44
+         %47 = OpCompositeExtract %float %37 3
+         %48 = OpCompositeConstruct %v4float %46 %47
+               OpStore %9 %48
+               OpReturn
+               OpFunctionEnd
+         %45 = OpFunction %v3float None %49
+         %50 = OpFunctionParameter %v3float
+         %51 = OpLabel
+         %54 = OpFAdd %v3float %53 %50
+         %55 = OpFDiv %v3float %50 %54
+               OpReturnValue %55
+               OpFunctionEnd

@@ -1,0 +1,66 @@
+; SPIR-V
+; Version: 1.6
+; Generator: Khronos; 0
+; Bound: 39
+; Schema: 0
+               OpCapability Shader
+               OpCapability DemoteToHelperInvocation
+          %1 = OpExtInstImport "GLSL.std.450"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Fragment %2 "fs_main" %6 %9 %31 %19 %23
+               OpExecutionMode %2 OriginUpperLeft
+               OpDecorate %6 Location 0
+               OpDecorate %9 Location 0
+               OpDecorate %19 DescriptorSet 0
+               OpDecorate %19 Binding 1
+               OpDecorate %23 DescriptorSet 0
+               OpDecorate %23 Binding 2
+               OpMemberDecorate %_struct_29 0 Offset 0
+               OpDecorate %_struct_29 Block
+               OpDecorate %31 DescriptorSet 0
+               OpDecorate %31 Binding 0
+      %float = OpTypeFloat 32
+    %v2float = OpTypeVector %float 2
+%_ptr_Input_v2float = OpTypePointer Input %v2float
+          %6 = OpVariable %_ptr_Input_v2float Input
+    %v4float = OpTypeVector %float 4
+%_ptr_Output_v4float = OpTypePointer Output %v4float
+          %9 = OpVariable %_ptr_Output_v4float Output
+       %void = OpTypeVoid
+         %11 = OpTypeFunction %void
+         %17 = OpTypeImage %float 2D 0 0 0 1 Unknown
+%_ptr_UniformConstant_17 = OpTypePointer UniformConstant %17
+         %19 = OpVariable %_ptr_UniformConstant_17 UniformConstant
+         %21 = OpTypeSampler
+%_ptr_UniformConstant_21 = OpTypePointer UniformConstant %21
+         %23 = OpVariable %_ptr_UniformConstant_21 UniformConstant
+         %25 = OpTypeSampledImage %17
+ %_struct_29 = OpTypeStruct %float
+%_ptr_Uniform__struct_29 = OpTypePointer Uniform %_struct_29
+         %31 = OpVariable %_ptr_Uniform__struct_29 Uniform
+       %uint = OpTypeInt 32 0
+     %uint_0 = OpConstant %uint 0
+%_ptr_Uniform_float = OpTypePointer Uniform %float
+       %bool = OpTypeBool
+          %2 = OpFunction %void None %11
+         %12 = OpLabel
+         %16 = OpLoad %v2float %6
+         %20 = OpLoad %17 %19
+         %24 = OpLoad %21 %23
+         %26 = OpSampledImage %25 %20 %24
+         %27 = OpImageSampleImplicitLod %v4float %26 %16
+         %28 = OpCompositeExtract %float %27 3
+         %35 = OpAccessChain %_ptr_Uniform_float %31 %uint_0
+         %36 = OpLoad %float %35
+         %38 = OpFOrdLessThan %bool %28 %36
+               OpSelectionMerge %15 None
+               OpBranchConditional %38 %13 %14
+         %13 = OpLabel
+               OpDemoteToHelperInvocation
+               OpBranch %15
+         %14 = OpLabel
+               OpBranch %15
+         %15 = OpLabel
+               OpStore %9 %27
+               OpReturn
+               OpFunctionEnd

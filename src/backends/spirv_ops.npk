@@ -1,0 +1,497 @@
+// The part of SPIR-V 1.6 the compiler writes (WP-SHD-11, WP-SHD-23): numbers of opcodes, capabilities, storage
+// classes, decorations and GLSL.std.450 instructions, and the operands each opcode takes. The emitter, its
+// self-check and the disassembler read the same table.
+//
+// Zero C/C++ dependencies, zero floating-point ops, zero recursion, zero wildx.
+mod:spirv_ops;
+
+// --- SPIR-V 1.6 Constants --------------------------------------------------
+
+pub fixed uint32:SPIRV_MAGIC       = 119734787u32;   // 0x07230203
+pub fixed uint32:SPIRV_VERSION_1_6 = 67072u32;       // 0x00010600
+pub fixed int64:SPIRV_HEADER_WORDS = 5i64;
+pub fixed int64:SPIRV_MAX_INST_WORDS = 65535i64;     // the word count is the high half of a word
+
+// Opcodes the emitter produces (SPIR-V 1.6 Unified1 section 3.52); the first six for debugging only.
+pub fixed uint32:OP_SOURCE_CONTINUED = 2u32;
+pub fixed uint32:OP_SOURCE = 3u32;
+pub fixed uint32:OP_NAME = 5u32;
+pub fixed uint32:OP_MEMBER_NAME = 6u32;
+pub fixed uint32:OP_STRING = 7u32;
+pub fixed uint32:OP_LINE = 8u32;
+pub fixed uint32:OP_EXT_INST_IMPORT = 11u32;
+pub fixed uint32:OP_EXT_INST = 12u32;
+pub fixed uint32:OP_MEMORY_MODEL = 14u32;
+pub fixed uint32:OP_ENTRY_POINT = 15u32;
+pub fixed uint32:OP_EXECUTION_MODE = 16u32;
+pub fixed uint32:OP_CAPABILITY = 17u32;
+pub fixed uint32:OP_TYPE_VOID = 19u32;
+pub fixed uint32:OP_TYPE_BOOL = 20u32;
+pub fixed uint32:OP_TYPE_INT = 21u32;
+pub fixed uint32:OP_TYPE_FLOAT = 22u32;
+pub fixed uint32:OP_TYPE_VECTOR = 23u32;
+pub fixed uint32:OP_TYPE_MATRIX = 24u32;
+pub fixed uint32:OP_TYPE_IMAGE = 25u32;
+pub fixed uint32:OP_TYPE_SAMPLER = 26u32;
+pub fixed uint32:OP_TYPE_SAMPLED_IMAGE = 27u32;
+pub fixed uint32:OP_TYPE_ARRAY = 28u32;
+pub fixed uint32:OP_TYPE_RUNTIME_ARRAY = 29u32;
+pub fixed uint32:OP_TYPE_STRUCT = 30u32;
+pub fixed uint32:OP_TYPE_POINTER = 32u32;
+pub fixed uint32:OP_TYPE_FUNCTION = 33u32;
+pub fixed uint32:OP_CONSTANT_TRUE = 41u32;
+pub fixed uint32:OP_CONSTANT_FALSE = 42u32;
+pub fixed uint32:OP_CONSTANT = 43u32;
+pub fixed uint32:OP_CONSTANT_COMPOSITE = 44u32;
+pub fixed uint32:OP_CONSTANT_NULL = 46u32;
+pub fixed uint32:OP_FUNCTION = 54u32;
+pub fixed uint32:OP_FUNCTION_PARAMETER = 55u32;
+pub fixed uint32:OP_FUNCTION_END = 56u32;
+pub fixed uint32:OP_FUNCTION_CALL = 57u32;
+pub fixed uint32:OP_VARIABLE = 59u32;
+pub fixed uint32:OP_LOAD = 61u32;
+pub fixed uint32:OP_STORE = 62u32;
+pub fixed uint32:OP_ACCESS_CHAIN = 65u32;
+pub fixed uint32:OP_ARRAY_LENGTH = 68u32;
+pub fixed uint32:OP_DECORATE = 71u32;
+pub fixed uint32:OP_MEMBER_DECORATE = 72u32;
+pub fixed uint32:OP_VECTOR_EXTRACT_DYNAMIC = 77u32;
+pub fixed uint32:OP_VECTOR_SHUFFLE = 79u32;
+pub fixed uint32:OP_COMPOSITE_CONSTRUCT = 80u32;
+pub fixed uint32:OP_COMPOSITE_EXTRACT = 81u32;
+pub fixed uint32:OP_COMPOSITE_INSERT = 82u32;
+pub fixed uint32:OP_TRANSPOSE = 84u32;
+pub fixed uint32:OP_SAMPLED_IMAGE = 86u32;
+pub fixed uint32:OP_IMAGE_SAMPLE_IMPLICIT_LOD = 87u32;
+pub fixed uint32:OP_IMAGE_SAMPLE_EXPLICIT_LOD = 88u32;
+pub fixed uint32:OP_IMAGE_FETCH = 95u32;
+pub fixed uint32:OP_IMAGE_WRITE = 99u32;
+pub fixed uint32:OP_IMAGE_QUERY_SIZE_LOD = 103u32;
+pub fixed uint32:OP_IMAGE_QUERY_SIZE = 104u32;
+pub fixed uint32:OP_IMAGE_QUERY_LEVELS = 106u32;
+pub fixed uint32:OP_CONVERT_F_TO_U = 109u32;
+pub fixed uint32:OP_CONVERT_F_TO_S = 110u32;
+pub fixed uint32:OP_CONVERT_S_TO_F = 111u32;
+pub fixed uint32:OP_CONVERT_U_TO_F = 112u32;
+pub fixed uint32:OP_BITCAST = 124u32;
+pub fixed uint32:OP_S_NEGATE = 126u32;
+pub fixed uint32:OP_F_NEGATE = 127u32;
+pub fixed uint32:OP_I_ADD = 128u32;
+pub fixed uint32:OP_F_ADD = 129u32;
+pub fixed uint32:OP_I_SUB = 130u32;
+pub fixed uint32:OP_F_SUB = 131u32;
+pub fixed uint32:OP_I_MUL = 132u32;
+pub fixed uint32:OP_F_MUL = 133u32;
+pub fixed uint32:OP_U_DIV = 134u32;
+pub fixed uint32:OP_S_DIV = 135u32;
+pub fixed uint32:OP_F_DIV = 136u32;
+pub fixed uint32:OP_U_MOD = 137u32;
+pub fixed uint32:OP_S_REM = 138u32;
+pub fixed uint32:OP_F_REM = 140u32;
+pub fixed uint32:OP_VECTOR_TIMES_SCALAR = 142u32;
+pub fixed uint32:OP_MATRIX_TIMES_SCALAR = 143u32;
+pub fixed uint32:OP_VECTOR_TIMES_MATRIX = 144u32;
+pub fixed uint32:OP_MATRIX_TIMES_VECTOR = 145u32;
+pub fixed uint32:OP_MATRIX_TIMES_MATRIX = 146u32;
+pub fixed uint32:OP_DOT = 148u32;
+pub fixed uint32:OP_ANY = 154u32;
+pub fixed uint32:OP_ALL = 155u32;
+pub fixed uint32:OP_IS_NAN = 156u32;
+pub fixed uint32:OP_LOGICAL_EQUAL = 164u32;
+pub fixed uint32:OP_LOGICAL_NOT_EQUAL = 165u32;
+pub fixed uint32:OP_LOGICAL_OR = 166u32;
+pub fixed uint32:OP_LOGICAL_AND = 167u32;
+pub fixed uint32:OP_LOGICAL_NOT = 168u32;
+pub fixed uint32:OP_SELECT = 169u32;
+pub fixed uint32:OP_I_EQUAL = 170u32;
+pub fixed uint32:OP_I_NOT_EQUAL = 171u32;
+pub fixed uint32:OP_U_GREATER_THAN = 172u32;
+pub fixed uint32:OP_S_GREATER_THAN = 173u32;
+pub fixed uint32:OP_U_GREATER_THAN_EQUAL = 174u32;
+pub fixed uint32:OP_S_GREATER_THAN_EQUAL = 175u32;
+pub fixed uint32:OP_U_LESS_THAN = 176u32;
+pub fixed uint32:OP_S_LESS_THAN = 177u32;
+pub fixed uint32:OP_U_LESS_THAN_EQUAL = 178u32;
+pub fixed uint32:OP_S_LESS_THAN_EQUAL = 179u32;
+pub fixed uint32:OP_F_ORD_EQUAL = 180u32;
+pub fixed uint32:OP_F_UNORD_NOT_EQUAL = 183u32;
+pub fixed uint32:OP_F_ORD_LESS_THAN = 184u32;
+pub fixed uint32:OP_F_ORD_GREATER_THAN = 186u32;
+pub fixed uint32:OP_F_ORD_LESS_THAN_EQUAL = 188u32;
+pub fixed uint32:OP_F_ORD_GREATER_THAN_EQUAL = 190u32;
+pub fixed uint32:OP_SHIFT_RIGHT_LOGICAL = 194u32;
+pub fixed uint32:OP_SHIFT_RIGHT_ARITHMETIC = 195u32;
+pub fixed uint32:OP_SHIFT_LEFT_LOGICAL = 196u32;
+pub fixed uint32:OP_BITWISE_OR = 197u32;
+pub fixed uint32:OP_BITWISE_XOR = 198u32;
+pub fixed uint32:OP_BITWISE_AND = 199u32;
+pub fixed uint32:OP_NOT = 200u32;
+pub fixed uint32:OP_DPDX = 207u32;
+pub fixed uint32:OP_DPDY = 208u32;
+pub fixed uint32:OP_FWIDTH = 209u32;
+pub fixed uint32:OP_DPDX_FINE = 210u32;
+pub fixed uint32:OP_DPDY_FINE = 211u32;
+pub fixed uint32:OP_FWIDTH_FINE = 212u32;
+pub fixed uint32:OP_DPDX_COARSE = 213u32;
+pub fixed uint32:OP_DPDY_COARSE = 214u32;
+pub fixed uint32:OP_FWIDTH_COARSE = 215u32;
+pub fixed uint32:OP_CONTROL_BARRIER = 224u32;
+pub fixed uint32:OP_ATOMIC_LOAD = 227u32;
+pub fixed uint32:OP_ATOMIC_STORE = 228u32;
+pub fixed uint32:OP_ATOMIC_EXCHANGE = 229u32;
+pub fixed uint32:OP_ATOMIC_I_ADD = 234u32;
+pub fixed uint32:OP_ATOMIC_I_SUB = 235u32;
+pub fixed uint32:OP_ATOMIC_S_MIN = 236u32;
+pub fixed uint32:OP_ATOMIC_U_MIN = 237u32;
+pub fixed uint32:OP_ATOMIC_S_MAX = 238u32;
+pub fixed uint32:OP_ATOMIC_U_MAX = 239u32;
+pub fixed uint32:OP_ATOMIC_AND = 240u32;
+pub fixed uint32:OP_ATOMIC_OR = 241u32;
+pub fixed uint32:OP_ATOMIC_XOR = 242u32;
+pub fixed uint32:OP_LOOP_MERGE = 246u32;
+pub fixed uint32:OP_SELECTION_MERGE = 247u32;
+pub fixed uint32:OP_LABEL = 248u32;
+pub fixed uint32:OP_BRANCH = 249u32;
+pub fixed uint32:OP_BRANCH_CONDITIONAL = 250u32;
+pub fixed uint32:OP_SWITCH = 251u32;
+pub fixed uint32:OP_RETURN = 253u32;
+pub fixed uint32:OP_RETURN_VALUE = 254u32;
+pub fixed uint32:OP_UNREACHABLE = 255u32;
+pub fixed uint32:OP_EXECUTION_MODE_ID = 331u32;
+pub fixed uint32:OP_COPY_LOGICAL = 400u32;
+pub fixed uint32:OP_DEMOTE = 5380u32;
+
+// Capabilities, storage classes, decorations, execution modes.
+pub fixed uint32:CAP_SHADER = 1u32;
+pub fixed uint32:CAP_IMAGE_QUERY = 50u32;
+pub fixed uint32:CAP_DERIVATIVE_CONTROL = 51u32;
+pub fixed uint32:CAP_DEMOTE = 5379u32;
+
+pub fixed uint32:SC_UNIFORM_CONSTANT = 0u32;
+pub fixed uint32:SC_INPUT = 1u32;
+pub fixed uint32:SC_UNIFORM = 2u32;
+pub fixed uint32:SC_OUTPUT = 3u32;
+pub fixed uint32:SC_WORKGROUP = 4u32;
+pub fixed uint32:SC_FUNCTION = 7u32;
+pub fixed uint32:SC_PUSH_CONSTANT = 9u32;
+pub fixed uint32:SC_STORAGE_BUFFER = 12u32;
+
+pub fixed uint32:DEC_BLOCK = 2u32;
+pub fixed uint32:DEC_COL_MAJOR = 5u32;
+pub fixed uint32:DEC_ARRAY_STRIDE = 6u32;
+pub fixed uint32:DEC_MATRIX_STRIDE = 7u32;
+pub fixed uint32:DEC_BUILTIN = 11u32;
+pub fixed uint32:DEC_FLAT = 14u32;
+pub fixed uint32:DEC_NON_WRITABLE = 24u32;
+pub fixed uint32:DEC_NON_READABLE = 25u32;
+pub fixed uint32:DEC_LOCATION = 30u32;
+pub fixed uint32:DEC_INDEX = 32u32;
+pub fixed uint32:DEC_BINDING = 33u32;
+pub fixed uint32:DEC_DESCRIPTOR_SET = 34u32;
+pub fixed uint32:DEC_OFFSET = 35u32;
+
+pub fixed uint32:MODE_ORIGIN_UPPER_LEFT = 7u32;
+pub fixed uint32:MODE_DEPTH_REPLACING = 12u32;
+pub fixed uint32:MODE_LOCAL_SIZE_ID = 38u32;
+
+pub fixed uint32:SCOPE_DEVICE = 1u32;
+pub fixed uint32:SCOPE_WORKGROUP = 2u32;
+pub fixed uint32:SEM_ACQ_REL_UNIFORM = 72u32;       // AcquireRelease | UniformMemory
+pub fixed uint32:SEM_ACQ_REL_WORKGROUP = 264u32;    // AcquireRelease | WorkgroupMemory
+pub fixed uint32:IMAGE_OPERAND_LOD = 2u32;
+
+// GLSL.std.450 instruction numbers. `min`/`max` use the `N` forms, whose result for a NaN operand
+// is defined (the other operand).
+pub fixed uint32:GL_ROUND_EVEN = 2u32;
+pub fixed uint32:GL_TRUNC = 3u32;
+pub fixed uint32:GL_F_ABS = 4u32;
+pub fixed uint32:GL_S_ABS = 5u32;
+pub fixed uint32:GL_F_SIGN = 6u32;
+pub fixed uint32:GL_S_SIGN = 7u32;
+pub fixed uint32:GL_FLOOR = 8u32;
+pub fixed uint32:GL_CEIL = 9u32;
+pub fixed uint32:GL_FRACT = 10u32;
+pub fixed uint32:GL_SIN = 13u32;
+pub fixed uint32:GL_COS = 14u32;
+pub fixed uint32:GL_TAN = 15u32;
+pub fixed uint32:GL_ASIN = 16u32;
+pub fixed uint32:GL_ACOS = 17u32;
+pub fixed uint32:GL_ATAN = 18u32;
+pub fixed uint32:GL_ATAN2 = 25u32;
+pub fixed uint32:GL_POW = 26u32;
+pub fixed uint32:GL_EXP = 27u32;
+pub fixed uint32:GL_LOG = 28u32;
+pub fixed uint32:GL_EXP2 = 29u32;
+pub fixed uint32:GL_LOG2 = 30u32;
+pub fixed uint32:GL_SQRT = 31u32;
+pub fixed uint32:GL_INVERSE_SQRT = 32u32;
+pub fixed uint32:GL_DETERMINANT = 33u32;
+pub fixed uint32:GL_U_MIN = 38u32;
+pub fixed uint32:GL_S_MIN = 39u32;
+pub fixed uint32:GL_U_MAX = 41u32;
+pub fixed uint32:GL_S_MAX = 42u32;
+pub fixed uint32:GL_F_MIX = 46u32;
+pub fixed uint32:GL_STEP = 48u32;
+pub fixed uint32:GL_SMOOTH_STEP = 49u32;
+pub fixed uint32:GL_LENGTH = 66u32;
+pub fixed uint32:GL_DISTANCE = 67u32;
+pub fixed uint32:GL_CROSS = 68u32;
+pub fixed uint32:GL_NORMALIZE = 69u32;
+pub fixed uint32:GL_REFLECT = 71u32;
+pub fixed uint32:GL_N_MIN = 79u32;
+pub fixed uint32:GL_N_MAX = 80u32;
+pub fixed uint32:GL_N_CLAMP = 81u32;
+
+// --- Instruction Shapes ----------------------------------------------------
+
+// What follows an instruction's fixed operands.
+#[derive(Copy)]
+pub enum:SpirvTail = {
+    None;
+    Ids;
+    Literals;
+    SwitchPairs;       // (literal, label id)*
+    Name;              // NUL-terminated, zero-padded UTF-8
+    NameThenIds;       // OpEntryPoint: name, then the interface ids
+};
+
+// Logical-layout section of instructions legal both at module scope and in a function (OpVariable).
+pub fixed int32:SECTION_DEBUG = 7i32;
+pub fixed int32:SECTION_TYPES = 9i32;
+pub fixed int32:SECTION_TYPES_OR_BODY = 0i32;
+pub fixed int32:SECTION_BODIES = 11i32;
+
+// Operand layout of one opcode: [type id] [result id] lead_ids x id, mid_lits x literal, tail.
+#[derive(Copy)]
+pub struct:SpirvOpShape = {
+    bool:known;
+    int32:section;
+    bool:has_type;
+    bool:has_result;
+    int64:lead_ids;
+    int64:mid_lits;
+    SpirvTail:tail;
+    int64:tail_min;    // in words
+    int64:tail_max;    // in words; -1 = bounded only by the word count
+};
+
+func:op_shape = SpirvOpShape(
+    int32:section, bool:has_type, bool:has_result, int64:lead_ids, int64:mid_lits,
+    SpirvTail:tail, int64:tail_min, int64:tail_max
+) pure never fails {
+    pass SpirvOpShape{
+        known: true, section: section, has_type: has_type, has_result: has_result,
+        lead_ids: lead_ids, mid_lits: mid_lits, tail: tail, tail_min: tail_min, tail_max: tail_max
+    };
+};
+
+func:value_shape = SpirvOpShape(int64:ids) pure never fails {
+    pass raw op_shape(SECTION_BODIES, true, true, ids, 0i64, SpirvTail.None, 0i64, 0i64);
+};
+
+func:effect_shape = SpirvOpShape(int64:ids, int64:lits) pure never fails {
+    pass raw op_shape(SECTION_BODIES, false, false, ids, lits, SpirvTail.None, 0i64, 0i64);
+};
+
+func:type_shape = SpirvOpShape(int64:ids, int64:lits) pure never fails {
+    pass raw op_shape(SECTION_TYPES, false, true, ids, lits, SpirvTail.None, 0i64, 0i64);
+};
+
+// The closed set of opcodes the emitter may produce. Anything else in its output is a bug.
+pub func:spirv_op_shape = SpirvOpShape(uint32:op) pure never fails {
+    // Module preamble
+    if (op == OP_CAPABILITY)      { pass raw op_shape(1i32, false, false, 0i64, 1i64, SpirvTail.None, 0i64, 0i64); }
+    if (op == OP_EXT_INST_IMPORT) { pass raw op_shape(3i32, false, true, 0i64, 0i64, SpirvTail.Name, 1i64, -1i64); }
+    if (op == OP_MEMORY_MODEL)    { pass raw op_shape(4i32, false, false, 0i64, 2i64, SpirvTail.None, 0i64, 0i64); }
+    if (op == OP_ENTRY_POINT) {
+        // Execution model literal, function id, name, interface: the literal comes before the id,
+        // so `check_emitted_spirv` reads this one instruction's fixed operands itself.
+        pass raw op_shape(5i32, false, false, 0i64, 2i64, SpirvTail.NameThenIds, 1i64, -1i64);
+    }
+    if (op == OP_EXECUTION_MODE)    { pass raw op_shape(6i32, false, false, 1i64, 1i64, SpirvTail.None, 0i64, 0i64); }
+    if (op == OP_EXECUTION_MODE_ID) { pass raw op_shape(6i32, false, false, 1i64, 1i64, SpirvTail.Ids, 3i64, 3i64); }
+    if (op == OP_STRING)            { pass raw op_shape(SECTION_DEBUG, false, true, 0i64, 0i64, SpirvTail.Name, 1i64, -1i64); }
+    if (op == OP_SOURCE) {
+        // Language and version literals, file id, text: the id comes third, so `check_emitted_spirv` reads it.
+        pass raw op_shape(SECTION_DEBUG, false, false, 0i64, 3i64, SpirvTail.Name, 1i64, -1i64);
+    }
+    if (op == OP_SOURCE_CONTINUED)  { pass raw op_shape(SECTION_DEBUG, false, false, 0i64, 0i64, SpirvTail.Name, 1i64, -1i64); }
+    if (op == OP_NAME)              { pass raw op_shape(SECTION_DEBUG, false, false, 1i64, 0i64, SpirvTail.Name, 1i64, -1i64); }
+    if (op == OP_MEMBER_NAME)       { pass raw op_shape(SECTION_DEBUG, false, false, 1i64, 1i64, SpirvTail.Name, 1i64, -1i64); }
+    if (op == OP_LINE)              { pass raw op_shape(SECTION_TYPES_OR_BODY, false, false, 1i64, 2i64, SpirvTail.None, 0i64, 0i64); }
+    if (op == OP_DECORATE)          { pass raw op_shape(8i32, false, false, 1i64, 1i64, SpirvTail.Literals, 0i64, 1i64); }
+    if (op == OP_MEMBER_DECORATE)   { pass raw op_shape(8i32, false, false, 1i64, 2i64, SpirvTail.Literals, 0i64, 1i64); }
+
+    // Types, constants and variables
+    if ((op == OP_TYPE_VOID) || (op == OP_TYPE_BOOL) || (op == OP_TYPE_SAMPLER)) { pass raw type_shape(0i64, 0i64); }
+    if (op == OP_TYPE_INT)     { pass raw type_shape(0i64, 2i64); }
+    if (op == OP_TYPE_FLOAT)   { pass raw type_shape(0i64, 1i64); }
+    if ((op == OP_TYPE_VECTOR) || (op == OP_TYPE_MATRIX)) { pass raw type_shape(1i64, 1i64); }
+    if (op == OP_TYPE_IMAGE)   { pass raw type_shape(1i64, 6i64); }
+    if ((op == OP_TYPE_SAMPLED_IMAGE) || (op == OP_TYPE_RUNTIME_ARRAY)) { pass raw type_shape(1i64, 0i64); }
+    if (op == OP_TYPE_ARRAY)   { pass raw type_shape(2i64, 0i64); }
+    if (op == OP_TYPE_STRUCT)  { pass raw op_shape(SECTION_TYPES, false, true, 0i64, 0i64, SpirvTail.Ids, 1i64, 128i64); }
+    if (op == OP_TYPE_POINTER) { pass raw op_shape(SECTION_TYPES, false, true, 0i64, 1i64, SpirvTail.Ids, 1i64, 1i64); }
+    if (op == OP_TYPE_FUNCTION) { pass raw op_shape(SECTION_TYPES, false, true, 1i64, 0i64, SpirvTail.Ids, 0i64, -1i64); }
+    if ((op == OP_CONSTANT_TRUE) || (op == OP_CONSTANT_FALSE) || (op == OP_CONSTANT_NULL)) {
+        pass raw op_shape(SECTION_TYPES, true, true, 0i64, 0i64, SpirvTail.None, 0i64, 0i64);
+    }
+    if (op == OP_CONSTANT) { pass raw op_shape(SECTION_TYPES, true, true, 0i64, 1i64, SpirvTail.None, 0i64, 0i64); }
+    if (op == OP_CONSTANT_COMPOSITE) { pass raw op_shape(SECTION_TYPES, true, true, 0i64, 0i64, SpirvTail.Ids, 1i64, -1i64); }
+    if (op == OP_VARIABLE) { pass raw op_shape(SECTION_TYPES_OR_BODY, true, true, 0i64, 1i64, SpirvTail.Ids, 0i64, 1i64); }
+
+    // Function structure and control flow
+    if (op == OP_FUNCTION) { pass raw op_shape(SECTION_BODIES, true, true, 0i64, 1i64, SpirvTail.Ids, 1i64, 1i64); }
+    if (op == OP_FUNCTION_PARAMETER) { pass raw value_shape(0i64); }
+    if (op == OP_FUNCTION_CALL) { pass raw op_shape(SECTION_BODIES, true, true, 1i64, 0i64, SpirvTail.Ids, 0i64, -1i64); }
+    if (op == OP_LABEL) { pass raw op_shape(SECTION_BODIES, false, true, 0i64, 0i64, SpirvTail.None, 0i64, 0i64); }
+    if ((op == OP_FUNCTION_END) || (op == OP_RETURN) || (op == OP_UNREACHABLE) || (op == OP_DEMOTE)) {
+        pass raw effect_shape(0i64, 0i64);
+    }
+    if ((op == OP_BRANCH) || (op == OP_RETURN_VALUE)) { pass raw effect_shape(1i64, 0i64); }
+    if (op == OP_SELECTION_MERGE)    { pass raw effect_shape(1i64, 1i64); }
+    if (op == OP_LOOP_MERGE)         { pass raw effect_shape(2i64, 1i64); }
+    if (op == OP_BRANCH_CONDITIONAL) { pass raw effect_shape(3i64, 0i64); }
+    if (op == OP_SWITCH) { pass raw op_shape(SECTION_BODIES, false, false, 2i64, 0i64, SpirvTail.SwitchPairs, 0i64, -1i64); }
+
+    // Memory, composites and calls into GLSL.std.450
+    if ((op == OP_LOAD) || (op == OP_COPY_LOGICAL) || (op == OP_TRANSPOSE)) { pass raw value_shape(1i64); }
+    if (op == OP_STORE) { pass raw effect_shape(2i64, 0i64); }
+    if (op == OP_ACCESS_CHAIN) { pass raw op_shape(SECTION_BODIES, true, true, 1i64, 0i64, SpirvTail.Ids, 1i64, -1i64); }
+    if (op == OP_ARRAY_LENGTH) { pass raw op_shape(SECTION_BODIES, true, true, 1i64, 1i64, SpirvTail.None, 0i64, 0i64); }
+    if (op == OP_VECTOR_EXTRACT_DYNAMIC) { pass raw value_shape(2i64); }
+    if (op == OP_VECTOR_SHUFFLE) { pass raw op_shape(SECTION_BODIES, true, true, 2i64, 2i64, SpirvTail.Literals, 0i64, 2i64); }
+    if (op == OP_COMPOSITE_CONSTRUCT) { pass raw op_shape(SECTION_BODIES, true, true, 0i64, 0i64, SpirvTail.Ids, 1i64, -1i64); }
+    if (op == OP_COMPOSITE_EXTRACT) { pass raw op_shape(SECTION_BODIES, true, true, 1i64, 1i64, SpirvTail.None, 0i64, 0i64); }
+    if (op == OP_COMPOSITE_INSERT)  { pass raw op_shape(SECTION_BODIES, true, true, 2i64, 1i64, SpirvTail.None, 0i64, 0i64); }
+    if (op == OP_EXT_INST) { pass raw op_shape(SECTION_BODIES, true, true, 1i64, 1i64, SpirvTail.Ids, 1i64, 3i64); }
+
+    // Images
+    if ((op == OP_SAMPLED_IMAGE) || (op == OP_IMAGE_SAMPLE_IMPLICIT_LOD) || (op == OP_IMAGE_QUERY_SIZE_LOD)) {
+        pass raw value_shape(2i64);
+    }
+    if ((op == OP_IMAGE_SAMPLE_EXPLICIT_LOD) || (op == OP_IMAGE_FETCH)) {
+        pass raw op_shape(SECTION_BODIES, true, true, 2i64, 1i64, SpirvTail.Ids, 1i64, 1i64);
+    }
+    if (op == OP_IMAGE_WRITE) { pass raw effect_shape(3i64, 0i64); }
+    if ((op == OP_IMAGE_QUERY_SIZE) || (op == OP_IMAGE_QUERY_LEVELS)) { pass raw value_shape(1i64); }
+
+    // Barriers and atomics
+    if (op == OP_CONTROL_BARRIER) { pass raw effect_shape(3i64, 0i64); }
+    if (op == OP_ATOMIC_LOAD)     { pass raw value_shape(3i64); }
+    if (op == OP_ATOMIC_STORE)    { pass raw effect_shape(4i64, 0i64); }
+    if ((op == OP_ATOMIC_EXCHANGE) || ((op >= OP_ATOMIC_I_ADD) && (op <= OP_ATOMIC_XOR))) { pass raw value_shape(4i64); }
+
+    // Arithmetic, logic, comparison and derivatives
+    if (((op >= OP_CONVERT_F_TO_U) && (op <= OP_CONVERT_U_TO_F)) || (op == OP_BITCAST)
+        || (op == OP_S_NEGATE) || (op == OP_F_NEGATE) || (op == OP_ANY) || (op == OP_ALL)
+        || (op == OP_IS_NAN) || (op == OP_LOGICAL_NOT) || (op == OP_NOT)
+        || ((op >= OP_DPDX) && (op <= OP_FWIDTH_COARSE))) {
+        pass raw value_shape(1i64);
+    }
+    if (((op >= OP_I_ADD) && (op <= OP_S_REM)) || (op == OP_F_REM)
+        || ((op >= OP_VECTOR_TIMES_SCALAR) && (op <= OP_MATRIX_TIMES_MATRIX)) || (op == OP_DOT)
+        || ((op >= OP_LOGICAL_EQUAL) && (op <= OP_LOGICAL_AND))
+        || ((op >= OP_I_EQUAL) && (op <= OP_F_ORD_EQUAL)) || (op == OP_F_UNORD_NOT_EQUAL)
+        || (op == OP_F_ORD_LESS_THAN) || (op == OP_F_ORD_GREATER_THAN)
+        || (op == OP_F_ORD_LESS_THAN_EQUAL) || (op == OP_F_ORD_GREATER_THAN_EQUAL)
+        || ((op >= OP_SHIFT_RIGHT_LOGICAL) && (op <= OP_BITWISE_AND))) {
+        pass raw value_shape(2i64);
+    }
+    if (op == OP_SELECT) { pass raw value_shape(3i64); }
+
+    pass SpirvOpShape{
+        known: false, section: 0i32, has_type: false, has_result: false,
+        lead_ids: 0i64, mid_lits: 0i64, tail: SpirvTail.None, tail_min: 0i64, tail_max: 0i64
+    };
+};
+
+// Whether an instruction of `word_count` words can have this shape.
+pub func:spirv_word_count_ok = bool(SpirvOpShape:sh, int64:word_count) pure never fails {
+    if ((!sh.known) || (word_count < 1i64) || (word_count > SPIRV_MAX_INST_WORDS)) { pass false; }
+    if ((sh.lead_ids < 0i64) || (sh.lead_ids > 8i64) || (sh.mid_lits < 0i64) || (sh.mid_lits > 8i64)) { pass false; }
+    int64:fixed_words = 1i64 +% (is (sh.has_type) : 1i64 : 0i64) +% (is (sh.has_result) : 1i64 : 0i64)
+        +% sh.lead_ids +% sh.mid_lits;
+    int64:tail_words = word_count -% fixed_words;
+    if (tail_words < sh.tail_min) { pass false; }
+    if ((sh.tail_max >= 0i64) && (tail_words > sh.tail_max)) { pass false; }
+    if ((sh.tail == SpirvTail.SwitchPairs) && ((tail_words % 2i64) != 0i64)) { pass false; }
+    pass true;
+};
+
+pub func:spirv_op_word = uint32(uint32:op, int64:word_count) pure never fails {
+    int64:wc = is (word_count < 0i64) : 0i64 : (is (word_count > SPIRV_MAX_INST_WORDS) : SPIRV_MAX_INST_WORDS : word_count);
+    pass (((wc =>! uint32) << 16u32) | (op & 65535u32));
+};
+
+// --- What a Word Is --------------------------------------------------------
+
+#[derive(Copy)]
+pub enum:SpirvWordKind = {
+    TypeId;
+    ResultId;
+    Id;
+    Text;               // a string starts here
+    Number;
+    Capability;
+    Addressing;
+    Memory;
+    ExecModel;
+    ExecMode;
+    Decoration;
+    DecorationValue;    // the argument of a decoration
+    StorageClass;
+    Dim;
+    Format;
+    Mask;               // of function, selection or loop control
+    ImageOperands;
+    ExtInst;
+    ConstantValue;
+    CaseValue;
+    Language;
+    Nothing;            // there should be no word here
+};
+
+// Word `at` (1 and up) of an instruction of opcode `op`. For a string only its first word is asked for; what follows
+// it is asked for as if the string were one word long.
+pub func:spirv_word_kind = SpirvWordKind(uint32:op, SpirvOpShape:sh, int64:at) pure never fails {
+    int64:k = at -% 1i64;
+    if (!sh.known) { pass SpirvWordKind.Number; }
+    if (sh.has_type) {
+        if (k == 0i64) { pass SpirvWordKind.TypeId; }
+        k = k -% 1i64;
+    }
+    if (sh.has_result) {
+        if (k == 0i64) { pass SpirvWordKind.ResultId; }
+        k = k -% 1i64;
+    }
+    if ((op == OP_ENTRY_POINT) && (k < 2i64)) { pass is (k == 0i64) : SpirvWordKind.ExecModel : SpirvWordKind.Id; }
+    if ((op == OP_SOURCE) && (k < 3i64)) {
+        pass is (k == 0i64) : SpirvWordKind.Language : (is (k == 1i64) : SpirvWordKind.Number : SpirvWordKind.Id);
+    }
+    if (k < sh.lead_ids) { pass SpirvWordKind.Id; }
+    k = k -% sh.lead_ids;
+    if (k < sh.mid_lits) {
+        if (op == OP_CAPABILITY)   { pass SpirvWordKind.Capability; }
+        if (op == OP_MEMORY_MODEL) { pass is (k == 0i64) : SpirvWordKind.Addressing : SpirvWordKind.Memory; }
+        if ((op == OP_EXECUTION_MODE) || (op == OP_EXECUTION_MODE_ID)) { pass SpirvWordKind.ExecMode; }
+        if ((op == OP_DECORATE) || ((op == OP_MEMBER_DECORATE) && (k == 1i64))) { pass SpirvWordKind.Decoration; }
+        if ((op == OP_TYPE_POINTER) || (op == OP_VARIABLE)) { pass SpirvWordKind.StorageClass; }
+        if ((op == OP_TYPE_IMAGE) && (k == 0i64)) { pass SpirvWordKind.Dim; }
+        if ((op == OP_TYPE_IMAGE) && (k == 5i64)) { pass SpirvWordKind.Format; }
+        if ((op == OP_FUNCTION) || (op == OP_SELECTION_MERGE) || (op == OP_LOOP_MERGE)) { pass SpirvWordKind.Mask; }
+        if ((op == OP_IMAGE_SAMPLE_EXPLICIT_LOD) || (op == OP_IMAGE_FETCH)) { pass SpirvWordKind.ImageOperands; }
+        if (op == OP_EXT_INST) { pass SpirvWordKind.ExtInst; }
+        if (op == OP_CONSTANT) { pass SpirvWordKind.ConstantValue; }
+        pass SpirvWordKind.Number;
+    }
+    k = k -% sh.mid_lits;
+    pick (sh.tail) {
+        (SpirvTail.None)        { pass SpirvWordKind.Nothing; },
+        (SpirvTail.Ids)         { pass SpirvWordKind.Id; },
+        (SpirvTail.Literals)    { pass is ((op == OP_DECORATE) || (op == OP_MEMBER_DECORATE)) : SpirvWordKind.DecorationValue : SpirvWordKind.Number; },
+        (SpirvTail.SwitchPairs) { pass is ((k % 2i64) == 0i64) : SpirvWordKind.CaseValue : SpirvWordKind.Id; },
+        (SpirvTail.Name)        { pass is (k == 0i64) : SpirvWordKind.Text : SpirvWordKind.Nothing; },
+        (SpirvTail.NameThenIds) { pass is (k == 0i64) : SpirvWordKind.Text : SpirvWordKind.Id; }
+    }
+};

@@ -1,0 +1,115 @@
+; SPIR-V
+; Version: 1.6
+; Generator: Khronos; 0
+; Bound: 75
+; Schema: 0
+               OpCapability Shader
+          %1 = OpExtInstImport "GLSL.std.450"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %2 "cs_main" %gl_GlobalInvocationID %41 %32
+               OpExecutionModeId %2 LocalSizeId %uint_8 %uint_8 %uint_1
+               OpDecorate %gl_GlobalInvocationID BuiltIn GlobalInvocationId
+               OpDecorate %_runtimearr_v4float ArrayStride 16
+               OpMemberDecorate %_struct_30 0 Offset 0
+               OpDecorate %_struct_30 Block
+               OpDecorate %32 DescriptorSet 0
+               OpDecorate %32 Binding 1
+               OpMemberDecorate %_struct_39 0 Offset 0
+               OpMemberDecorate %_struct_39 0 ColMajor
+               OpMemberDecorate %_struct_39 0 MatrixStride 16
+               OpMemberDecorate %_struct_39 1 Offset 64
+               OpMemberDecorate %_struct_39 1 ColMajor
+               OpMemberDecorate %_struct_39 1 MatrixStride 16
+               OpDecorate %_struct_39 Block
+               OpDecorate %41 DescriptorSet 0
+               OpDecorate %41 Binding 0
+       %uint = OpTypeInt 32 0
+     %v3uint = OpTypeVector %uint 3
+%_ptr_Input_v3uint = OpTypePointer Input %v3uint
+%gl_GlobalInvocationID = OpVariable %_ptr_Input_v3uint Input
+       %void = OpTypeVoid
+          %8 = OpTypeFunction %void
+      %float = OpTypeFloat 32
+    %v4float = OpTypeVector %float 4
+%_ptr_Function_v4float = OpTypePointer Function %v4float
+     %uint_8 = OpConstant %uint 8
+%_runtimearr_v4float = OpTypeRuntimeArray %v4float
+ %_struct_30 = OpTypeStruct %_runtimearr_v4float
+%_ptr_StorageBuffer__struct_30 = OpTypePointer StorageBuffer %_struct_30
+         %32 = OpVariable %_ptr_StorageBuffer__struct_30 StorageBuffer
+       %bool = OpTypeBool
+    %v3float = OpTypeVector %float 3
+%mat3v3float = OpTypeMatrix %v3float 3
+%mat4v4float = OpTypeMatrix %v4float 4
+ %_struct_39 = OpTypeStruct %mat4v4float %mat3v3float
+%_ptr_Uniform__struct_39 = OpTypePointer Uniform %_struct_39
+         %41 = OpVariable %_ptr_Uniform__struct_39 Uniform
+     %uint_1 = OpConstant %uint 1
+%_ptr_Uniform_mat3v3float = OpTypePointer Uniform %mat3v3float
+     %uint_0 = OpConstant %uint 0
+%_ptr_Uniform_mat4v4float = OpTypePointer Uniform %mat4v4float
+%_ptr_StorageBuffer_v4float = OpTypePointer StorageBuffer %v4float
+         %60 = OpConstantNull %v4float
+    %float_1 = OpConstant %float 1
+%float_0_00100000005 = OpConstant %float 0.00100000005
+          %2 = OpFunction %void None %8
+          %9 = OpLabel
+         %22 = OpVariable %_ptr_Function_v4float Function
+         %23 = OpLoad %v3uint %gl_GlobalInvocationID
+         %24 = OpCompositeExtract %uint %23 1
+         %26 = OpIMul %uint %24 %uint_8
+         %27 = OpCompositeExtract %uint %23 0
+         %28 = OpIAdd %uint %26 %27
+         %33 = OpArrayLength %uint %32 0
+         %35 = OpULessThan %bool %28 %33
+               OpSelectionMerge %18 None
+               OpBranchConditional %35 %10 %17
+         %10 = OpLabel
+         %44 = OpAccessChain %_ptr_Uniform_mat3v3float %41 %uint_1
+         %45 = OpLoad %mat3v3float %44
+         %46 = OpExtInst %float %1 Determinant %45
+         %49 = OpAccessChain %_ptr_Uniform_mat4v4float %41 %uint_0
+         %50 = OpLoad %mat4v4float %49
+         %51 = OpTranspose %mat4v4float %50
+         %52 = OpArrayLength %uint %32 0
+         %53 = OpUGreaterThan %bool %52 %uint_0
+               OpSelectionMerge %13 None
+               OpBranchConditional %53 %11 %12
+         %11 = OpLabel
+         %54 = OpISub %uint %52 %uint_1
+         %55 = OpUGreaterThan %bool %28 %54
+         %56 = OpSelect %uint %55 %54 %28
+         %58 = OpAccessChain %_ptr_StorageBuffer_v4float %32 %uint_0 %56
+         %59 = OpLoad %v4float %58
+               OpStore %22 %59
+               OpBranch %13
+         %12 = OpLabel
+               OpStore %22 %60
+               OpBranch %13
+         %13 = OpLabel
+         %61 = OpLoad %v4float %22
+         %62 = OpMatrixTimesVector %v4float %51 %61
+         %64 = OpExtInst %float %1 FAbs %46
+         %66 = OpFOrdGreaterThan %bool %64 %float_0_00100000005
+         %67 = OpSelect %float %66 %46 %float_1
+         %68 = OpVectorTimesScalar %v4float %62 %67
+         %69 = OpArrayLength %uint %32 0
+         %70 = OpUGreaterThan %bool %69 %uint_0
+               OpSelectionMerge %16 None
+               OpBranchConditional %70 %14 %15
+         %14 = OpLabel
+         %71 = OpISub %uint %69 %uint_1
+         %72 = OpUGreaterThan %bool %28 %71
+         %73 = OpSelect %uint %72 %71 %28
+         %74 = OpAccessChain %_ptr_StorageBuffer_v4float %32 %uint_0 %73
+               OpStore %74 %68
+               OpBranch %16
+         %15 = OpLabel
+               OpBranch %16
+         %16 = OpLabel
+               OpBranch %18
+         %17 = OpLabel
+               OpBranch %18
+         %18 = OpLabel
+               OpReturn
+               OpFunctionEnd

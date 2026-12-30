@@ -1,0 +1,224 @@
+; SPIR-V
+; Version: 1.6
+; Generator: Khronos; 0
+; Bound: 121
+; Schema: 0
+               OpCapability Shader
+          %1 = OpExtInstImport "GLSL.std.450"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %cs_main "cs_main" %gid %u_step %parts
+               OpExecutionModeId %cs_main LocalSizeId %uint_32 %uint_1 %uint_1
+               OpMemberName %Particle 0 "pos"
+               OpMemberName %Particle 1 "vel"
+               OpMemberName %Particle_0 0 "pos"
+               OpMemberName %Particle_0 1 "vel"
+               OpMemberName %ParticleBuf 0 "items"
+               OpMemberName %StepParams 0 "dt"
+               OpMemberName %StepParams 1 "substeps"
+               OpDecorate %gid BuiltIn GlobalInvocationId
+               OpMemberDecorate %Particle_0 0 Offset 0
+               OpMemberDecorate %Particle_0 1 Offset 8
+               OpDecorate %_runtimearr_Particle_0 ArrayStride 16
+               OpMemberDecorate %ParticleBuf 0 Offset 0
+               OpDecorate %ParticleBuf Block
+               OpDecorate %parts DescriptorSet 0
+               OpDecorate %parts Binding 1
+               OpMemberDecorate %StepParams 0 Offset 0
+               OpMemberDecorate %StepParams 1 Offset 4
+               OpDecorate %StepParams Block
+               OpDecorate %u_step DescriptorSet 0
+               OpDecorate %u_step Binding 0
+       %uint = OpTypeInt 32 0
+     %v3uint = OpTypeVector %uint 3
+%_ptr_Input_v3uint = OpTypePointer Input %v3uint
+        %gid = OpVariable %_ptr_Input_v3uint Input
+       %void = OpTypeVoid
+          %8 = OpTypeFunction %void
+      %float = OpTypeFloat 32
+    %v2float = OpTypeVector %float 2
+   %Particle = OpTypeStruct %v2float %v2float
+%_ptr_Function_Particle = OpTypePointer Function %Particle
+%_ptr_Function_uint = OpTypePointer Function %uint
+ %Particle_0 = OpTypeStruct %v2float %v2float
+%_runtimearr_Particle_0 = OpTypeRuntimeArray %Particle_0
+%ParticleBuf = OpTypeStruct %_runtimearr_Particle_0
+%_ptr_StorageBuffer_ParticleBuf = OpTypePointer StorageBuffer %ParticleBuf
+      %parts = OpVariable %_ptr_StorageBuffer_ParticleBuf StorageBuffer
+       %bool = OpTypeBool
+     %uint_0 = OpConstant %uint 0
+     %uint_1 = OpConstant %uint 1
+%_ptr_StorageBuffer_Particle_0 = OpTypePointer StorageBuffer %Particle_0
+         %69 = OpConstantNull %Particle
+    %uint_16 = OpConstant %uint 16
+ %StepParams = OpTypeStruct %float %uint
+%_ptr_Uniform_StepParams = OpTypePointer Uniform %StepParams
+     %u_step = OpVariable %_ptr_Uniform_StepParams Uniform
+%_ptr_Uniform_uint = OpTypePointer Uniform %uint
+%_ptr_Function_v2float = OpTypePointer Function %v2float
+%_ptr_Uniform_float = OpTypePointer Uniform %float
+     %uint_8 = OpConstant %uint 8
+%float_0_980000019 = OpConstant %float 0.980000019
+     %uint_4 = OpConstant %uint 4
+    %uint_32 = OpConstant %uint 32
+    %cs_main = OpFunction %void None %8
+          %9 = OpLabel
+               ; c06_particle_step_max_trips.npksl:25: var p = parts.items[gid.x];
+          %p = OpVariable %_ptr_Function_Particle Function
+               ; c06_particle_step_max_trips.npksl:26: var step_i: u32 = 0u;
+     %step_i = OpVariable %_ptr_Function_uint Function
+               ; c06_particle_step_max_trips.npksl:31: var damp_k: u32 = 0u;
+     %damp_k = OpVariable %_ptr_Function_uint Function
+               ; c06_particle_step_max_trips.npksl:27: @max_trips(16) while step_i < u_step.substeps {
+  %_npk_trip = OpVariable %_ptr_Function_uint Function
+               ; c06_particle_step_max_trips.npksl:32: @max_trips(8) loop {
+%_npk_trip_0 = OpVariable %_ptr_Function_uint Function
+               ; c06_particle_step_max_trips.npksl:25: var p = parts.items[gid.x];
+%_npk_oob_val = OpVariable %_ptr_Function_Particle Function
+               ; c06_particle_step_max_trips.npksl:20: fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+         %47 = OpLoad %v3uint %gid
+               ; c06_particle_step_max_trips.npksl:21: let n = arrayLength(&parts.items);
+         %53 = OpArrayLength %uint %parts 0
+               ; c06_particle_step_max_trips.npksl:22: if gid.x >= n {
+         %54 = OpCompositeExtract %uint %47 0
+         %56 = OpUGreaterThanEqual %bool %54 %53
+               OpSelectionMerge %12 None
+               OpBranchConditional %56 %10 %11
+         %10 = OpLabel
+               ; c06_particle_step_max_trips.npksl:23: return;
+               OpReturn
+         %11 = OpLabel
+               ; c06_particle_step_max_trips.npksl:22: if gid.x >= n {
+               OpBranch %12
+         %12 = OpLabel
+               ; c06_particle_step_max_trips.npksl:25: var p = parts.items[gid.x];
+         %57 = OpCompositeExtract %uint %47 0
+         %58 = OpArrayLength %uint %parts 0
+         %60 = OpUGreaterThan %bool %58 %uint_0
+               OpSelectionMerge %15 None
+               OpBranchConditional %60 %13 %14
+         %13 = OpLabel
+         %62 = OpISub %uint %58 %uint_1
+         %63 = OpUGreaterThan %bool %57 %62
+         %64 = OpSelect %uint %63 %62 %57
+         %66 = OpAccessChain %_ptr_StorageBuffer_Particle_0 %parts %uint_0 %64
+         %67 = OpLoad %Particle_0 %66
+         %68 = OpCopyLogical %Particle %67
+               OpStore %_npk_oob_val %68
+               OpBranch %15
+         %14 = OpLabel
+               OpStore %_npk_oob_val %69
+               OpBranch %15
+         %15 = OpLabel
+         %70 = OpLoad %Particle %_npk_oob_val
+               OpStore %p %70
+               ; c06_particle_step_max_trips.npksl:26: var step_i: u32 = 0u;
+               OpStore %step_i %uint_0
+               ; c06_particle_step_max_trips.npksl:27: @max_trips(16) while step_i < u_step.substeps {
+               OpBranch %16
+         %16 = OpLabel
+               OpStore %_npk_trip %uint_0
+               OpBranch %17
+         %17 = OpLabel
+               OpLoopMerge %24 %23 None
+               OpBranch %18
+         %18 = OpLabel
+         %71 = OpLoad %uint %_npk_trip
+         %73 = OpUGreaterThanEqual %bool %71 %uint_16
+               OpSelectionMerge %20 None
+               OpBranchConditional %73 %19 %20
+         %19 = OpLabel
+               OpBranch %24
+         %20 = OpLabel
+         %74 = OpIAdd %uint %71 %uint_1
+               OpStore %_npk_trip %74
+               OpBranch %21
+         %21 = OpLabel
+         %75 = OpLoad %uint %step_i
+         %80 = OpAccessChain %_ptr_Uniform_uint %u_step %uint_1
+         %81 = OpLoad %uint %80
+         %82 = OpULessThan %bool %75 %81
+               OpSelectionMerge %22 None
+               OpBranchConditional %82 %22 %24
+         %22 = OpLabel
+               ; c06_particle_step_max_trips.npksl:28: p.pos += p.vel * u_step.dt;
+         %84 = OpAccessChain %_ptr_Function_v2float %p %uint_0
+         %85 = OpLoad %v2float %84
+         %86 = OpAccessChain %_ptr_Function_v2float %p %uint_1
+         %87 = OpLoad %v2float %86
+         %89 = OpAccessChain %_ptr_Uniform_float %u_step %uint_0
+         %90 = OpLoad %float %89
+         %91 = OpVectorTimesScalar %v2float %87 %90
+         %92 = OpFAdd %v2float %85 %91
+         %93 = OpAccessChain %_ptr_Function_v2float %p %uint_0
+               OpStore %93 %92
+               ; c06_particle_step_max_trips.npksl:29: step_i += 1u;
+         %94 = OpLoad %uint %step_i
+         %95 = OpIAdd %uint %94 %uint_1
+               OpStore %step_i %95
+               ; c06_particle_step_max_trips.npksl:27: @max_trips(16) while step_i < u_step.substeps {
+               OpBranch %23
+         %23 = OpLabel
+               OpBranch %17
+         %24 = OpLabel
+               ; c06_particle_step_max_trips.npksl:31: var damp_k: u32 = 0u;
+               OpStore %damp_k %uint_0
+               ; c06_particle_step_max_trips.npksl:32: @max_trips(8) loop {
+               OpBranch %25
+         %25 = OpLabel
+               OpStore %_npk_trip_0 %uint_0
+               OpBranch %26
+         %26 = OpLabel
+               OpLoopMerge %32 %31 None
+               OpBranch %27
+         %27 = OpLabel
+         %96 = OpLoad %uint %_npk_trip_0
+         %98 = OpUGreaterThanEqual %bool %96 %uint_8
+               OpSelectionMerge %29 None
+               OpBranchConditional %98 %28 %29
+         %28 = OpLabel
+               OpBranch %32
+         %29 = OpLabel
+         %99 = OpIAdd %uint %96 %uint_1
+               OpStore %_npk_trip_0 %99
+               OpBranch %30
+         %30 = OpLabel
+               ; c06_particle_step_max_trips.npksl:33: p.vel *= 0.98;
+        %100 = OpAccessChain %_ptr_Function_v2float %p %uint_1
+        %101 = OpLoad %v2float %100
+        %103 = OpVectorTimesScalar %v2float %101 %float_0_980000019
+        %104 = OpAccessChain %_ptr_Function_v2float %p %uint_1
+               OpStore %104 %103
+               ; c06_particle_step_max_trips.npksl:32: @max_trips(8) loop {
+               OpBranch %31
+         %31 = OpLabel
+               ; c06_particle_step_max_trips.npksl:35: damp_k++;
+        %105 = OpLoad %uint %damp_k
+        %106 = OpIAdd %uint %105 %uint_1
+               OpStore %damp_k %106
+               ; c06_particle_step_max_trips.npksl:36: break if damp_k >= 4u;
+        %107 = OpLoad %uint %damp_k
+        %109 = OpUGreaterThanEqual %bool %107 %uint_4
+               ; c06_particle_step_max_trips.npksl:32: @max_trips(8) loop {
+               OpBranchConditional %109 %32 %26
+         %32 = OpLabel
+               ; c06_particle_step_max_trips.npksl:39: parts.items[gid.x] = p;
+        %110 = OpCompositeExtract %uint %47 0
+        %111 = OpLoad %Particle %p
+        %112 = OpArrayLength %uint %parts 0
+        %113 = OpUGreaterThan %bool %112 %uint_0
+               OpSelectionMerge %35 None
+               OpBranchConditional %113 %33 %34
+         %33 = OpLabel
+        %114 = OpISub %uint %112 %uint_1
+        %115 = OpUGreaterThan %bool %110 %114
+        %116 = OpSelect %uint %115 %114 %110
+        %117 = OpAccessChain %_ptr_StorageBuffer_Particle_0 %parts %uint_0 %116
+        %118 = OpCopyLogical %Particle_0 %111
+               OpStore %117 %118
+               OpBranch %35
+         %34 = OpLabel
+               OpBranch %35
+         %35 = OpLabel
+               ; c06_particle_step_max_trips.npksl:20: fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+               OpReturn
+               OpFunctionEnd

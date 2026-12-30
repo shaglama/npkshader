@@ -1,0 +1,143 @@
+; SPIR-V
+; Version: 1.6
+; Generator: Khronos; 0
+; Bound: 116
+; Schema: 0
+               OpCapability Shader
+          %1 = OpExtInstImport "GLSL.std.450"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %2 "cs_main" %gl_LocalInvocationIndex %17 %107
+               OpExecutionModeId %2 LocalSizeId %uint_64 %uint_1 %uint_1
+               OpDecorate %gl_LocalInvocationIndex BuiltIn LocalInvocationIndex
+               OpMemberDecorate %_struct_15 0 Offset 0
+               OpMemberDecorate %_struct_15 1 Offset 4
+               OpMemberDecorate %_struct_15 2 Offset 8
+               OpMemberDecorate %_struct_15 3 Offset 12
+               OpDecorate %_struct_15 Block
+               OpDecorate %17 DescriptorSet 0
+               OpDecorate %17 Binding 0
+               OpDecorate %_arr_int_uint_64 ArrayStride 4
+               OpDecorate %_arr_uint_uint_64 ArrayStride 4
+               OpMemberDecorate %_struct_105 0 Offset 0
+               OpMemberDecorate %_struct_105 1 Offset 256
+               OpDecorate %_struct_105 Block
+               OpDecorate %107 DescriptorSet 0
+               OpDecorate %107 Binding 1
+       %uint = OpTypeInt 32 0
+%_ptr_Input_uint = OpTypePointer Input %uint
+%gl_LocalInvocationIndex = OpVariable %_ptr_Input_uint Input
+       %void = OpTypeVoid
+          %7 = OpTypeFunction %void
+        %int = OpTypeInt 32 1
+     %int_32 = OpConstant %int 32
+      %float = OpTypeFloat 32
+ %_struct_15 = OpTypeStruct %int %uint %uint %float
+%_ptr_Uniform__struct_15 = OpTypePointer Uniform %_struct_15
+         %17 = OpVariable %_ptr_Uniform__struct_15 Uniform
+     %uint_0 = OpConstant %uint 0
+%_ptr_Uniform_int = OpTypePointer Uniform %int
+      %int_0 = OpConstant %int 0
+      %int_1 = OpConstant %int 1
+     %int_n1 = OpConstant %int -1
+%int_n2147483648 = OpConstant %int -2147483648
+       %bool = OpTypeBool
+      %false = OpConstantFalse %bool
+       %true = OpConstantTrue %bool
+     %uint_1 = OpConstant %uint 1
+%_ptr_Uniform_uint = OpTypePointer Uniform %uint
+     %uint_2 = OpConstant %uint 2
+    %uint_31 = OpConstant %uint 31
+     %uint_3 = OpConstant %uint 3
+%_ptr_Uniform_float = OpTypePointer Uniform %float
+    %float_0 = OpConstant %float 0
+%float_n2_14748365e_09 = OpConstant %float -2.14748365e+09
+%float_2_14748365e_09 = OpConstant %float 2.14748365e+09
+%int_2147483647 = OpConstant %int 2147483647
+%float_4_2949673e_09 = OpConstant %float 4.2949673e+09
+%uint_4294967295 = OpConstant %uint 4294967295
+    %uint_63 = OpConstant %uint 63
+    %uint_64 = OpConstant %uint 64
+%_arr_int_uint_64 = OpTypeArray %int %uint_64
+%_arr_uint_uint_64 = OpTypeArray %uint %uint_64
+%_struct_105 = OpTypeStruct %_arr_int_uint_64 %_arr_uint_uint_64
+%_ptr_StorageBuffer__struct_105 = OpTypePointer StorageBuffer %_struct_105
+        %107 = OpVariable %_ptr_StorageBuffer__struct_105 StorageBuffer
+%_ptr_StorageBuffer_int = OpTypePointer StorageBuffer %int
+%_ptr_StorageBuffer_uint = OpTypePointer StorageBuffer %uint
+          %2 = OpFunction %void None %7
+          %8 = OpLabel
+          %9 = OpLoad %uint %gl_LocalInvocationIndex
+         %11 = OpBitcast %int %9
+         %13 = OpISub %int %11 %int_32
+         %20 = OpAccessChain %_ptr_Uniform_int %17 %uint_0
+         %21 = OpLoad %int %20
+         %29 = OpIEqual %bool %21 %int_0
+         %30 = OpIEqual %bool %13 %int_n2147483648
+         %31 = OpIEqual %bool %21 %int_n1
+         %32 = OpSelect %bool %30 %31 %false
+         %33 = OpSelect %bool %29 %true %32
+         %34 = OpSelect %int %33 %int_1 %21
+         %35 = OpSDiv %int %13 %34
+         %36 = OpAccessChain %_ptr_Uniform_int %17 %uint_0
+         %37 = OpLoad %int %36
+         %38 = OpIEqual %bool %37 %int_0
+         %39 = OpIEqual %bool %13 %int_n2147483648
+         %40 = OpIEqual %bool %37 %int_n1
+         %41 = OpSelect %bool %39 %40 %false
+         %42 = OpSelect %bool %38 %true %41
+         %43 = OpSelect %int %42 %int_1 %37
+         %44 = OpSRem %int %13 %43
+         %47 = OpAccessChain %_ptr_Uniform_uint %17 %uint_1
+         %48 = OpLoad %uint %47
+         %49 = OpIEqual %bool %48 %uint_0
+         %50 = OpSelect %uint %49 %uint_1 %48
+         %51 = OpUDiv %uint %9 %50
+         %53 = OpAccessChain %_ptr_Uniform_uint %17 %uint_2
+         %54 = OpLoad %uint %53
+         %56 = OpBitwiseAnd %uint %54 %uint_31
+         %57 = OpShiftLeftLogical %uint %9 %56
+         %58 = OpAccessChain %_ptr_Uniform_uint %17 %uint_2
+         %59 = OpLoad %uint %58
+         %60 = OpBitwiseAnd %uint %59 %uint_31
+         %61 = OpShiftRightLogical %uint %9 %60
+         %62 = OpBitwiseXor %uint %57 %61
+         %65 = OpAccessChain %_ptr_Uniform_float %17 %uint_3
+         %66 = OpLoad %float %65
+         %68 = OpIsNan %bool %66
+         %69 = OpLogicalNot %bool %68
+         %72 = OpFOrdLessThanEqual %bool %66 %float_n2_14748365e_09
+         %73 = OpFOrdGreaterThanEqual %bool %66 %float_2_14748365e_09
+         %74 = OpSelect %float %69 %66 %float_0
+         %75 = OpSelect %float %72 %float_0 %74
+         %76 = OpSelect %float %73 %float_0 %75
+         %77 = OpConvertFToS %int %76
+         %79 = OpSelect %int %72 %int_n2147483648 %77
+         %80 = OpSelect %int %73 %int_2147483647 %79
+         %81 = OpSelect %int %69 %80 %int_0
+         %82 = OpAccessChain %_ptr_Uniform_float %17 %uint_3
+         %83 = OpLoad %float %82
+         %84 = OpIsNan %bool %83
+         %85 = OpLogicalNot %bool %84
+         %87 = OpFOrdLessThanEqual %bool %83 %float_0
+         %88 = OpFOrdGreaterThanEqual %bool %83 %float_4_2949673e_09
+         %89 = OpSelect %float %85 %83 %float_0
+         %90 = OpSelect %float %87 %float_0 %89
+         %91 = OpSelect %float %88 %float_0 %90
+         %92 = OpConvertFToU %uint %91
+         %94 = OpSelect %uint %87 %uint_0 %92
+         %95 = OpSelect %uint %88 %uint_4294967295 %94
+         %96 = OpSelect %uint %85 %95 %uint_0
+         %97 = OpIAdd %int %35 %44
+         %98 = OpBitwiseXor %int %97 %81
+        %100 = OpUGreaterThan %bool %9 %uint_63
+        %101 = OpSelect %uint %100 %uint_63 %9
+        %109 = OpAccessChain %_ptr_StorageBuffer_int %107 %uint_0 %101
+               OpStore %109 %98
+        %110 = OpIAdd %uint %51 %62
+        %111 = OpBitwiseOr %uint %110 %96
+        %112 = OpUGreaterThan %bool %9 %uint_63
+        %113 = OpSelect %uint %112 %uint_63 %9
+        %115 = OpAccessChain %_ptr_StorageBuffer_uint %107 %uint_1 %113
+               OpStore %115 %111
+               OpReturn
+               OpFunctionEnd

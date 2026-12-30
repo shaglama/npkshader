@@ -18,6 +18,7 @@
 //   - A program is compiled, or refused with a diagnostic (hostile IR: with any error).
 //   - The IR passes `verify_ir_module` after every pass.
 //   - What was accepted is emitted, in both block layouts, and the emitter's own check of the module holds.
+//   - Every fourth module is also emitted with debug information and disassembled.
 // REPORT gets a line of counts, or the seed, the kind and what went wrong. Every EVERY-th compiled module is written
 // to SPV_PREFIX<seed>.<kind>.spv, for spirv-val.
 //
@@ -34,6 +35,7 @@ use "../src/backends/emit_spirv_1_6.npk".*;
 use "../src/backends/emit_npk_reflection.npk".*;
 use "../src/backends/emit_cpu_simd_fb.npk".*;
 use "../src/backends/cpu_range.npk".*;
+use "../src/backends/spirv_disasm_debug.npk".*;
 use "../src/backends/text_out.npk".{put_int, to_text};
 
 // --- Compiling One Program -------------------------------------------------
@@ -86,6 +88,16 @@ func:finish = Outcome(NpkShaderIR->:ir, bool:hostile, DiagList->:dl) never fails
     Result<List<uint32>>:spv = emit_spirv_1_6_words(ir, @plan, lim, dl);
     if (spv.is_error) { pass is (hostile) : (raw gave(REFUSED)) : (raw refused_or(25i32, dl)); }
     List<uint32>:words = move(spv.value);
+    if ((words.count % 4i64) == 0i64) {
+        ShaderSourceSet:sources = ShaderSourceSet{ modules: raw list_init::<SourceModule>(1i64) };
+        Result<int64>:added = source_set_add(@sources, "m", "a\nb\n", lim);
+        Result<List<uint32>>:debug = emit_spirv_1_6_debug_words(ir, @plan, -1i64, @sources, lim, dl);
+        if (added.is_error) { pass raw gave(31i32); }
+        if (debug.is_error) { pass raw gave(31i32); }
+        List<uint32>:dw = move(debug.value);
+        SpirvText:t = raw disassemble_spirv(dw[0i64...dw.count], SpirvTextStyle.Source);
+        if (t.bad_word >= 0i64) { pass raw gave(32i32); }
+    }
     Result<string>:refl = emit_nitpick_reflection_npk(ir, @plan, "m_refl", "./q16_rt.npk", dl);
     if (refl.is_error && (!hostile)) { pass raw refused_or(26i32, dl); }
 

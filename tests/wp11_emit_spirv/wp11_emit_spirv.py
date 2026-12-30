@@ -124,34 +124,34 @@ def spirv_val(directory: Path, names: list[str]) -> str:
     return f"{version.split(',')[0]}: {len(names)} modules valid for Vulkan 1.3 and 1.4"
 
 
-def check_ir(ll_path: Path) -> int:
+def check_ir(ll_path: Path, modules: tuple[str, ...] = ("emit_spirv_1_6", "spirv_ops", "block_order"), at_least: int = 60) -> int:
     fns = {m[1] or m[2]: m[3] for m in FUNCTION_RE.finditer(ll_path.read_text(encoding="utf-8"))}
-    fns = {k: v for k, v in fns.items() if k.startswith(("npk.emit_spirv_1_6.", "npk.block_order.")) and ".vt." not in k}
-    assert len(fns) >= 60, f"expected >= 60 emitter functions in the IR, found {len(fns)}"
+    fns = {k: v for k, v in fns.items() if k.startswith(tuple(f"npk.{m}." for m in modules)) and ".vt." not in k}
+    assert len(fns) >= at_least, f"expected >= {at_least} functions of {modules} in the IR, found {len(fns)}"
     for what, pattern in (("floating-point op", FLOAT_RE), ("indirect call", INDIRECT_RE)):
         found = [f"{nm}: {ln.strip()}" for nm, body in fns.items() for ln in body.splitlines() if pattern.search(ln)]
-        assert not found, f"{what} in the emitter's IR:\n  " + "\n  ".join(found[:10])
+        assert not found, f"{what} in the IR:\n  " + "\n  ".join(found[:10])
     graph = {nm: {a or b for a, b in NAME_RE.findall(body)} & fns.keys() for nm, body in fns.items()}
     for root in graph:
         seen: set[str] = set()
         todo = list(graph[root])
         while todo:
             cur = todo.pop()
-            assert cur != root, f"recursion in the emitter's IR involving {root}"
+            assert cur != root, f"recursion in the IR involving {root}"
             if cur not in seen:
                 seen.add(cur)
                 todo.extend(graph[cur])
     return len(fns)
 
 
-def check_nikos(ll_path: Path) -> str:
+def check_nikos(ll_path: Path, symbolic: str = "npk.wp11_emit_spirv.nikos_symbolic_spirv_harness") -> str:
     def run(*entry: str) -> str:
         r = subprocess.run([str(VERIFY_NIKOS_SH), str(ll_path), *entry], text=True, capture_output=True, check=False)
         assert r.returncode == 0, f"verify_nikos.sh failed:\n{r.stdout}\n{r.stderr}"
         return r.stdout
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        outs = list(pool.map(lambda e: run(*e), [(), ("npk.wp11_emit_spirv.nikos_symbolic_spirv_harness",)]))
+        outs = list(pool.map(lambda e: run(*e), [(), (symbolic,)]))
     if "SKIPPED" in outs[0]:
         return "NIKOS SKIPPED (NPKSHADER_ALLOW_NO_NIKOS=1)"
     for out in outs:

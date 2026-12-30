@@ -1,0 +1,173 @@
+; SPIR-V
+; Version: 1.6
+; Generator: Khronos; 0
+; Bound: 148
+; Schema: 0
+               OpCapability Shader
+               OpCapability ImageQuery
+          %1 = OpExtInstImport "GLSL.std.450"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %2 "cs_main" %gl_GlobalInvocationID %32 %17
+               OpExecutionModeId %2 LocalSizeId %uint_8 %uint_8 %uint_1
+               OpDecorate %gl_GlobalInvocationID BuiltIn GlobalInvocationId
+               OpDecorate %17 DescriptorSet 0
+               OpDecorate %17 Binding 1
+               OpDecorate %17 NonReadable
+               OpMemberDecorate %_struct_30 0 Offset 0
+               OpMemberDecorate %_struct_30 1 Offset 12
+               OpDecorate %_struct_30 Block
+               OpDecorate %32 DescriptorSet 0
+               OpDecorate %32 Binding 0
+       %uint = OpTypeInt 32 0
+     %v3uint = OpTypeVector %uint 3
+%_ptr_Input_v3uint = OpTypePointer Input %v3uint
+%gl_GlobalInvocationID = OpVariable %_ptr_Input_v3uint Input
+       %void = OpTypeVoid
+          %8 = OpTypeFunction %void
+     %v2uint = OpTypeVector %uint 2
+         %15 = OpTypeImage %uint 2D 0 0 0 2 R32ui
+%_ptr_UniformConstant_15 = OpTypePointer UniformConstant %15
+         %17 = OpVariable %_ptr_UniformConstant_15 UniformConstant
+       %bool = OpTypeBool
+      %float = OpTypeFloat 32
+    %v3float = OpTypeVector %float 3
+ %_struct_30 = OpTypeStruct %v3float %float
+%_ptr_Uniform__struct_30 = OpTypePointer Uniform %_struct_30
+         %32 = OpVariable %_ptr_Uniform__struct_30 Uniform
+     %uint_0 = OpConstant %uint 0
+%_ptr_Uniform_float = OpTypePointer Uniform %float
+    %float_0 = OpConstant %float 0
+    %float_1 = OpConstant %float 1
+  %float_255 = OpConstant %float 255
+%float_4_2949673e_09 = OpConstant %float 4.2949673e+09
+%uint_4294967295 = OpConstant %uint 4294967295
+     %uint_1 = OpConstant %uint 1
+     %uint_2 = OpConstant %uint 2
+    %uint_24 = OpConstant %uint 24
+    %uint_31 = OpConstant %uint 31
+    %uint_16 = OpConstant %uint 16
+     %uint_8 = OpConstant %uint 8
+        %int = OpTypeInt 32 1
+      %v2int = OpTypeVector %int 2
+     %v4uint = OpTypeVector %uint 4
+        %134 = OpConstantComposite %v2uint %uint_0 %uint_0
+        %135 = OpConstantComposite %v2uint %uint_1 %uint_1
+     %v2bool = OpTypeVector %bool 2
+      %int_0 = OpConstant %int 0
+        %141 = OpConstantComposite %v2int %int_0 %int_0
+          %2 = OpFunction %void None %8
+          %9 = OpLabel
+         %13 = OpLoad %v3uint %gl_GlobalInvocationID
+         %18 = OpLoad %15 %17
+         %19 = OpImageQuerySize %v2uint %18
+         %20 = OpCompositeExtract %uint %13 0
+         %21 = OpCompositeExtract %uint %19 0
+         %23 = OpULessThan %bool %20 %21
+         %24 = OpCompositeExtract %uint %13 1
+         %25 = OpCompositeExtract %uint %19 1
+         %26 = OpULessThan %bool %24 %25
+         %27 = OpLogicalAnd %bool %23 %26
+               OpSelectionMerge %12 None
+               OpBranchConditional %27 %10 %11
+         %10 = OpLabel
+         %35 = OpAccessChain %_ptr_Uniform_float %32 %uint_0 %uint_0
+         %36 = OpLoad %float %35
+         %39 = OpExtInst %float %1 NMax %36 %float_0
+         %40 = OpExtInst %float %1 NMin %39 %float_1
+         %42 = OpFMul %float %40 %float_255
+         %43 = OpExtInst %float %1 RoundEven %42
+         %44 = OpIsNan %bool %43
+         %45 = OpLogicalNot %bool %44
+         %47 = OpFOrdLessThanEqual %bool %43 %float_0
+         %48 = OpFOrdGreaterThanEqual %bool %43 %float_4_2949673e_09
+         %49 = OpSelect %float %45 %43 %float_0
+         %50 = OpSelect %float %47 %float_0 %49
+         %51 = OpSelect %float %48 %float_0 %50
+         %52 = OpConvertFToU %uint %51
+         %54 = OpSelect %uint %47 %uint_0 %52
+         %55 = OpSelect %uint %48 %uint_4294967295 %54
+         %56 = OpSelect %uint %45 %55 %uint_0
+         %58 = OpAccessChain %_ptr_Uniform_float %32 %uint_0 %uint_1
+         %59 = OpLoad %float %58
+         %60 = OpExtInst %float %1 NMax %59 %float_0
+         %61 = OpExtInst %float %1 NMin %60 %float_1
+         %62 = OpFMul %float %61 %float_255
+         %63 = OpExtInst %float %1 RoundEven %62
+         %64 = OpIsNan %bool %63
+         %65 = OpLogicalNot %bool %64
+         %66 = OpFOrdLessThanEqual %bool %63 %float_0
+         %67 = OpFOrdGreaterThanEqual %bool %63 %float_4_2949673e_09
+         %68 = OpSelect %float %65 %63 %float_0
+         %69 = OpSelect %float %66 %float_0 %68
+         %70 = OpSelect %float %67 %float_0 %69
+         %71 = OpConvertFToU %uint %70
+         %72 = OpSelect %uint %66 %uint_0 %71
+         %73 = OpSelect %uint %67 %uint_4294967295 %72
+         %74 = OpSelect %uint %65 %73 %uint_0
+         %76 = OpAccessChain %_ptr_Uniform_float %32 %uint_0 %uint_2
+         %77 = OpLoad %float %76
+         %78 = OpExtInst %float %1 NMax %77 %float_0
+         %79 = OpExtInst %float %1 NMin %78 %float_1
+         %80 = OpFMul %float %79 %float_255
+         %81 = OpExtInst %float %1 RoundEven %80
+         %82 = OpIsNan %bool %81
+         %83 = OpLogicalNot %bool %82
+         %84 = OpFOrdLessThanEqual %bool %81 %float_0
+         %85 = OpFOrdGreaterThanEqual %bool %81 %float_4_2949673e_09
+         %86 = OpSelect %float %83 %81 %float_0
+         %87 = OpSelect %float %84 %float_0 %86
+         %88 = OpSelect %float %85 %float_0 %87
+         %89 = OpConvertFToU %uint %88
+         %90 = OpSelect %uint %84 %uint_0 %89
+         %91 = OpSelect %uint %85 %uint_4294967295 %90
+         %92 = OpSelect %uint %83 %91 %uint_0
+         %93 = OpAccessChain %_ptr_Uniform_float %32 %uint_1
+         %94 = OpLoad %float %93
+         %95 = OpExtInst %float %1 NMax %94 %float_0
+         %96 = OpExtInst %float %1 NMin %95 %float_1
+         %97 = OpFMul %float %96 %float_255
+         %98 = OpExtInst %float %1 RoundEven %97
+         %99 = OpIsNan %bool %98
+        %100 = OpLogicalNot %bool %99
+        %101 = OpFOrdLessThanEqual %bool %98 %float_0
+        %102 = OpFOrdGreaterThanEqual %bool %98 %float_4_2949673e_09
+        %103 = OpSelect %float %100 %98 %float_0
+        %104 = OpSelect %float %101 %float_0 %103
+        %105 = OpSelect %float %102 %float_0 %104
+        %106 = OpConvertFToU %uint %105
+        %107 = OpSelect %uint %101 %uint_0 %106
+        %108 = OpSelect %uint %102 %uint_4294967295 %107
+        %109 = OpSelect %uint %100 %108 %uint_0
+        %112 = OpBitwiseAnd %uint %uint_24 %uint_31
+        %113 = OpShiftLeftLogical %uint %109 %112
+        %115 = OpBitwiseAnd %uint %uint_16 %uint_31
+        %116 = OpShiftLeftLogical %uint %56 %115
+        %117 = OpBitwiseOr %uint %113 %116
+        %119 = OpBitwiseAnd %uint %uint_8 %uint_31
+        %120 = OpShiftLeftLogical %uint %74 %119
+        %121 = OpBitwiseOr %uint %117 %120
+        %122 = OpBitwiseOr %uint %121 %92
+        %123 = OpCompositeExtract %uint %13 0
+        %125 = OpBitcast %int %123
+        %126 = OpCompositeExtract %uint %13 1
+        %127 = OpBitcast %int %126
+        %129 = OpCompositeConstruct %v2int %125 %127
+        %131 = OpCompositeConstruct %v4uint %122 %uint_0 %uint_0 %uint_0
+        %132 = OpLoad %15 %17
+        %133 = OpImageQuerySize %v2uint %132
+        %137 = OpUGreaterThan %v2bool %133 %134
+        %138 = OpISub %v2uint %133 %135
+        %139 = OpSelect %v2uint %137 %138 %134
+        %142 = OpSLessThan %v2bool %129 %141
+        %143 = OpSelect %v2int %142 %141 %129
+        %144 = OpBitcast %v2uint %143
+        %145 = OpUGreaterThan %v2bool %144 %139
+        %146 = OpSelect %v2uint %145 %139 %144
+        %147 = OpLoad %15 %17
+               OpImageWrite %147 %146 %131
+               OpBranch %12
+         %11 = OpLabel
+               OpBranch %12
+         %12 = OpLabel
+               OpReturn
+               OpFunctionEnd

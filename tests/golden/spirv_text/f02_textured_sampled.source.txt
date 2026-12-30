@@ -1,0 +1,90 @@
+; SPIR-V
+; Version: 1.6
+; Generator: Khronos; 0
+; Bound: 57
+; Schema: 0
+               OpCapability Shader
+          %1 = OpExtInstImport "GLSL.std.450"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Fragment %fs_main "fs_main" %uv %result %u_tex %tex_albedo %smp_linear
+               OpExecutionMode %fs_main OriginUpperLeft
+               OpMemberName %TexParams 0 "uv_scale"
+               OpMemberName %TexParams 1 "uv_offset"
+               OpMemberName %TexParams 2 "exposure"
+               OpDecorate %uv Location 0
+               OpDecorate %result Location 0
+               OpMemberDecorate %TexParams 0 Offset 0
+               OpMemberDecorate %TexParams 1 Offset 8
+               OpMemberDecorate %TexParams 2 Offset 16
+               OpDecorate %TexParams Block
+               OpDecorate %u_tex DescriptorSet 0
+               OpDecorate %u_tex Binding 0
+               OpDecorate %tex_albedo DescriptorSet 0
+               OpDecorate %tex_albedo Binding 1
+               OpDecorate %smp_linear DescriptorSet 0
+               OpDecorate %smp_linear Binding 2
+      %float = OpTypeFloat 32
+    %v2float = OpTypeVector %float 2
+%_ptr_Input_v2float = OpTypePointer Input %v2float
+         %uv = OpVariable %_ptr_Input_v2float Input
+    %v4float = OpTypeVector %float 4
+%_ptr_Output_v4float = OpTypePointer Output %v4float
+     %result = OpVariable %_ptr_Output_v4float Output
+       %void = OpTypeVoid
+         %11 = OpTypeFunction %void
+  %TexParams = OpTypeStruct %v2float %v2float %float
+%_ptr_Uniform_TexParams = OpTypePointer Uniform %TexParams
+      %u_tex = OpVariable %_ptr_Uniform_TexParams Uniform
+       %uint = OpTypeInt 32 0
+     %uint_0 = OpConstant %uint 0
+%_ptr_Uniform_v2float = OpTypePointer Uniform %v2float
+     %uint_1 = OpConstant %uint 1
+         %27 = OpTypeImage %float 2D 0 0 0 1 Unknown
+%_ptr_UniformConstant_27 = OpTypePointer UniformConstant %27
+ %tex_albedo = OpVariable %_ptr_UniformConstant_27 UniformConstant
+         %31 = OpTypeSampler
+%_ptr_UniformConstant_31 = OpTypePointer UniformConstant %31
+ %smp_linear = OpVariable %_ptr_UniformConstant_31 UniformConstant
+         %35 = OpTypeSampledImage %27
+    %v3float = OpTypeVector %float 3
+     %uint_2 = OpConstant %uint 2
+%_ptr_Uniform_float = OpTypePointer Uniform %float
+         %49 = OpTypeFunction %v3float %v3float
+    %float_1 = OpConstant %float 1
+         %53 = OpConstantComposite %v3float %float_1 %float_1 %float_1
+    %fs_main = OpFunction %void None %11
+         %12 = OpLabel
+               ; f02_textured_sampled.npksl:17: fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+         %13 = OpLoad %v2float %uv
+               ; f02_textured_sampled.npksl:18: let sample_uv = uv * u_tex.uv_scale + u_tex.uv_offset;
+         %20 = OpAccessChain %_ptr_Uniform_v2float %u_tex %uint_0
+         %21 = OpLoad %v2float %20
+         %22 = OpFMul %v2float %13 %21
+         %24 = OpAccessChain %_ptr_Uniform_v2float %u_tex %uint_1
+         %25 = OpLoad %v2float %24
+         %26 = OpFAdd %v2float %22 %25
+               ; f02_textured_sampled.npksl:19: let raw_col = textureSample(tex_albedo, smp_linear, sample_uv);
+         %30 = OpLoad %27 %tex_albedo
+         %34 = OpLoad %31 %smp_linear
+         %36 = OpSampledImage %35 %30 %34
+         %37 = OpImageSampleImplicitLod %v4float %36 %26
+               ; f02_textured_sampled.npksl:20: let mapped = tonemap_reinhard(raw_col.rgb * u_tex.exposure);
+         %39 = OpVectorShuffle %v3float %37 %37 0 1 2
+         %42 = OpAccessChain %_ptr_Uniform_float %u_tex %uint_2
+         %43 = OpLoad %float %42
+         %44 = OpVectorTimesScalar %v3float %39 %43
+         %46 = OpFunctionCall %v3float %tonemap_reinhard %44
+               ; f02_textured_sampled.npksl:21: return vec4<f32>(mapped, raw_col.a);
+         %47 = OpCompositeExtract %float %37 3
+         %48 = OpCompositeConstruct %v4float %46 %47
+               OpStore %result %48
+               OpReturn
+               OpFunctionEnd
+%tonemap_reinhard = OpFunction %v3float None %49
+          %c = OpFunctionParameter %v3float
+         %51 = OpLabel
+               ; f02_textured_sampled.npksl:13: return c / (vec3<f32>(1.0, 1.0, 1.0) + c);
+         %54 = OpFAdd %v3float %53 %c
+         %55 = OpFDiv %v3float %c %54
+               OpReturnValue %55
+               OpFunctionEnd

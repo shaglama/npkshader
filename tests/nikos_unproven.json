@@ -22,5 +22,11 @@
       "interval"
     ],
     "unproven": {}
+  },
+  "wp23_spirv_disasm": {
+    "domains": [
+      "interval"
+    ],
+    "unproven": {}
   }
 }

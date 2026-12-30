@@ -109,6 +109,11 @@ stage = "program"
 path  = "tests/test_darthshader_ast_ir_fuzz.npk"
 
 [[test]]
+name  = "wp23"
+stage = "program"
+path  = "tests/wp23_spirv_disasm"
+
+[[test]]
 name  = "wp33"
 stage = "program"
 path  = "tests/wp33_q16_rt"

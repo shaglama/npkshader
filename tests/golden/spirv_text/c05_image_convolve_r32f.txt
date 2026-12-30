@@ -1,0 +1,173 @@
+; SPIR-V
+; Version: 1.6
+; Generator: Khronos; 0
+; Bound: 131
+; Schema: 0
+               OpCapability Shader
+               OpCapability ImageQuery
+          %1 = OpExtInstImport "GLSL.std.450"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %2 "cs_main" %gl_GlobalInvocationID %65 %34
+               OpExecutionModeId %2 LocalSizeId %uint_8 %uint_8 %uint_1
+               OpDecorate %gl_GlobalInvocationID BuiltIn GlobalInvocationId
+               OpDecorate %34 DescriptorSet 0
+               OpDecorate %34 Binding 1
+               OpDecorate %34 NonReadable
+               OpDecorate %65 DescriptorSet 0
+               OpDecorate %65 Binding 0
+       %uint = OpTypeInt 32 0
+     %v3uint = OpTypeVector %uint 3
+%_ptr_Input_v3uint = OpTypePointer Input %v3uint
+%gl_GlobalInvocationID = OpVariable %_ptr_Input_v3uint Input
+       %void = OpTypeVoid
+          %8 = OpTypeFunction %void
+      %float = OpTypeFloat 32
+%_ptr_Function_float = OpTypePointer Function %float
+        %int = OpTypeInt 32 1
+%_ptr_Function_int = OpTypePointer Function %int
+     %v2uint = OpTypeVector %uint 2
+         %32 = OpTypeImage %float 2D 0 0 0 2 R32f
+%_ptr_UniformConstant_32 = OpTypePointer UniformConstant %32
+         %34 = OpVariable %_ptr_UniformConstant_32 UniformConstant
+       %bool = OpTypeBool
+    %float_0 = OpConstant %float 0
+     %int_n1 = OpConstant %int -1
+      %int_1 = OpConstant %int 1
+      %v2int = OpTypeVector %int 2
+      %int_0 = OpConstant %int 0
+         %63 = OpTypeImage %float 2D 0 0 0 1 Unknown
+%_ptr_UniformConstant_63 = OpTypePointer UniformConstant %63
+         %65 = OpVariable %_ptr_UniformConstant_63 UniformConstant
+     %uint_0 = OpConstant %uint 0
+     %uint_1 = OpConstant %uint 1
+         %80 = OpConstantComposite %v2uint %uint_0 %uint_0
+         %81 = OpConstantComposite %v2uint %uint_1 %uint_1
+     %v2bool = OpTypeVector %bool 2
+         %86 = OpConstantComposite %v2int %int_0 %int_0
+    %v4float = OpTypeVector %float 4
+    %v3float = OpTypeVector %float 3
+%float_0_212599993 = OpConstant %float 0.212599993
+%float_0_715200007 = OpConstant %float 0.715200007
+%float_0_0722000003 = OpConstant %float 0.0722000003
+        %101 = OpConstantComposite %v3float %float_0_212599993 %float_0_715200007 %float_0_0722000003
+    %float_1 = OpConstant %float 1
+    %float_9 = OpConstant %float 9
+     %uint_8 = OpConstant %uint 8
+          %2 = OpFunction %void None %8
+          %9 = OpLabel
+         %25 = OpVariable %_ptr_Function_float Function
+         %28 = OpVariable %_ptr_Function_int Function
+         %29 = OpVariable %_ptr_Function_int Function
+         %30 = OpLoad %v3uint %gl_GlobalInvocationID
+         %35 = OpLoad %32 %34
+         %36 = OpImageQuerySize %v2uint %35
+         %37 = OpCompositeExtract %uint %30 0
+         %38 = OpCompositeExtract %uint %36 0
+         %40 = OpULessThan %bool %37 %38
+         %41 = OpCompositeExtract %uint %30 1
+         %42 = OpCompositeExtract %uint %36 1
+         %43 = OpULessThan %bool %41 %42
+         %44 = OpLogicalAnd %bool %40 %43
+               OpSelectionMerge %22 None
+               OpBranchConditional %44 %10 %21
+         %10 = OpLabel
+               OpStore %25 %float_0
+               OpStore %28 %int_n1
+               OpBranch %11
+         %11 = OpLabel
+               OpLoopMerge %20 %19 None
+               OpBranch %12
+         %12 = OpLabel
+         %47 = OpLoad %int %28
+         %49 = OpSLessThanEqual %bool %47 %int_1
+               OpSelectionMerge %13 None
+               OpBranchConditional %49 %13 %20
+         %13 = OpLabel
+               OpStore %29 %int_n1
+               OpBranch %14
+         %14 = OpLabel
+               OpLoopMerge %18 %17 None
+               OpBranch %15
+         %15 = OpLabel
+         %50 = OpLoad %int %29
+         %51 = OpSLessThanEqual %bool %50 %int_1
+               OpSelectionMerge %16 None
+               OpBranchConditional %51 %16 %18
+         %16 = OpLabel
+         %52 = OpCompositeExtract %uint %30 0
+         %53 = OpBitcast %int %52
+         %54 = OpLoad %int %29
+         %55 = OpIAdd %int %53 %54
+         %56 = OpCompositeExtract %uint %30 1
+         %57 = OpBitcast %int %56
+         %58 = OpLoad %int %28
+         %59 = OpIAdd %int %57 %58
+         %61 = OpCompositeConstruct %v2int %55 %59
+         %66 = OpLoad %63 %65
+         %67 = OpImageQueryLevels %uint %66
+         %70 = OpUGreaterThan %bool %67 %uint_0
+         %71 = OpISub %uint %67 %uint_1
+         %72 = OpSelect %uint %70 %71 %uint_0
+         %73 = OpSLessThan %bool %int_0 %int_0
+         %74 = OpSelect %int %73 %int_0 %int_0
+         %75 = OpBitcast %uint %74
+         %76 = OpUGreaterThan %bool %75 %72
+         %77 = OpSelect %uint %76 %72 %75
+         %78 = OpLoad %63 %65
+         %79 = OpImageQuerySizeLod %v2uint %78 %77
+         %83 = OpUGreaterThan %v2bool %79 %80
+         %84 = OpISub %v2uint %79 %81
+         %85 = OpSelect %v2uint %83 %84 %80
+         %87 = OpSLessThan %v2bool %61 %86
+         %88 = OpSelect %v2int %87 %86 %61
+         %89 = OpBitcast %v2uint %88
+         %90 = OpUGreaterThan %v2bool %89 %85
+         %91 = OpSelect %v2uint %90 %85 %89
+         %93 = OpLoad %63 %65
+         %94 = OpImageFetch %v4float %93 %91 Lod %77
+         %95 = OpLoad %float %25
+         %97 = OpVectorShuffle %v3float %94 %94 0 1 2
+        %102 = OpDot %float %97 %101
+        %103 = OpFAdd %float %95 %102
+               OpStore %25 %103
+               OpBranch %17
+         %17 = OpLabel
+        %104 = OpLoad %int %29
+        %105 = OpIAdd %int %104 %int_1
+               OpStore %29 %105
+               OpBranch %14
+         %18 = OpLabel
+               OpBranch %19
+         %19 = OpLabel
+        %106 = OpLoad %int %28
+        %107 = OpIAdd %int %106 %int_1
+               OpStore %28 %107
+               OpBranch %11
+         %20 = OpLabel
+        %108 = OpLoad %float %25
+        %111 = OpFDiv %float %float_1 %float_9
+        %112 = OpFMul %float %108 %111
+        %113 = OpCompositeExtract %uint %30 0
+        %114 = OpBitcast %int %113
+        %115 = OpCompositeExtract %uint %30 1
+        %116 = OpBitcast %int %115
+        %117 = OpCompositeConstruct %v2int %114 %116
+        %118 = OpCompositeConstruct %v4float %112 %float_0 %float_0 %float_1
+        %119 = OpLoad %32 %34
+        %120 = OpImageQuerySize %v2uint %119
+        %121 = OpUGreaterThan %v2bool %120 %80
+        %122 = OpISub %v2uint %120 %81
+        %123 = OpSelect %v2uint %121 %122 %80
+        %124 = OpSLessThan %v2bool %117 %86
+        %125 = OpSelect %v2int %124 %86 %117
+        %126 = OpBitcast %v2uint %125
+        %127 = OpUGreaterThan %v2bool %126 %123
+        %128 = OpSelect %v2uint %127 %123 %126
+        %129 = OpLoad %32 %34
+               OpImageWrite %129 %128 %118
+               OpBranch %22
+         %21 = OpLabel
+               OpBranch %22
+         %22 = OpLabel
+               OpReturn
+               OpFunctionEnd

@@ -1,0 +1,96 @@
+; SPIR-V
+; Version: 1.6
+; Generator: Khronos; 0
+; Bound: 60
+; Schema: 0
+               OpCapability Shader
+          %1 = OpExtInstImport "GLSL.std.450"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %2 "cs_main" %gl_GlobalInvocationID %45 %26
+               OpExecutionModeId %2 LocalSizeId %uint_64 %uint_1 %uint_1
+               OpDecorate %gl_GlobalInvocationID BuiltIn GlobalInvocationId
+               OpDecorate %_runtimearr_float ArrayStride 4
+               OpMemberDecorate %_struct_24 0 Offset 0
+               OpDecorate %_struct_24 Block
+               OpDecorate %26 DescriptorSet 0
+               OpDecorate %26 Binding 1
+               OpMemberDecorate %_struct_43 0 Offset 0
+               OpMemberDecorate %_struct_43 1 Offset 4
+               OpDecorate %_struct_43 Block
+               OpDecorate %45 DescriptorSet 0
+               OpDecorate %45 Binding 0
+       %uint = OpTypeInt 32 0
+     %v3uint = OpTypeVector %uint 3
+%_ptr_Input_v3uint = OpTypePointer Input %v3uint
+%gl_GlobalInvocationID = OpVariable %_ptr_Input_v3uint Input
+       %void = OpTypeVoid
+          %8 = OpTypeFunction %void
+      %float = OpTypeFloat 32
+%_ptr_Function_float = OpTypePointer Function %float
+%_runtimearr_float = OpTypeRuntimeArray %float
+ %_struct_24 = OpTypeStruct %_runtimearr_float
+%_ptr_StorageBuffer__struct_24 = OpTypePointer StorageBuffer %_struct_24
+         %26 = OpVariable %_ptr_StorageBuffer__struct_24 StorageBuffer
+       %bool = OpTypeBool
+     %uint_0 = OpConstant %uint 0
+     %uint_1 = OpConstant %uint 1
+%_ptr_StorageBuffer_float = OpTypePointer StorageBuffer %float
+         %41 = OpConstantNull %float
+ %_struct_43 = OpTypeStruct %float %float
+%_ptr_Uniform__struct_43 = OpTypePointer Uniform %_struct_43
+         %45 = OpVariable %_ptr_Uniform__struct_43 Uniform
+%_ptr_Uniform_float = OpTypePointer Uniform %float
+    %uint_64 = OpConstant %uint 64
+          %2 = OpFunction %void None %8
+          %9 = OpLabel
+         %21 = OpVariable %_ptr_Function_float Function
+         %22 = OpLoad %v3uint %gl_GlobalInvocationID
+         %27 = OpArrayLength %uint %26 0
+         %28 = OpCompositeExtract %uint %22 0
+         %30 = OpULessThan %bool %28 %27
+               OpSelectionMerge %18 None
+               OpBranchConditional %30 %10 %17
+         %10 = OpLabel
+         %31 = OpArrayLength %uint %26 0
+         %33 = OpUGreaterThan %bool %31 %uint_0
+               OpSelectionMerge %13 None
+               OpBranchConditional %33 %11 %12
+         %11 = OpLabel
+         %35 = OpISub %uint %31 %uint_1
+         %36 = OpUGreaterThan %bool %28 %35
+         %37 = OpSelect %uint %36 %35 %28
+         %39 = OpAccessChain %_ptr_StorageBuffer_float %26 %uint_0 %37
+         %40 = OpLoad %float %39
+               OpStore %21 %40
+               OpBranch %13
+         %12 = OpLabel
+               OpStore %21 %41
+               OpBranch %13
+         %13 = OpLabel
+         %42 = OpLoad %float %21
+         %47 = OpAccessChain %_ptr_Uniform_float %45 %uint_0
+         %48 = OpLoad %float %47
+         %49 = OpFMul %float %42 %48
+         %50 = OpAccessChain %_ptr_Uniform_float %45 %uint_1
+         %51 = OpLoad %float %50
+         %52 = OpFAdd %float %49 %51
+         %53 = OpArrayLength %uint %26 0
+         %54 = OpUGreaterThan %bool %53 %uint_0
+               OpSelectionMerge %16 None
+               OpBranchConditional %54 %14 %15
+         %14 = OpLabel
+         %55 = OpISub %uint %53 %uint_1
+         %56 = OpUGreaterThan %bool %28 %55
+         %57 = OpSelect %uint %56 %55 %28
+         %58 = OpAccessChain %_ptr_StorageBuffer_float %26 %uint_0 %57
+               OpStore %58 %52
+               OpBranch %16
+         %15 = OpLabel
+               OpBranch %16
+         %16 = OpLabel
+               OpBranch %18
+         %17 = OpLabel
+               OpBranch %18
+         %18 = OpLabel
+               OpReturn
+               OpFunctionEnd

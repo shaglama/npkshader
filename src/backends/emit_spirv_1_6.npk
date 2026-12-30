@@ -3,6 +3,9 @@
 //   - `emit_spirv_1_6_words`       : one module holding every entry point of the source.
 //   - `emit_spirv_1_6_entry_words` : one module holding a single entry point. A source with two
 //                                    `@gui_fragment` entries needs it: both are emitted as `main`.
+//   - `emit_spirv_1_6_debug_words` : either of the two with names, source lines and the source text
+//                                    for debuggers and `spirv_disasm_debug.npk`. Without those
+//                                    instructions its words are the ones the other two write.
 //   - `emit_gui_vertex_words`      : the vertex module every `@gui_fragment` pipeline is paired with.
 //   - `check_emitted_spirv`        : the emitter self-check of blueprint section 2.6, run on every
 //                                    module before it is returned. It is a subset of what
@@ -37,416 +40,20 @@ mod:emit_spirv_1_6;
 pub use "../contracts/ast_types.npk".*;
 pub use "../contracts/shader_ir.npk".*;
 pub use "../sema_safety/layout_solver.npk".*;
+pub use "./spirv_ops.npk".{
+    SPIRV_MAGIC, SPIRV_VERSION_1_6, SPIRV_HEADER_WORDS, SPIRV_MAX_INST_WORDS, SpirvTail, SpirvOpShape,
+    spirv_op_shape, spirv_word_count_ok, spirv_op_word
+};
+use "./spirv_ops.npk".*;
 use "./block_order.npk".*;
-
-// --- SPIR-V 1.6 Constants --------------------------------------------------
-
-pub fixed uint32:SPIRV_MAGIC       = 119734787u32;   // 0x07230203
-pub fixed uint32:SPIRV_VERSION_1_6 = 67072u32;       // 0x00010600
-pub fixed int64:SPIRV_HEADER_WORDS = 5i64;
-pub fixed int64:SPIRV_MAX_INST_WORDS = 65535i64;     // the word count is the high half of a word
-
-// Opcodes the emitter produces (SPIR-V 1.6 Unified1 section 3.52).
-fixed uint32:OP_EXT_INST_IMPORT = 11u32;
-fixed uint32:OP_EXT_INST = 12u32;
-fixed uint32:OP_MEMORY_MODEL = 14u32;
-fixed uint32:OP_ENTRY_POINT = 15u32;
-fixed uint32:OP_EXECUTION_MODE = 16u32;
-fixed uint32:OP_CAPABILITY = 17u32;
-fixed uint32:OP_TYPE_VOID = 19u32;
-fixed uint32:OP_TYPE_BOOL = 20u32;
-fixed uint32:OP_TYPE_INT = 21u32;
-fixed uint32:OP_TYPE_FLOAT = 22u32;
-fixed uint32:OP_TYPE_VECTOR = 23u32;
-fixed uint32:OP_TYPE_MATRIX = 24u32;
-fixed uint32:OP_TYPE_IMAGE = 25u32;
-fixed uint32:OP_TYPE_SAMPLER = 26u32;
-fixed uint32:OP_TYPE_SAMPLED_IMAGE = 27u32;
-fixed uint32:OP_TYPE_ARRAY = 28u32;
-fixed uint32:OP_TYPE_RUNTIME_ARRAY = 29u32;
-fixed uint32:OP_TYPE_STRUCT = 30u32;
-fixed uint32:OP_TYPE_POINTER = 32u32;
-fixed uint32:OP_TYPE_FUNCTION = 33u32;
-fixed uint32:OP_CONSTANT_TRUE = 41u32;
-fixed uint32:OP_CONSTANT_FALSE = 42u32;
-fixed uint32:OP_CONSTANT = 43u32;
-fixed uint32:OP_CONSTANT_COMPOSITE = 44u32;
-fixed uint32:OP_CONSTANT_NULL = 46u32;
-fixed uint32:OP_FUNCTION = 54u32;
-fixed uint32:OP_FUNCTION_PARAMETER = 55u32;
-fixed uint32:OP_FUNCTION_END = 56u32;
-fixed uint32:OP_FUNCTION_CALL = 57u32;
-fixed uint32:OP_VARIABLE = 59u32;
-fixed uint32:OP_LOAD = 61u32;
-fixed uint32:OP_STORE = 62u32;
-fixed uint32:OP_ACCESS_CHAIN = 65u32;
-fixed uint32:OP_ARRAY_LENGTH = 68u32;
-fixed uint32:OP_DECORATE = 71u32;
-fixed uint32:OP_MEMBER_DECORATE = 72u32;
-fixed uint32:OP_VECTOR_EXTRACT_DYNAMIC = 77u32;
-fixed uint32:OP_VECTOR_SHUFFLE = 79u32;
-fixed uint32:OP_COMPOSITE_CONSTRUCT = 80u32;
-fixed uint32:OP_COMPOSITE_EXTRACT = 81u32;
-fixed uint32:OP_COMPOSITE_INSERT = 82u32;
-fixed uint32:OP_TRANSPOSE = 84u32;
-fixed uint32:OP_SAMPLED_IMAGE = 86u32;
-fixed uint32:OP_IMAGE_SAMPLE_IMPLICIT_LOD = 87u32;
-fixed uint32:OP_IMAGE_SAMPLE_EXPLICIT_LOD = 88u32;
-fixed uint32:OP_IMAGE_FETCH = 95u32;
-fixed uint32:OP_IMAGE_WRITE = 99u32;
-fixed uint32:OP_IMAGE_QUERY_SIZE_LOD = 103u32;
-fixed uint32:OP_IMAGE_QUERY_SIZE = 104u32;
-fixed uint32:OP_IMAGE_QUERY_LEVELS = 106u32;
-fixed uint32:OP_CONVERT_F_TO_U = 109u32;
-fixed uint32:OP_CONVERT_F_TO_S = 110u32;
-fixed uint32:OP_CONVERT_S_TO_F = 111u32;
-fixed uint32:OP_CONVERT_U_TO_F = 112u32;
-fixed uint32:OP_BITCAST = 124u32;
-fixed uint32:OP_S_NEGATE = 126u32;
-fixed uint32:OP_F_NEGATE = 127u32;
-fixed uint32:OP_I_ADD = 128u32;
-fixed uint32:OP_F_ADD = 129u32;
-fixed uint32:OP_I_SUB = 130u32;
-fixed uint32:OP_F_SUB = 131u32;
-fixed uint32:OP_I_MUL = 132u32;
-fixed uint32:OP_F_MUL = 133u32;
-fixed uint32:OP_U_DIV = 134u32;
-fixed uint32:OP_S_DIV = 135u32;
-fixed uint32:OP_F_DIV = 136u32;
-fixed uint32:OP_U_MOD = 137u32;
-fixed uint32:OP_S_REM = 138u32;
-fixed uint32:OP_F_REM = 140u32;
-fixed uint32:OP_VECTOR_TIMES_SCALAR = 142u32;
-fixed uint32:OP_MATRIX_TIMES_SCALAR = 143u32;
-fixed uint32:OP_VECTOR_TIMES_MATRIX = 144u32;
-fixed uint32:OP_MATRIX_TIMES_VECTOR = 145u32;
-fixed uint32:OP_MATRIX_TIMES_MATRIX = 146u32;
-fixed uint32:OP_DOT = 148u32;
-fixed uint32:OP_ANY = 154u32;
-fixed uint32:OP_ALL = 155u32;
-fixed uint32:OP_IS_NAN = 156u32;
-fixed uint32:OP_LOGICAL_EQUAL = 164u32;
-fixed uint32:OP_LOGICAL_NOT_EQUAL = 165u32;
-fixed uint32:OP_LOGICAL_OR = 166u32;
-fixed uint32:OP_LOGICAL_AND = 167u32;
-fixed uint32:OP_LOGICAL_NOT = 168u32;
-fixed uint32:OP_SELECT = 169u32;
-fixed uint32:OP_I_EQUAL = 170u32;
-fixed uint32:OP_I_NOT_EQUAL = 171u32;
-fixed uint32:OP_U_GREATER_THAN = 172u32;
-fixed uint32:OP_S_GREATER_THAN = 173u32;
-fixed uint32:OP_U_GREATER_THAN_EQUAL = 174u32;
-fixed uint32:OP_S_GREATER_THAN_EQUAL = 175u32;
-fixed uint32:OP_U_LESS_THAN = 176u32;
-fixed uint32:OP_S_LESS_THAN = 177u32;
-fixed uint32:OP_U_LESS_THAN_EQUAL = 178u32;
-fixed uint32:OP_S_LESS_THAN_EQUAL = 179u32;
-fixed uint32:OP_F_ORD_EQUAL = 180u32;
-fixed uint32:OP_F_UNORD_NOT_EQUAL = 183u32;
-fixed uint32:OP_F_ORD_LESS_THAN = 184u32;
-fixed uint32:OP_F_ORD_GREATER_THAN = 186u32;
-fixed uint32:OP_F_ORD_LESS_THAN_EQUAL = 188u32;
-fixed uint32:OP_F_ORD_GREATER_THAN_EQUAL = 190u32;
-fixed uint32:OP_SHIFT_RIGHT_LOGICAL = 194u32;
-fixed uint32:OP_SHIFT_RIGHT_ARITHMETIC = 195u32;
-fixed uint32:OP_SHIFT_LEFT_LOGICAL = 196u32;
-fixed uint32:OP_BITWISE_OR = 197u32;
-fixed uint32:OP_BITWISE_XOR = 198u32;
-fixed uint32:OP_BITWISE_AND = 199u32;
-fixed uint32:OP_NOT = 200u32;
-fixed uint32:OP_DPDX = 207u32;
-fixed uint32:OP_DPDY = 208u32;
-fixed uint32:OP_FWIDTH = 209u32;
-fixed uint32:OP_DPDX_FINE = 210u32;
-fixed uint32:OP_DPDY_FINE = 211u32;
-fixed uint32:OP_FWIDTH_FINE = 212u32;
-fixed uint32:OP_DPDX_COARSE = 213u32;
-fixed uint32:OP_DPDY_COARSE = 214u32;
-fixed uint32:OP_FWIDTH_COARSE = 215u32;
-fixed uint32:OP_CONTROL_BARRIER = 224u32;
-fixed uint32:OP_ATOMIC_LOAD = 227u32;
-fixed uint32:OP_ATOMIC_STORE = 228u32;
-fixed uint32:OP_ATOMIC_EXCHANGE = 229u32;
-fixed uint32:OP_ATOMIC_I_ADD = 234u32;
-fixed uint32:OP_ATOMIC_I_SUB = 235u32;
-fixed uint32:OP_ATOMIC_S_MIN = 236u32;
-fixed uint32:OP_ATOMIC_U_MIN = 237u32;
-fixed uint32:OP_ATOMIC_S_MAX = 238u32;
-fixed uint32:OP_ATOMIC_U_MAX = 239u32;
-fixed uint32:OP_ATOMIC_AND = 240u32;
-fixed uint32:OP_ATOMIC_OR = 241u32;
-fixed uint32:OP_ATOMIC_XOR = 242u32;
-fixed uint32:OP_LOOP_MERGE = 246u32;
-fixed uint32:OP_SELECTION_MERGE = 247u32;
-fixed uint32:OP_LABEL = 248u32;
-fixed uint32:OP_BRANCH = 249u32;
-fixed uint32:OP_BRANCH_CONDITIONAL = 250u32;
-fixed uint32:OP_SWITCH = 251u32;
-fixed uint32:OP_RETURN = 253u32;
-fixed uint32:OP_RETURN_VALUE = 254u32;
-fixed uint32:OP_UNREACHABLE = 255u32;
-fixed uint32:OP_EXECUTION_MODE_ID = 331u32;
-fixed uint32:OP_COPY_LOGICAL = 400u32;
-fixed uint32:OP_DEMOTE = 5380u32;
-
-// Capabilities, storage classes, decorations, execution modes.
-fixed uint32:CAP_SHADER = 1u32;
-fixed uint32:CAP_IMAGE_QUERY = 50u32;
-fixed uint32:CAP_DERIVATIVE_CONTROL = 51u32;
-fixed uint32:CAP_DEMOTE = 5379u32;
-
-fixed uint32:SC_UNIFORM_CONSTANT = 0u32;
-fixed uint32:SC_INPUT = 1u32;
-fixed uint32:SC_UNIFORM = 2u32;
-fixed uint32:SC_OUTPUT = 3u32;
-fixed uint32:SC_WORKGROUP = 4u32;
-fixed uint32:SC_FUNCTION = 7u32;
-fixed uint32:SC_PUSH_CONSTANT = 9u32;
-fixed uint32:SC_STORAGE_BUFFER = 12u32;
-
-fixed uint32:DEC_BLOCK = 2u32;
-fixed uint32:DEC_COL_MAJOR = 5u32;
-fixed uint32:DEC_ARRAY_STRIDE = 6u32;
-fixed uint32:DEC_MATRIX_STRIDE = 7u32;
-fixed uint32:DEC_BUILTIN = 11u32;
-fixed uint32:DEC_FLAT = 14u32;
-fixed uint32:DEC_NON_WRITABLE = 24u32;
-fixed uint32:DEC_NON_READABLE = 25u32;
-fixed uint32:DEC_LOCATION = 30u32;
-fixed uint32:DEC_INDEX = 32u32;
-fixed uint32:DEC_BINDING = 33u32;
-fixed uint32:DEC_DESCRIPTOR_SET = 34u32;
-fixed uint32:DEC_OFFSET = 35u32;
-
-fixed uint32:MODE_ORIGIN_UPPER_LEFT = 7u32;
-fixed uint32:MODE_DEPTH_REPLACING = 12u32;
-fixed uint32:MODE_LOCAL_SIZE_ID = 38u32;
-
-fixed uint32:SCOPE_DEVICE = 1u32;
-fixed uint32:SCOPE_WORKGROUP = 2u32;
-fixed uint32:SEM_ACQ_REL_UNIFORM = 72u32;       // AcquireRelease | UniformMemory
-fixed uint32:SEM_ACQ_REL_WORKGROUP = 264u32;    // AcquireRelease | WorkgroupMemory
-fixed uint32:IMAGE_OPERAND_LOD = 2u32;
-
-// GLSL.std.450 instruction numbers. `min`/`max` use the `N` forms, whose result for a NaN operand
-// is defined (the other operand).
-fixed uint32:GL_ROUND_EVEN = 2u32;
-fixed uint32:GL_TRUNC = 3u32;
-fixed uint32:GL_F_ABS = 4u32;
-fixed uint32:GL_S_ABS = 5u32;
-fixed uint32:GL_F_SIGN = 6u32;
-fixed uint32:GL_S_SIGN = 7u32;
-fixed uint32:GL_FLOOR = 8u32;
-fixed uint32:GL_CEIL = 9u32;
-fixed uint32:GL_FRACT = 10u32;
-fixed uint32:GL_SIN = 13u32;
-fixed uint32:GL_COS = 14u32;
-fixed uint32:GL_TAN = 15u32;
-fixed uint32:GL_ASIN = 16u32;
-fixed uint32:GL_ACOS = 17u32;
-fixed uint32:GL_ATAN = 18u32;
-fixed uint32:GL_ATAN2 = 25u32;
-fixed uint32:GL_POW = 26u32;
-fixed uint32:GL_EXP = 27u32;
-fixed uint32:GL_LOG = 28u32;
-fixed uint32:GL_EXP2 = 29u32;
-fixed uint32:GL_LOG2 = 30u32;
-fixed uint32:GL_SQRT = 31u32;
-fixed uint32:GL_INVERSE_SQRT = 32u32;
-fixed uint32:GL_DETERMINANT = 33u32;
-fixed uint32:GL_U_MIN = 38u32;
-fixed uint32:GL_S_MIN = 39u32;
-fixed uint32:GL_U_MAX = 41u32;
-fixed uint32:GL_S_MAX = 42u32;
-fixed uint32:GL_F_MIX = 46u32;
-fixed uint32:GL_STEP = 48u32;
-fixed uint32:GL_SMOOTH_STEP = 49u32;
-fixed uint32:GL_LENGTH = 66u32;
-fixed uint32:GL_DISTANCE = 67u32;
-fixed uint32:GL_CROSS = 68u32;
-fixed uint32:GL_NORMALIZE = 69u32;
-fixed uint32:GL_REFLECT = 71u32;
-fixed uint32:GL_N_MIN = 79u32;
-fixed uint32:GL_N_MAX = 80u32;
-fixed uint32:GL_N_CLAMP = 81u32;
 
 fixed uint32:F32_BITS_ONE = 1065353216u32;      // 0x3F800000
 fixed uint32:F32_BITS_TWO = 1073741824u32;      // 0x40000000
 fixed uint32:F32_BITS_MINUS_ONE = 3212836864u32; // 0xBF800000
 
 // ===========================================================================
-// Instruction Shapes & Emitter Self-Check (section 2.6)
+// Emitter Self-Check (section 2.6)
 // ===========================================================================
-
-// What follows an instruction's fixed operands.
-#[derive(Copy)]
-pub enum:SpirvTail = {
-    None;
-    Ids;
-    Literals;
-    SwitchPairs;       // (literal, label id)*
-    Name;              // NUL-terminated, zero-padded UTF-8
-    NameThenIds;       // OpEntryPoint: name, then the interface ids
-};
-
-// Logical-layout section of instructions legal both at module scope and in a function (OpVariable).
-pub fixed int32:SECTION_TYPES = 9i32;
-pub fixed int32:SECTION_TYPES_OR_BODY = 0i32;
-pub fixed int32:SECTION_BODIES = 11i32;
-
-// Operand layout of one opcode: [type id] [result id] lead_ids x id, mid_lits x literal, tail.
-#[derive(Copy)]
-pub struct:SpirvOpShape = {
-    bool:known;
-    int32:section;
-    bool:has_type;
-    bool:has_result;
-    int64:lead_ids;
-    int64:mid_lits;
-    SpirvTail:tail;
-    int64:tail_min;    // in words
-    int64:tail_max;    // in words; -1 = bounded only by the word count
-};
-
-func:op_shape = SpirvOpShape(
-    int32:section, bool:has_type, bool:has_result, int64:lead_ids, int64:mid_lits,
-    SpirvTail:tail, int64:tail_min, int64:tail_max
-) pure never fails {
-    pass SpirvOpShape{
-        known: true, section: section, has_type: has_type, has_result: has_result,
-        lead_ids: lead_ids, mid_lits: mid_lits, tail: tail, tail_min: tail_min, tail_max: tail_max
-    };
-};
-
-func:value_shape = SpirvOpShape(int64:ids) pure never fails {
-    pass raw op_shape(SECTION_BODIES, true, true, ids, 0i64, SpirvTail.None, 0i64, 0i64);
-};
-
-func:effect_shape = SpirvOpShape(int64:ids, int64:lits) pure never fails {
-    pass raw op_shape(SECTION_BODIES, false, false, ids, lits, SpirvTail.None, 0i64, 0i64);
-};
-
-func:type_shape = SpirvOpShape(int64:ids, int64:lits) pure never fails {
-    pass raw op_shape(SECTION_TYPES, false, true, ids, lits, SpirvTail.None, 0i64, 0i64);
-};
-
-// The closed set of opcodes the emitter may produce. Anything else in its output is a bug.
-pub func:spirv_op_shape = SpirvOpShape(uint32:op) pure never fails {
-    // Module preamble
-    if (op == OP_CAPABILITY)      { pass raw op_shape(1i32, false, false, 0i64, 1i64, SpirvTail.None, 0i64, 0i64); }
-    if (op == OP_EXT_INST_IMPORT) { pass raw op_shape(3i32, false, true, 0i64, 0i64, SpirvTail.Name, 1i64, -1i64); }
-    if (op == OP_MEMORY_MODEL)    { pass raw op_shape(4i32, false, false, 0i64, 2i64, SpirvTail.None, 0i64, 0i64); }
-    if (op == OP_ENTRY_POINT) {
-        // Execution model literal, function id, name, interface: the literal comes before the id,
-        // so `check_emitted_spirv` reads this one instruction's fixed operands itself.
-        pass raw op_shape(5i32, false, false, 0i64, 2i64, SpirvTail.NameThenIds, 1i64, -1i64);
-    }
-    if (op == OP_EXECUTION_MODE)    { pass raw op_shape(6i32, false, false, 1i64, 1i64, SpirvTail.None, 0i64, 0i64); }
-    if (op == OP_EXECUTION_MODE_ID) { pass raw op_shape(6i32, false, false, 1i64, 1i64, SpirvTail.Ids, 3i64, 3i64); }
-    if (op == OP_DECORATE)          { pass raw op_shape(8i32, false, false, 1i64, 1i64, SpirvTail.Literals, 0i64, 1i64); }
-    if (op == OP_MEMBER_DECORATE)   { pass raw op_shape(8i32, false, false, 1i64, 2i64, SpirvTail.Literals, 0i64, 1i64); }
-
-    // Types, constants and variables
-    if ((op == OP_TYPE_VOID) || (op == OP_TYPE_BOOL) || (op == OP_TYPE_SAMPLER)) { pass raw type_shape(0i64, 0i64); }
-    if (op == OP_TYPE_INT)     { pass raw type_shape(0i64, 2i64); }
-    if (op == OP_TYPE_FLOAT)   { pass raw type_shape(0i64, 1i64); }
-    if ((op == OP_TYPE_VECTOR) || (op == OP_TYPE_MATRIX)) { pass raw type_shape(1i64, 1i64); }
-    if (op == OP_TYPE_IMAGE)   { pass raw type_shape(1i64, 6i64); }
-    if ((op == OP_TYPE_SAMPLED_IMAGE) || (op == OP_TYPE_RUNTIME_ARRAY)) { pass raw type_shape(1i64, 0i64); }
-    if (op == OP_TYPE_ARRAY)   { pass raw type_shape(2i64, 0i64); }
-    if (op == OP_TYPE_STRUCT)  { pass raw op_shape(SECTION_TYPES, false, true, 0i64, 0i64, SpirvTail.Ids, 1i64, 128i64); }
-    if (op == OP_TYPE_POINTER) { pass raw op_shape(SECTION_TYPES, false, true, 0i64, 1i64, SpirvTail.Ids, 1i64, 1i64); }
-    if (op == OP_TYPE_FUNCTION) { pass raw op_shape(SECTION_TYPES, false, true, 1i64, 0i64, SpirvTail.Ids, 0i64, -1i64); }
-    if ((op == OP_CONSTANT_TRUE) || (op == OP_CONSTANT_FALSE) || (op == OP_CONSTANT_NULL)) {
-        pass raw op_shape(SECTION_TYPES, true, true, 0i64, 0i64, SpirvTail.None, 0i64, 0i64);
-    }
-    if (op == OP_CONSTANT) { pass raw op_shape(SECTION_TYPES, true, true, 0i64, 1i64, SpirvTail.None, 0i64, 0i64); }
-    if (op == OP_CONSTANT_COMPOSITE) { pass raw op_shape(SECTION_TYPES, true, true, 0i64, 0i64, SpirvTail.Ids, 1i64, -1i64); }
-    if (op == OP_VARIABLE) { pass raw op_shape(SECTION_TYPES_OR_BODY, true, true, 0i64, 1i64, SpirvTail.Ids, 0i64, 1i64); }
-
-    // Function structure and control flow
-    if (op == OP_FUNCTION) { pass raw op_shape(SECTION_BODIES, true, true, 0i64, 1i64, SpirvTail.Ids, 1i64, 1i64); }
-    if (op == OP_FUNCTION_PARAMETER) { pass raw value_shape(0i64); }
-    if (op == OP_FUNCTION_CALL) { pass raw op_shape(SECTION_BODIES, true, true, 1i64, 0i64, SpirvTail.Ids, 0i64, -1i64); }
-    if (op == OP_LABEL) { pass raw op_shape(SECTION_BODIES, false, true, 0i64, 0i64, SpirvTail.None, 0i64, 0i64); }
-    if ((op == OP_FUNCTION_END) || (op == OP_RETURN) || (op == OP_UNREACHABLE) || (op == OP_DEMOTE)) {
-        pass raw effect_shape(0i64, 0i64);
-    }
-    if ((op == OP_BRANCH) || (op == OP_RETURN_VALUE)) { pass raw effect_shape(1i64, 0i64); }
-    if (op == OP_SELECTION_MERGE)    { pass raw effect_shape(1i64, 1i64); }
-    if (op == OP_LOOP_MERGE)         { pass raw effect_shape(2i64, 1i64); }
-    if (op == OP_BRANCH_CONDITIONAL) { pass raw effect_shape(3i64, 0i64); }
-    if (op == OP_SWITCH) { pass raw op_shape(SECTION_BODIES, false, false, 2i64, 0i64, SpirvTail.SwitchPairs, 0i64, -1i64); }
-
-    // Memory, composites and calls into GLSL.std.450
-    if ((op == OP_LOAD) || (op == OP_COPY_LOGICAL) || (op == OP_TRANSPOSE)) { pass raw value_shape(1i64); }
-    if (op == OP_STORE) { pass raw effect_shape(2i64, 0i64); }
-    if (op == OP_ACCESS_CHAIN) { pass raw op_shape(SECTION_BODIES, true, true, 1i64, 0i64, SpirvTail.Ids, 1i64, -1i64); }
-    if (op == OP_ARRAY_LENGTH) { pass raw op_shape(SECTION_BODIES, true, true, 1i64, 1i64, SpirvTail.None, 0i64, 0i64); }
-    if (op == OP_VECTOR_EXTRACT_DYNAMIC) { pass raw value_shape(2i64); }
-    if (op == OP_VECTOR_SHUFFLE) { pass raw op_shape(SECTION_BODIES, true, true, 2i64, 2i64, SpirvTail.Literals, 0i64, 2i64); }
-    if (op == OP_COMPOSITE_CONSTRUCT) { pass raw op_shape(SECTION_BODIES, true, true, 0i64, 0i64, SpirvTail.Ids, 1i64, -1i64); }
-    if (op == OP_COMPOSITE_EXTRACT) { pass raw op_shape(SECTION_BODIES, true, true, 1i64, 1i64, SpirvTail.None, 0i64, 0i64); }
-    if (op == OP_COMPOSITE_INSERT)  { pass raw op_shape(SECTION_BODIES, true, true, 2i64, 1i64, SpirvTail.None, 0i64, 0i64); }
-    if (op == OP_EXT_INST) { pass raw op_shape(SECTION_BODIES, true, true, 1i64, 1i64, SpirvTail.Ids, 1i64, 3i64); }
-
-    // Images
-    if ((op == OP_SAMPLED_IMAGE) || (op == OP_IMAGE_SAMPLE_IMPLICIT_LOD) || (op == OP_IMAGE_QUERY_SIZE_LOD)) {
-        pass raw value_shape(2i64);
-    }
-    if ((op == OP_IMAGE_SAMPLE_EXPLICIT_LOD) || (op == OP_IMAGE_FETCH)) {
-        pass raw op_shape(SECTION_BODIES, true, true, 2i64, 1i64, SpirvTail.Ids, 1i64, 1i64);
-    }
-    if (op == OP_IMAGE_WRITE) { pass raw effect_shape(3i64, 0i64); }
-    if ((op == OP_IMAGE_QUERY_SIZE) || (op == OP_IMAGE_QUERY_LEVELS)) { pass raw value_shape(1i64); }
-
-    // Barriers and atomics
-    if (op == OP_CONTROL_BARRIER) { pass raw effect_shape(3i64, 0i64); }
-    if (op == OP_ATOMIC_LOAD)     { pass raw value_shape(3i64); }
-    if (op == OP_ATOMIC_STORE)    { pass raw effect_shape(4i64, 0i64); }
-    if ((op == OP_ATOMIC_EXCHANGE) || ((op >= OP_ATOMIC_I_ADD) && (op <= OP_ATOMIC_XOR))) { pass raw value_shape(4i64); }
-
-    // Arithmetic, logic, comparison and derivatives
-    if (((op >= OP_CONVERT_F_TO_U) && (op <= OP_CONVERT_U_TO_F)) || (op == OP_BITCAST)
-        || (op == OP_S_NEGATE) || (op == OP_F_NEGATE) || (op == OP_ANY) || (op == OP_ALL)
-        || (op == OP_IS_NAN) || (op == OP_LOGICAL_NOT) || (op == OP_NOT)
-        || ((op >= OP_DPDX) && (op <= OP_FWIDTH_COARSE))) {
-        pass raw value_shape(1i64);
-    }
-    if (((op >= OP_I_ADD) && (op <= OP_S_REM)) || (op == OP_F_REM)
-        || ((op >= OP_VECTOR_TIMES_SCALAR) && (op <= OP_MATRIX_TIMES_MATRIX)) || (op == OP_DOT)
-        || ((op >= OP_LOGICAL_EQUAL) && (op <= OP_LOGICAL_AND))
-        || ((op >= OP_I_EQUAL) && (op <= OP_F_ORD_EQUAL)) || (op == OP_F_UNORD_NOT_EQUAL)
-        || (op == OP_F_ORD_LESS_THAN) || (op == OP_F_ORD_GREATER_THAN)
-        || (op == OP_F_ORD_LESS_THAN_EQUAL) || (op == OP_F_ORD_GREATER_THAN_EQUAL)
-        || ((op >= OP_SHIFT_RIGHT_LOGICAL) && (op <= OP_BITWISE_AND))) {
-        pass raw value_shape(2i64);
-    }
-    if (op == OP_SELECT) { pass raw value_shape(3i64); }
-
-    pass SpirvOpShape{
-        known: false, section: 0i32, has_type: false, has_result: false,
-        lead_ids: 0i64, mid_lits: 0i64, tail: SpirvTail.None, tail_min: 0i64, tail_max: 0i64
-    };
-};
-
-// Whether an instruction of `word_count` words can have this shape.
-pub func:spirv_word_count_ok = bool(SpirvOpShape:sh, int64:word_count) pure never fails {
-    if ((!sh.known) || (word_count < 1i64) || (word_count > SPIRV_MAX_INST_WORDS)) { pass false; }
-    if ((sh.lead_ids < 0i64) || (sh.lead_ids > 8i64) || (sh.mid_lits < 0i64) || (sh.mid_lits > 8i64)) { pass false; }
-    int64:fixed_words = 1i64 +% (is (sh.has_type) : 1i64 : 0i64) +% (is (sh.has_result) : 1i64 : 0i64)
-        +% sh.lead_ids +% sh.mid_lits;
-    int64:tail_words = word_count -% fixed_words;
-    if (tail_words < sh.tail_min) { pass false; }
-    if ((sh.tail_max >= 0i64) && (tail_words > sh.tail_max)) { pass false; }
-    if ((sh.tail == SpirvTail.SwitchPairs) && ((tail_words % 2i64) != 0i64)) { pass false; }
-    pass true;
-};
-
-pub func:spirv_op_word = uint32(uint32:op, int64:word_count) pure never fails {
-    int64:wc = is (word_count < 0i64) : 0i64 : (is (word_count > SPIRV_MAX_INST_WORDS) : SPIRV_MAX_INST_WORDS : word_count);
-    pass (((wc =>! uint32) << 16u32) | (op & 65535u32));
-};
 
 #[derive(Copy)]
 pub struct:SpirvCheckReport = {
@@ -455,6 +62,7 @@ pub struct:SpirvCheckReport = {
     int64:instructions;
     int64:functions;
     int64:entry_points;
+    int64:debug_instructions;    // names, lines and source text: none unless they were asked for
 };
 
 fixed uint8:ID_DEFINED = 1u8;
@@ -479,7 +87,7 @@ pub func:check_emitted_spirv = SpirvCheckReport(fixed uint32[]:words, ShaderLimi
     while (ids.count < bound) decreases (bound - ids.count) { drop list_push(@ids, 0u8); }
 
     SpirvCheckReport:rep = SpirvCheckReport{
-        words: n, id_bound: bound, instructions: 0i64, functions: 0i64, entry_points: 0i64
+        words: n, id_bound: bound, instructions: 0i64, functions: 0i64, entry_points: 0i64, debug_instructions: 0i64
     };
     int32:section = 1i32;
     int64:memory_models = 0i64;
@@ -519,6 +127,12 @@ pub func:check_emitted_spirv = SpirvCheckReport(fixed uint32[]:words, ShaderLimi
             ids[fn_id] = ids[fn_id] | ID_USED;
             rep.entry_points = rep.entry_points +% 1i64;
         }
+        if (op == OP_SOURCE) {
+            int64:file_id = words[p +% 2i64] => int64;
+            if ((file_id <= 0i64) || (file_id >= bound)) { fail EShdIrInvalid; }
+            ids[file_id] = ids[file_id] | ID_USED;
+        }
+        if ((sh.section == SECTION_DEBUG) || (op == OP_LINE)) { rep.debug_instructions = rep.debug_instructions +% 1i64; }
         int64:lead_stop = p +% sh.lead_ids;
         while ((p < lead_stop) && (p < stop)) decreases (stop - p) {
             int64:v = words[p] => int64;
@@ -802,6 +416,7 @@ fixed int32:SEC_MODES = 1i32;
 fixed int32:SEC_ANNOT = 2i32;
 fixed int32:SEC_TYPES = 3i32;
 fixed int32:SEC_BODY = 4i32;
+fixed int32:SEC_NAMES = 5i32;
 
 // What the emitter knows about one IR instruction inside the function being emitted.
 #[derive(Copy)]
@@ -851,6 +466,7 @@ struct:SpvEmitter = {
     List<uint32>:s_annot;
     List<uint32>:s_types;
     List<uint32>:s_body;
+    List<uint32>:s_names;
     uint32:glsl_set;
     bool:uses_image_query;
     bool:uses_derivative_control;
@@ -890,6 +506,12 @@ struct:SpvEmitter = {
     List<uint32>:in_vars;
     List<uint32>:out_vars;
     List<int32>:io_slots;             // location/index pairs taken, to refuse duplicates
+
+    // Of a module with debug information
+    int64:file_count;                 // source modules; 0 = no debug information
+    SourceSpan:here;                  // where the instruction being emitted comes from
+    SourceSpan:last_line;             // what the last `OpLine` of the block says, or NO_SPAN
+    List<int64>:line_files;           // words of `s_body` that hold a file's index until its id is known
 };
 
 func:zero_words = List<uint32>(int64:n) never fails {
@@ -931,7 +553,30 @@ func:sec_push = NIL(SpvEmitter->:em, int32:sec, uint32:w) never fails {
     else if (sec == SEC_TYPES) { drop list_push(@em.s_types, w); }
     else if (sec == SEC_ANNOT) { drop list_push(@em.s_annot, w); }
     else if (sec == SEC_ENTRY) { drop list_push(@em.s_entry, w); }
+    else if (sec == SEC_NAMES) { drop list_push(@em.s_names, w); }
     else                       { drop list_push(@em.s_modes, w); }
+    pass NIL;
+};
+
+// Writes an `OpLine` before a body instruction that comes from another place than the last one. It says
+// nothing about labels and function headers, and never stands between a merge and its branch, since both
+// come from the same terminator.
+func:put_line = NIL(SpvEmitter->:em, uint32:op) never fails {
+    if ((op == OP_LABEL) || (op == OP_FUNCTION) || (op == OP_FUNCTION_PARAMETER) || (op == OP_FUNCTION_END)) {
+        em.last_line = NO_SPAN;
+        pass NIL;
+    }
+    SourceSpan:h = em.here;
+    if ((h.line <= 0i32) || (h.module_idx < 0i32) || ((h.module_idx => int64) >= em.file_count)) { pass NIL; }
+    if ((h.line == em.last_line.line) && (h.col == em.last_line.col) && (h.module_idx == em.last_line.module_idx)) { pass NIL; }
+    if ((em.word_count +% 4i64) > em.max_words) { em.too_large = true; pass NIL; }
+    em.last_line = h;
+    em.word_count = em.word_count +% 4i64;
+    drop list_push(@em.s_body, raw spirv_op_word(OP_LINE, 4i64));
+    drop list_push(@em.line_files, em.s_body.count);
+    drop list_push(@em.s_body, h.module_idx =>! uint32);
+    drop list_push(@em.s_body, h.line =>! uint32);
+    drop list_push(@em.s_body, is (h.col > 0i32) : (h.col =>! uint32) : 0u32);
     pass NIL;
 };
 
@@ -941,6 +586,7 @@ func:sec_push = NIL(SpvEmitter->:em, int32:sec, uint32:w) never fails {
 func:put = NIL(
     SpvEmitter->:em, int32:sec, uint32:op, int64:head_n, uint32:h0, uint32:h1, fixed uint32[]:rest
 ) never fails {
+    if ((em.file_count > 0i64) && (sec == SEC_BODY)) { drop put_line(em, op); }
     int64:wc = 1i64 +% head_n +% rest.len;
     if ((wc > SPIRV_MAX_INST_WORDS) || ((em.word_count +% wc) > em.max_words)) {
         em.too_large = true;
@@ -985,6 +631,45 @@ func:eff_op = NIL(SpvEmitter->:em, uint32:op, int64:n, uint32:a, uint32:b, uint3
 func:decorate = NIL(SpvEmitter->:em, uint32:target, uint32:dec, bool:has_arg, uint32:arg) never fails {
     uint32[1]:w = [arg];
     drop put(em, SEC_ANNOT, OP_DECORATE, 2i64, target, dec, w[0i64...(is (has_arg) : 1i64 : 0i64)]);
+    pass NIL;
+};
+
+// UTF-8 bytes, a NUL, zero padding: little-endian in each word. A NUL inside becomes a space.
+func:push_text = NIL(List<uint32>->:out, fixed uint8[]:b) never fails {
+    int64:n = b.len +% 1i64;
+    uint32:w = 0u32;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        uint32:c = is (i < b.len) : (is (b[i] == 0u8) : 32u32 : (b[i] => uint32)) : 0u32;
+        w = w | (c << (((i % 4i64) * 8i64) =>! uint32));
+        if (((i % 4i64) == 3i64) || (i == (n -% 1i64))) {
+            drop list_push(out, w);
+            w = 0u32;
+        }
+        i = i +% 1i64;
+    }
+    pass NIL;
+};
+
+func:push_name = NIL(List<uint32>->:out, string:name) never fails {
+    drop push_text(out, string_bytes(name));
+    pass NIL;
+};
+
+// `OpName`, or `OpMemberName` for a member of the struct `target` (-1: for `target` itself).
+func:put_name = NIL(SpvEmitter->:em, uint32:target, int64:member, string:name) never fails {
+    if (em.file_count == 0i64) { pass NIL; }
+    List<uint32>:ops = raw list_init::<uint32>(8i64);
+    drop push_name(@ops, name);
+    if (member < 0i64) { drop put(em, SEC_NAMES, OP_NAME, 1i64, target, 0u32, ops[0i64...ops.count]); }
+    else { drop put(em, SEC_NAMES, OP_MEMBER_NAME, 2i64, target, member =>! uint32, ops[0i64...ops.count]); }
+    pass NIL;
+};
+
+// The same with a name of the module's table; a negative index is a thing the source gave no name.
+func:put_ir_name = NIL(SpvEmitter->:em, NpkShaderIR->:ir, uint32:target, int64:member, int32:name_idx) never fails {
+    if ((em.file_count == 0i64) || (name_idx < 0i32)) { pass NIL; }
+    drop put_name(em, target, member, ir.names[name_idx => int64]);
     pass NIL;
 };
 
@@ -1152,6 +837,13 @@ func:declare_struct = uint32(
 ) {
     uint32:id = raw new_id(em);
     drop put(em, SEC_TYPES, OP_TYPE_STRUCT, 1i64, id, 0u32, members);
+    StructTypeMeta:sm = ir.types.structs[ir.types.types[ty_i].struct_idx => int64];
+    drop put_ir_name(em, ir, id, -1i64, sm.name_idx);
+    int64:mi = 0i64;
+    while (mi < members.len) decreases (members.len - mi) {
+        drop put_ir_name(em, ir, id, mi, ir.types.fields[(sm.field_start => int64) +% mi].name_idx);
+        mi = mi +% 1i64;
+    }
     if (variant == TV_LOGICAL) { pass id; }
 
     bool:is_root = (variant > TV_ROOT);
@@ -1317,6 +1009,7 @@ func:use_global = uint32(
     if (is_block) { variant = variant +% TV_ROOT; }
     uint32:ty = relay spv_type(em, ir, plan, g.ty, variant);
     uint32:id = raw new_variable(em, SEC_TYPES, raw storage_class_of(g.space), ty);
+    drop put_ir_name(em, ir, id, -1i64, g.name_idx);
     if (is_bound) {
         drop decorate(em, id, DEC_DESCRIPTOR_SET, true, g.group);
         drop decorate(em, id, DEC_BINDING, true, g.binding);
@@ -1342,6 +1035,10 @@ func:use_gui_push = uint32(SpvEmitter->:em) never fails {
     drop decorate_member(em, st, 1i64, DEC_OFFSET, true, 8u32);
     drop decorate(em, st, DEC_BLOCK, false, 0u32);
     em.gui_push_var = raw new_variable(em, SEC_TYPES, SC_PUSH_CONSTANT, st);
+    drop put_name(em, st, -1i64, "GuiPush");
+    drop put_name(em, st, 0i64, "rect_px");
+    drop put_name(em, st, 1i64, "time_s");
+    drop put_name(em, em.gui_push_var, -1i64, "gui_push");
     pass em.gui_push_var;
 };
 
@@ -2136,6 +1833,7 @@ func:declare_io = NIL(
     ShaderType:t = ir.types.types[whole.ty.id => int64];
     if (t.kind != ShaderTypeKind.Struct) {
         uint32:id = relay new_io_var(em, ir, plan, st, is_input, whole, diags);
+        if (is_input) { drop put_ir_name(em, ir, id, -1i64, whole.name_idx); } else { drop put_name(em, id, -1i64, "result"); }
         if (is_input) { drop list_push(@em.in_vars, id); } else { drop list_push(@em.out_vars, id); }
         pass NIL;
     }
@@ -2143,7 +1841,9 @@ func:declare_io = NIL(
     int64:n = sm.field_count => int64;
     int64:k = 0i64;
     while (k < n) decreases (n - k) {
-        uint32:id = relay new_io_var(em, ir, plan, st, is_input, ir.types.fields[(sm.field_start => int64) +% k], diags);
+        StructFieldMeta:m = ir.types.fields[(sm.field_start => int64) +% k];
+        uint32:id = relay new_io_var(em, ir, plan, st, is_input, m, diags);
+        drop put_ir_name(em, ir, id, -1i64, m.name_idx);
         if (is_input) { drop list_push(@em.in_vars, id); } else { drop list_push(@em.out_vars, id); }
         k = k +% 1i64;
     }
@@ -2246,6 +1946,7 @@ func:emit_inst = NIL(
     if ((!info.needs_value) && (!(raw has_effect(ins)))) { pass NIL; }
     // Textures and samplers are loaded where they are used (`load_handle`).
     if (raw is_handle_kind(ir.types.types[ins.ty.id => int64].kind)) { pass NIL; }
+    em.here = ins.span;
 
     uint32:ty = relay spv_type(em, ir, plan, ins.ty, TV_LOGICAL);
     uint32:v = 0u32;
@@ -2461,6 +2162,7 @@ func:emit_signature = NIL(
     uint32:fty = raw intern(em, OP_TYPE_FUNCTION, false, sig[0i64...sig.count]);
     uint32[2]:w = [0u32, fty];
     drop put(em, SEC_BODY, OP_FUNCTION, 2i64, ret, fx.id, w[0i64...2i64]);
+    drop put_ir_name(em, ir, fx.id, -1i64, f.name_idx);
 
     int64:si = 1i64;
     k = 0i64;
@@ -2470,7 +2172,9 @@ func:emit_signature = NIL(
             drop list_push(@em.param_ids, 0u32);
         } else {
             uint32:pty = sig[si];
-            drop list_push(@em.param_ids, raw val_op(em, OP_FUNCTION_PARAMETER, pty, 0i64, 0u32, 0u32, 0u32, 0u32));
+            uint32:param_id = raw val_op(em, OP_FUNCTION_PARAMETER, pty, 0i64, 0u32, 0u32, 0u32, 0u32);
+            drop list_push(@em.param_ids, param_id);
+            drop put_ir_name(em, ir, param_id, -1i64, ir.params[(f.param_start => int64) +% k].name_idx);
             si = si +% 1i64;
         }
         k = k +% 1i64;
@@ -2492,7 +2196,9 @@ func:emit_locals = NIL(
             fail EShdUnsupported;
         }
         uint32:ty = relay spv_type(em, ir, plan, ir.locals[li].ty, TV_LOGICAL);
+        em.here = ir.locals[li].span;
         uint32:var_id = raw new_variable(em, SEC_BODY, SC_FUNCTION, ty);
+        drop put_ir_name(em, ir, var_id, -1i64, ir.locals[li].name_idx);
         em.local_ids[li] = var_id;
         k = k +% 1i64;
     }
@@ -2505,6 +2211,7 @@ func:emit_locals = NIL(
             int64:ii = cur.id => int64;
             if (em.vals[ii].needs_temp) {
                 uint32:ty = relay spv_type(em, ir, plan, ir.insts[ii].ty, TV_LOGICAL);
+                em.here = ir.insts[ii].span;
                 uint32:var_id = raw new_variable(em, SEC_BODY, SC_FUNCTION, ty);
                 em.vals[ii].temp_var = var_id;
             }
@@ -2577,6 +2284,7 @@ func:emit_function = NIL(
             if (em.too_large) { pass NIL; }        // `emit_module` reports it
             cur = ir.insts[cur.id => int64].next_inst;
         }
+        em.here = ir.blocks[b0 +% rel].term_span;
         relay emit_terminator(em, ir, plan, f, @bp, rel, diags);
     }
     drop eff_op(em, OP_FUNCTION_END, 0i64, 0u32, 0u32, 0u32, 0u32);
@@ -2601,24 +2309,6 @@ func:execution_model = uint32(ShaderStage:st) pure never fails {
         (ShaderStage.GuiFragment) { pass 4u32; },
         (ShaderStage.Compute)     { pass 5u32; }      // GLCompute
     }
-};
-
-// UTF-8 bytes, a NUL, zero padding: little-endian in each word.
-func:push_name = NIL(List<uint32>->:out, string:name) never fails {
-    fixed uint8[]:b = string_bytes(name);
-    int64:n = b.len +% 1i64;
-    uint32:w = 0u32;
-    int64:i = 0i64;
-    while (i < n) decreases (n - i) {
-        uint32:c = is (i < b.len) : (b[i] => uint32) : 0u32;
-        w = w | (c << (((i % 4i64) * 8i64) =>! uint32));
-        if (((i % 4i64) == 3i64) || (i == (n -% 1i64))) {
-            drop list_push(out, w);
-            w = 0u32;
-        }
-        i = i +% 1i64;
-    }
-    pass NIL;
 };
 
 // Emits `OpEntryPoint` and the execution modes of one entry point. Since SPIR-V 1.4 the interface
@@ -2719,7 +2409,7 @@ func:append_words = NIL(List<uint32>->:out, List<uint32>->:part) never fails {
     pass NIL;
 };
 
-func:init_emitter = SpvEmitter(NpkShaderIR->:ir, BundleLayout:bundle, ShaderLimits:lim) {
+func:init_emitter = SpvEmitter(NpkShaderIR->:ir, BundleLayout:bundle, int64:file_count, ShaderLimits:lim) {
     int64:nt = ir.types.types.count;
     List<TypeLayout>:l_scalar = raw list_init::<TypeLayout>(1i64);
     List<TypeLayout>:l_std430 = raw list_init::<TypeLayout>(1i64);
@@ -2772,6 +2462,7 @@ func:init_emitter = SpvEmitter(NpkShaderIR->:ir, BundleLayout:bundle, ShaderLimi
         s_annot: raw list_init::<uint32>(64i64),
         s_types: raw list_init::<uint32>(256i64),
         s_body: raw list_init::<uint32>(1024i64),
+        s_names: raw list_init::<uint32>(is (file_count > 0i64) : 256i64 : 1i64),
         glsl_set: 1u32,
         uses_image_query: false,
         uses_derivative_control: false,
@@ -2802,17 +2493,83 @@ func:init_emitter = SpvEmitter(NpkShaderIR->:ir, BundleLayout:bundle, ShaderLimi
         param_io: raw list_init::<int64>(8i64),
         in_vars: raw list_init::<uint32>(8i64),
         out_vars: raw list_init::<uint32>(8i64),
-        io_slots: raw list_init::<int32>(8i64)
+        io_slots: raw list_init::<int32>(8i64),
+        file_count: file_count,
+        here: NO_SPAN,
+        last_line: NO_SPAN,
+        line_files: raw list_init::<int64>(is (file_count > 0i64) : 256i64 : 1i64)
     };
 };
 
-// Emits the entry points selected by `only_entry` (-1 = all of them) into one module.
+// Characters of source text one instruction takes: a multiple of 3 and 4, well below the 65,535 words.
+fixed int64:SOURCE_CHUNK = 240000i64;
+
+// `OpString` and `OpSource` of every source module an `OpLine` names, and the ids those lines wait for.
+// The text is left out where it would push the module over the word cap. Their ids are the last ones, so
+// that no other id depends on them.
+func:source_section = List<uint32>(SpvEmitter->:em, ShaderSourceSet->:sources) never fails {
+    List<uint32>:names = raw list_init::<uint32>(64i64);
+    List<uint32>:texts = raw list_init::<uint32>(256i64);
+    List<uint32>:file_ids = raw zero_words(em.file_count);
+    int64:n = em.line_files.count;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        int64:at = em.line_files[i];
+        i = i +% 1i64;
+        int64:file = em.s_body[at] => int64;
+        if (file_ids[file] == 0u32) {
+            uint32:id = raw new_id(em);
+            file_ids[file] = id;
+            List<uint32>:str = raw list_init::<uint32>(16i64);
+            drop push_name(@str, sources.modules[file].name);
+            drop list_push(@names, raw spirv_op_word(OP_STRING, 2i64 +% str.count));
+            drop list_push(@names, id);
+            drop append_words(@names, @str);
+            em.word_count = em.word_count +% 2i64 +% str.count;
+
+            fixed uint8[]:text = string_bytes(sources.modules[file].source);
+            if ((em.word_count +% (text.len / 4i64) +% (text.len / SOURCE_CHUNK) *% 2i64 +% 8i64) <= em.max_words) {
+                em.word_count = em.word_count +% (text.len / 4i64) +% (text.len / SOURCE_CHUNK) *% 2i64 +% 8i64;
+                int64:from = 0i64;
+                int64:left = text.len / SOURCE_CHUNK +% 1i64;
+                while (left > 0i64) decreases left {
+                    left = left -% 1i64;
+                    int64:stop = is ((from +% SOURCE_CHUNK) < text.len) : (from +% SOURCE_CHUNK) : text.len;
+                    // A character of several bytes stays in one piece.
+                    int64:back = 3i64;
+                    while ((back > 0i64) && (stop < text.len) && (stop > from) && ((text[stop] & 192u8) == 128u8)) decreases back {
+                        back = back -% 1i64;
+                        stop = stop -% 1i64;
+                    }
+                    List<uint32>:part = raw list_init::<uint32>(1024i64);
+                    drop push_text(@part, text[from...stop]);
+                    if (from == 0i64) {
+                        drop list_push(@texts, raw spirv_op_word(OP_SOURCE, 4i64 +% part.count));
+                        drop list_push(@texts, 0u32);      // NpkSL has no number in the SPIR-V registry
+                        drop list_push(@texts, 0u32);
+                        drop list_push(@texts, id);
+                    } else {
+                        drop list_push(@texts, raw spirv_op_word(OP_SOURCE_CONTINUED, 1i64 +% part.count));
+                    }
+                    drop append_words(@texts, @part);
+                    from = stop;
+                }
+            }
+        }
+        em.s_body[at] = file_ids[file];
+    }
+    drop append_words(@names, @texts);
+    pass names;
+};
+
+// Emits the entry points selected by `only_entry` (-1 = all of them) into one module, with debug
+// information if `sources` has any module.
 func:emit_module = List<uint32>(
-    NpkShaderIR->:ir, ModuleLayoutPlan->:plan, int64:only_entry, ShaderLimits:lim, DiagList->:diags
+    NpkShaderIR->:ir, ModuleLayoutPlan->:plan, int64:only_entry, ShaderSourceSet->:sources, ShaderLimits:lim, DiagList->:diags
 ) {
     relay verify_ir_module(ir, lim);
     if (plan.globals.count != ir.globals.count) { fail EShdLayout; }     // solved for another module
-    SpvEmitter:em = relay init_emitter(ir, plan.bundle_layout, lim);
+    SpvEmitter:em = relay init_emitter(ir, plan.bundle_layout, sources.modules.count, lim);
 
     int64:en = ir.entries.count;
     int64:ei = 0i64;
@@ -2855,6 +2612,7 @@ func:emit_module = List<uint32>(
             e = e +% 1i64;
         }
     }
+    List<uint32>:s_source = raw source_section(@em, sources);
     if (em.too_large) {
         drop emit_err(diags, DiagCode.EShdModuleTooLarge, NO_SPAN, "SPIR-V module exceeds the id or word limit");
         fail EShdModuleTooLarge;
@@ -2885,12 +2643,19 @@ func:emit_module = List<uint32>(
     drop list_push(@out, 1u32);       // GLSL450
     drop append_words(@out, @em.s_entry);
     drop append_words(@out, @em.s_modes);
+    drop append_words(@out, @s_source);
+    drop append_words(@out, @em.s_names);
     drop append_words(@out, @em.s_annot);
     drop append_words(@out, @em.s_types);
     drop append_words(@out, @em.s_body);
 
-    discard(relay check_emitted_spirv(out[0i64...out.count], lim));
+    SpirvCheckReport:rep = relay check_emitted_spirv(out[0i64...out.count], lim);
+    if ((em.file_count == 0i64) && (rep.debug_instructions != 0i64)) { fail EShdIrInvalid; }
     pass out;
+};
+
+func:no_sources = ShaderSourceSet() never fails {
+    pass ShaderSourceSet{ modules: raw list_init::<SourceModule>(1i64) };
 };
 
 // --- Public PORT-SHD-06 Entry Points ---------------------------------------
@@ -2900,7 +2665,8 @@ func:emit_module = List<uint32>(
 pub func:emit_spirv_1_6_words = List<uint32>(
     NpkShaderIR->:ir, ModuleLayoutPlan->:plan, ShaderLimits:lim, DiagList->:diags
 ) {
-    pass relay emit_module(ir, plan, -1i64, lim, diags);
+    ShaderSourceSet:none = raw no_sources();
+    pass relay emit_module(ir, plan, -1i64, @none, lim, diags);
 };
 
 // Emits entry point `entry_idx` (an index into `ir.entries`) alone.
@@ -2908,7 +2674,21 @@ pub func:emit_spirv_1_6_entry_words = List<uint32>(
     NpkShaderIR->:ir, ModuleLayoutPlan->:plan, int64:entry_idx, ShaderLimits:lim, DiagList->:diags
 ) {
     if ((entry_idx < 0i64) || (entry_idx >= ir.entries.count)) { fail EShdIrInvalid; }
-    pass relay emit_module(ir, plan, entry_idx, lim, diags);
+    ShaderSourceSet:none = raw no_sources();
+    pass relay emit_module(ir, plan, entry_idx, @none, lim, diags);
+};
+
+// The same module, or with `entry_idx` -1 the one of every entry point, with debug information:
+//   - the name of every function, parameter, variable, struct and member (`OpName`, `OpMemberName`);
+//   - the line and column of the source each instruction comes from (`OpLine`);
+//   - the name and text of the source modules those lines lie in (`OpString`, `OpSource`).
+// `sources` is the set the IR was made from. Removing these instructions gives the module the other two
+// functions write, except for its id bound.
+pub func:emit_spirv_1_6_debug_words = List<uint32>(
+    NpkShaderIR->:ir, ModuleLayoutPlan->:plan, int64:entry_idx, ShaderSourceSet->:sources, ShaderLimits:lim, DiagList->:diags
+) {
+    if ((entry_idx < -1i64) || (entry_idx >= ir.entries.count) || (sources.modules.count == 0i64)) { fail EShdIrInvalid; }
+    pass relay emit_module(ir, plan, entry_idx, sources, lim, diags);
 };
 
 func:member_meta = StructFieldMeta(int32:name_idx, ShaderTypeId:ty, bool:has_location, BuiltinKind:bk) never fails {
@@ -3004,5 +2784,6 @@ pub func:emit_gui_vertex_words = List<uint32>(ShaderLimits:lim, DiagList->:diags
     }, lim);
 
     ModuleLayoutPlan:plan = relay solve_module_layouts(@ir, BundleLayout.Scalar, lim, diags);
-    pass relay emit_module(@ir, @plan, -1i64, lim, diags);
+    ShaderSourceSet:none = raw no_sources();
+    pass relay emit_module(@ir, @plan, -1i64, @none, lim, diags);
 };

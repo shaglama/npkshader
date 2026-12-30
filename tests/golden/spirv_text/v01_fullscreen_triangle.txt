@@ -1,0 +1,64 @@
+; SPIR-V
+; Version: 1.6
+; Generator: Khronos; 0
+; Bound: 47
+; Schema: 0
+               OpCapability Shader
+          %1 = OpExtInstImport "GLSL.std.450"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Vertex %2 "vs_main" %gl_VertexIndex %gl_Position %12
+               OpDecorate %gl_VertexIndex BuiltIn VertexIndex
+               OpDecorate %gl_Position BuiltIn Position
+               OpDecorate %12 Location 0
+       %uint = OpTypeInt 32 0
+%_ptr_Input_uint = OpTypePointer Input %uint
+%gl_VertexIndex = OpVariable %_ptr_Input_uint Input
+      %float = OpTypeFloat 32
+    %v4float = OpTypeVector %float 4
+%_ptr_Output_v4float = OpTypePointer Output %v4float
+%gl_Position = OpVariable %_ptr_Output_v4float Output
+    %v2float = OpTypeVector %float 2
+%_ptr_Output_v2float = OpTypePointer Output %v2float
+         %12 = OpVariable %_ptr_Output_v2float Output
+       %void = OpTypeVoid
+         %14 = OpTypeFunction %void
+ %_struct_16 = OpTypeStruct %v4float %v2float
+%_ptr_Function__struct_16 = OpTypePointer Function %_struct_16
+     %uint_1 = OpConstant %uint 1
+    %uint_31 = OpConstant %uint 31
+     %uint_2 = OpConstant %uint 2
+         %29 = OpConstantNull %_struct_16
+    %float_2 = OpConstant %float 2
+    %float_1 = OpConstant %float 1
+    %float_0 = OpConstant %float 0
+     %uint_0 = OpConstant %uint 0
+%_ptr_Function_v4float = OpTypePointer Function %v4float
+%_ptr_Function_v2float = OpTypePointer Function %v2float
+          %2 = OpFunction %void None %14
+         %15 = OpLabel
+         %18 = OpVariable %_ptr_Function__struct_16 Function
+         %19 = OpLoad %uint %gl_VertexIndex
+         %22 = OpBitwiseAnd %uint %uint_1 %uint_31
+         %23 = OpShiftLeftLogical %uint %19 %22
+         %25 = OpBitwiseAnd %uint %23 %uint_2
+         %26 = OpConvertUToF %float %25
+         %27 = OpBitwiseAnd %uint %19 %uint_2
+         %28 = OpConvertUToF %float %27
+               OpStore %18 %29
+         %31 = OpFMul %float %26 %float_2
+         %33 = OpFSub %float %31 %float_1
+         %34 = OpFMul %float %28 %float_2
+         %35 = OpFSub %float %float_1 %34
+         %37 = OpCompositeConstruct %v4float %33 %35 %float_0 %float_1
+         %40 = OpAccessChain %_ptr_Function_v4float %18 %uint_0
+               OpStore %40 %37
+         %41 = OpCompositeConstruct %v2float %26 %28
+         %43 = OpAccessChain %_ptr_Function_v2float %18 %uint_1
+               OpStore %43 %41
+         %44 = OpLoad %_struct_16 %18
+         %45 = OpCompositeExtract %v4float %44 0
+               OpStore %gl_Position %45
+         %46 = OpCompositeExtract %v2float %44 1
+               OpStore %12 %46
+               OpReturn
+               OpFunctionEnd
