@@ -2,8 +2,8 @@
 // GPU, leave values undefined or overrun a table, each next to the largest or plainest program that is still fine.
 // Everything goes through the driver, as an application or `npkshaderc` would send it.
 //
-// Exit code 0, or the number of the case below that failed. The half that needs a GPU is
-// tests/test_safety_lavapipe.npk, which can be written once `npkvulkan` exists.
+// Exit code 0, or the number of the case below that failed. The half on a GPU is
+// tests/wp20_safety/wp20_lavapipe.py.
 mod:test_safety_passes_cve;
 
 use "../src/api_cli/compiler_driver.npk".*;

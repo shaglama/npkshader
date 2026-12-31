@@ -66,6 +66,9 @@ It was right. A target narrower than its margins makes the width zero or less, a
 A kernel never crashes, whatever happens: values stop at the end of the range. But then the picture is different from the GPU's. Without warnings it's the same, but for a step of
 1/255 here and there: for the five shaders that come with npkshader, no channel of any pixel of the 54 test pictures is off by more.
 
+That's for soft edges. Where `step` or a comparison chooses between two colours exactly in the middle of a pixel, the two can decide differently, and with a pattern of straight lines that can be a whole
+column. Antialiased edges, like all in this shader, don't have that.
+
 ## 3. The modules
 
     npkshaderc --target=npk-refl,npk-cpu-simd badge.npksl
@@ -97,6 +100,9 @@ relay eval_badge_tile_q16(page[0i64...page.count], stride, 0i32, 0i32, WIDTH, HE
 
 While there's a GPU, the bytes of `params` go into a uniform buffer and the program draws with the SPIR-V, see [HOST.md](HOST.md#a-gui_fragment-on-the-gpu). When the device is lost, it calls the kernel with the same
 struct from the next frame on. Nothing is compiled or loaded at that moment, and nothing can fail: NIKOS proves for the kernels of the test shaders that no input makes one trap.
+
+[`switch.npk.in`](../tests/gpu/switch.npk.in) does that with two widgets of the library. It draws them with Vulkan, kills the process with the graphics driver in the middle, and goes on with the kernels; the test compares its
+frames with those of a run without the accident.
 
 ## What it costs
 

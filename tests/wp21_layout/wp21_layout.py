@@ -7,8 +7,7 @@
     of every struct.
   - Planted faults in the solver are caught by the tables.
 
-The members' values make the round trip through a GPU in tests/test_layout_lavapipe_roundtrip.npk, once `npkvulkan`
-exists. That the SPIR-V has the same offsets as the host modules is in tests/wp14_npk_reflection."""
+The members' values make the round trip through a GPU in wp21_lavapipe.py beside this file. That the SPIR-V has the same offsets as the host modules is in tests/wp14_npk_reflection."""
 
 from __future__ import annotations
 

@@ -1,0 +1,130 @@
+mod:switch;
+
+// Two widgets of the UI library, first on the GPU and then on the CPU (AT-SHD-21). wp22_gui_parity.py puts this beside the modules that npkshaderc makes of color_picker.npksl and shimmer.npksl.
+//
+//   switch DRIVER FILE N        draws eight frames of both and writes them to FILE. Before frame N, the process with the Vulkan driver is killed
+//
+// All that is needed for either way is in the program from the start: when the GPU is gone, the next frame is a call of another function with the same parameters.
+use "@NPKVULKAN@/src/api/npkvulkan_api.npk".*;
+use "./q16_rt.npk".{EShdKernelSpan};
+use "./color_picker_refl.npk".{ColorPickerParams, ColorPickerPush, COLOR_PICKER_PARAMS_BYTES, color_picker_params_to_q16};
+use "./color_picker_spv.npk".{COLOR_PICKER_SPV, GUI_VERTEX_SPV};
+use "./color_picker_cpu_fb.npk".{eval_color_picker_tile_q16};
+use "./shimmer_refl.npk".{ShimmerParams, SHIMMER_PARAMS_BYTES, shimmer_params_to_q16};
+use "./shimmer_spv.npk".{SHIMMER_SPV};
+use "./shimmer_cpu_fb.npk".{eval_shimmer_tile_q16};
+
+fixed int64:FRAMES = 8i64;
+fixed int32:WIDTH = 160i32;
+fixed int32:HEIGHT = 120i32;
+fixed int64:STRIDE = 640i64;
+fixed int64:PAGE = 76800i64;
+
+func:as_list = List<uint32>(fixed uint32[]:words) never fails {
+    List<uint32>:l = raw list_init::<uint32>(words.len);
+    int64:i = 0i64;
+    while (i < words.len) decreases (words.len - i) { drop list_push(@l, words[i]); i = i + 1i64; }
+    pass l;
+};
+
+// --- The GPU's side
+
+struct:Gpu = { VulkanContext:c; VkLayoutId:layout; VkImageId:page; VkPipelineId:picker; VkPipelineId:shimmer; };
+
+async func:gpu = Gpu(string:driver) {
+    VkInitDesc:how = raw init_desc(driver);
+    how.frame_block = 256i64;
+    VulkanContext:c = relay (await vk_init(@how));
+    LayoutDesc:l = raw layout_desc(12i64, IN_FRAGMENT, false);
+    VkLayoutId:layout = relay (await vk_create_layout(@c, @l));
+    GraphicsPipelineDesc:a = raw quad_pipeline(raw layout_handle(layout), raw as_list(GUI_VERTEX_SPV[0i64...GUI_VERTEX_SPV.len]), raw as_list(COLOR_PICKER_SPV[0i64...COLOR_PICKER_SPV.len]), FORMAT_B8G8R8A8_UNORM, BLEND_OVER);
+    GraphicsPipelineDesc:b = raw quad_pipeline(raw layout_handle(layout), raw as_list(GUI_VERTEX_SPV[0i64...GUI_VERTEX_SPV.len]), raw as_list(SHIMMER_SPV[0i64...SHIMMER_SPV.len]), FORMAT_B8G8R8A8_UNORM, BLEND_OVER);
+    VkPipelineId:picker = relay (await vk_create_pipeline(@c, @a));
+    VkPipelineId:shimmer = relay (await vk_create_pipeline(@c, @b));
+    VkImageId:page = relay (await vk_create_image(@c, ImageDesc{ format: FORMAT_B8G8R8A8_UNORM, second_format: 0i64, width: WIDTH => int64, height: HEIGHT => int64, levels: 1i64, usage: IMAGE_COLOR | IMAGE_COPY_FROM }));
+    pass Gpu{ c: move(c), layout: layout, page: page, picker: picker, shimmer: shimmer };
+};
+
+async func:draw_on_gpu = NIL(Gpu->:g, VkPipelineId:p, fixed uint8[]:params, flt32:time_s, uint8[]:out) {
+    relay (await vk_begin_work(@g.c));
+    int64:place = relay vk_frame_block(@g.c, params);
+    ColorTarget[1]:to = [ColorTarget{ image: raw image_handle(g.page), what: RENDER_CLEAR, clear: [0u32, 0u32, 0u32, 0u32] }];
+    drop add_graphics_pass(@g.c.graph, 0i64, 0i64, WIDTH => int64, HEIGHT => int64, to[0i64...1i64], NO_DEPTH, true);
+    drop cmd_viewport(@g.c.graph.commands, 0i64, 0i64, WIDTH => int64, HEIGHT => int64, 0i64, 0i64, WIDTH => int64, HEIGHT => int64);
+    drop cmd_bind_pipeline(@g.c.graph.commands, raw pipeline_handle(p));
+    drop cmd_bind_frame(@g.c.graph.commands, place);
+    ColorPickerPush:push = ColorPickerPush{ rect_px: [160.0f32, 120.0f32], time_s: time_s };            // the same for every widget
+    string:bytes = string_from_bytes((@push) =>! wild uint8->, 12i64);
+    drop cmd_push_constants(@g.c.graph.commands, 0i64, string_bytes(bytes));
+    drop cmd_draw(@g.c.graph.commands, 3i64, 1i64, 0i64, 0i64);
+    drop end_pass(@g.c.graph);
+    int64:value = relay (await vk_submit_work(@g.c));
+    relay (await vk_wait_for(@g.c, value));
+    relay (await vk_readback_image(@g.c, raw image_handle(g.page), 0i64, 0i64, WIDTH => int64, HEIGHT => int64, out));
+    pass NIL;
+};
+
+// --- A frame, one way or the other
+
+struct:Widgets = { ColorPickerParams:picker; ShimmerParams:shimmer; };
+
+async func:frame_on_gpu = NIL(Gpu->:g, Widgets->:w, flt32:time_s, uint8[]:out) {
+    ColorPickerParams:a = w.picker;
+    string:of_a = string_from_bytes((@a) =>! wild uint8->, COLOR_PICKER_PARAMS_BYTES);
+    relay (await draw_on_gpu(g, g.picker, string_bytes(of_a), time_s, out[0i64...PAGE]));
+    ShimmerParams:b = w.shimmer;
+    string:of_b = string_from_bytes((@b) =>! wild uint8->, SHIMMER_PARAMS_BYTES);
+    relay (await draw_on_gpu(g, g.shimmer, string_bytes(of_b), time_s, out[PAGE...(2i64 * PAGE)]));
+    pass NIL;
+};
+func:frame_on_cpu = NIL(Widgets->:w, int32:time_q16, uint8[]:out) {
+    relay eval_color_picker_tile_q16(out[0i64...PAGE], STRIDE, 0i32, 0i32, WIDTH, HEIGHT, WIDTH, HEIGHT, time_q16, raw color_picker_params_to_q16(w.picker));
+    relay eval_shimmer_tile_q16(out[PAGE...(2i64 * PAGE)], STRIDE, 0i32, 0i32, WIDTH, HEIGHT, WIDTH, HEIGHT, time_q16, raw shimmer_params_to_q16(w.shimmer));
+    pass NIL;
+};
+
+async func:run = NIL(string:driver, cstring:path, int64:killed_at) {
+    Widgets:w = Widgets{
+        picker: ColorPickerParams{ hue_deg: 260.0f32, space: 1u32, pick_: [0.45f32, 0.6f32], ring_px: 20.0f32, gap_px: 4.0f32, cursor_px: 12.0f32 },
+        shimmer: ShimmerParams{ base_color: [0.24f32, 0.25f32, 0.28f32, 1.0f32], band_color: [0.42f32, 0.44f32, 0.5f32, 1.0f32], row_px: 18.0f32, gap_px: 12.0f32, radius_px: 9.0f32, last_row: 0.6f32, band: 0.3f32,
+                                sweeps_per_min: 45i32, rows: 4i32 }
+    };
+    Gpu:g = relay (await gpu(driver));
+    bool:has_gpu = true;
+    buffer:all = buffer_new(FRAMES * (2i64 * PAGE));
+    int64:n = 0i64;
+    int64:by_cpu = 0i64;
+    while (n < FRAMES) decreases (FRAMES - n) {
+        if (n == killed_at) { Result<int64>:killed = sys(62i64, raw vk_driver_pid(@g.c), 9i64); if (killed.is_error) { fail EVkFailed; } }       // SIGKILL
+        uint8[]:out = all[(n * (2i64 * PAGE))...((n + 1i64) * (2i64 * PAGE))];
+        if (has_gpu) {
+            Result<NIL>:r = await frame_on_gpu(@g, @w, (n =>! flt32) / 8.0f32, out);
+            has_gpu = (!r.is_error);
+        }
+        if (!has_gpu) { relay frame_on_cpu(@w, (n * 8192i64) =>! int32, out); by_cpu = by_cpu + 1i64; }
+        n = n + 1i64;
+    }
+    uint8[]:pages = all[0i64...all.len];
+    relay write_file(path, string_from_bytes(pages.ptr, pages.len));
+    relay (await vk_shutdown(@g.c));                    // for one that is lost, too
+    // What was asked for is what has happened
+    if (by_cpu != (is ((killed_at >= 0i64) && (killed_at < FRAMES)) : (FRAMES - killed_at) : 0i64)) { fail EVkFailed; }
+    pass NIL;
+};
+
+async func:main = int32(cstring[]:argv) {
+    if (argv.len < 4i64) { exit 2i32; }
+    int64:n = (argv[3i64].ptr[0i64] => int64) - 48i64;                      // one digit
+    Result<NIL>:r = await run(string_from_bytes(argv[1i64].ptr, argv[1i64].len), argv[2i64], n);
+    exit (is (r.is_error) : 3i32 : 0i32);
+};
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (EDriverSpawn, EDriverFault, EDriverDeadline, EDriverProtocol, EDriverError, EBridgePoisoned, ERingFull, EShmCreate, EShmSeal, EShmMap) { exit 101i32; },
+        (EVkUnsupported, EVkDeviceLost, EVkOutOfMemory, EVkFailed, EVkContextLost, EVkBadUse, EVkBadPipeline, EShdKernelSpan) { exit 102i32; },
+        (BadPath, DeadlineExceeded, OutOfBounds, IntOverflow, DivByZero, DivOverflow, ShiftRange, CastRange, LimitViolated, DecreasesViolated) { exit 103i32; },
+        (HeapOom, HeapBadRequest, StackExhausted, MachineFault, Unreachable, WildLeak, DriverLeak) { exit 104i32; },
+        (*) { exit 105i32; }
+    }
+    exit 106i32;
+};

@@ -5,7 +5,7 @@ hangs a GPU, leaves values undefined or overruns a table.
 tests/test_safety_passes_cve.npk, at -O0 and -O2, compiles about 90 programs through the driver: each one that must be
 refused, with its code and message, beside the largest or plainest one that is still fine. The faults planted here are
 each a check left out, and every one is caught. What the passes make of a shader on a GPU is
-tests/test_safety_lavapipe.npk, once `npkvulkan` exists."""
+in wp20_lavapipe.py beside this file."""
 
 from __future__ import annotations
 

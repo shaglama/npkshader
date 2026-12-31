@@ -1,0 +1,318 @@
+mod:gpu;
+
+// Runs shaders on a Vulkan device through npkvulkan, for tests/gpu/gpu.py: its first argument is the driver, its second a file with the jobs. The answer to each is what the shader has written.
+use "../../../npkvulkan/src/api/npkvulkan_api.npk".*;
+use "../../../nitpick/lib/nbridge.npk".{bridge_stderr_tail};
+
+struct:In = { fixed uint8[]:b; int64:at; };
+func:number_in = int64(In->:i) never fails {
+    if (i.at > i.b.len - 8i64) { i.at = i.b.len; pass 0i64; }
+    uint64:u = 0u64;
+    int64:k = 8i64;
+    while (k > 0i64) decreases k { k = k - 1i64; u = (u << 8u64) | (i.b[i.at + k] => uint64); }
+    i.at = i.at + 8i64;
+    pass (u =>! int64);
+};
+func:bytes_in = fixed uint8[](In->:i) never fails {
+    int64:n = raw number_in(i);
+    if ((n < 0i64) || (n > i.b.len - i.at)) { i.at = i.b.len; pass i.b[0i64...0i64]; }
+    int64:from = i.at;
+    i.at = from + n;
+    pass i.b[from...(from + n)];
+};
+func:shader_in = List<uint32>(In->:i) never fails {
+    fixed uint8[]:t = raw bytes_in(i);
+    List<uint32>:w = raw list_init::<uint32>(t.len >> 2i64);
+    int64:k = 0i64;
+    while (k + 4i64 <= t.len) decreases (t.len - k) { drop list_push(@w, (t[k] => uint32) | ((t[k + 1i64] => uint32) << 8u32) | ((t[k + 2i64] => uint32) << 16u32) | ((t[k + 3i64] => uint32) << 24u32)); k = k + 4i64; }
+    pass (move(w));
+};
+
+func:write_all = NIL(fixed uint8[]:b) never fails {
+    int64:n = 0i64;
+    while (n < b.len) unbounded { Result<int64>:r = sys(1i64, 1i64, b[n...b.len].ptr =>! uint8->, b.len - n); int64:w = r ?| 0i64; if (w <= 0i64) { pass NIL; } n = n + w; }
+    pass NIL;
+};
+func:tell = NIL(int64:code, fixed uint8[]:b) never fails {
+    uint8[16]:head = [];
+    int64:i = 0i64;
+    while (i < 8i64) decreases (8i64 - i) { head[i] = ((code >> (8i64 * i)) & 255i64) =>! uint8; head[8i64 + i] = ((b.len >> (8i64 * i)) & 255i64) =>! uint8; i = i + 1i64; }
+    drop write_all(head[0i64...16i64]);
+    drop write_all(b);
+    pass NIL;
+};
+func:code_of = int64(Error:e) never fails {
+    pick (e) {
+        (EVkBadUse) { pass 1i64; }, (EVkBadPipeline) { pass 2i64; }, (EVkUnsupported) { pass 3i64; }, (EVkFailed) { pass 4i64; }, (EVkOutOfMemory) { pass 5i64; }, (EVkDeviceLost) { pass 6i64; }, (EVkContextLost) { pass 7i64; }, (*) { pass 9i64; }
+    }
+};
+
+// --- What a job has: each binding with its contents
+
+struct:Thing = { int64:binding; int64:type; VkBufferId:b; VkImageId:m; VkSamplerId:s; int64:bytes; int64:format; int64:width; int64:height; };
+fixed int64:NOWHERE = 0i64;
+func:is_image = bool(int64:type) pure never fails { pass ((type == TYPE_SAMPLED_IMAGE) || (type == TYPE_STORAGE_IMAGE) || (type == TYPE_IMAGE_AND_SAMPLER)); };
+
+func:at_least_1 = int64(int64:v) never fails { pass is (v < 1i64) : 1i64 : v; };
+async func:thing_in = Thing(VulkanContext->:c, In->:i, LayoutDesc->:l, int64:stages) {
+    int64:binding = raw number_in(i);
+    int64:type = raw number_in(i);
+    int64:format = raw number_in(i);
+    int64:width = raw number_in(i);
+    int64:height = raw number_in(i);
+    int64:levels = raw number_in(i);                    // of an image, one after the other in the data
+    fixed uint8[]:data = raw bytes_in(i);
+    Thing:t = Thing{ binding: binding, type: type, b: VkBufferId{ slot: 0i32, gen: 0u32 }, m: VkImageId{ slot: 0i32, gen: 0u32 }, s: VkSamplerId{ slot: 0i32, gen: 0u32 }, bytes: data.len, format: format, width: width, height: height };
+    if (!(raw add_binding(l, binding, type, stages))) { fail EVkBadUse; }
+    if (type == TYPE_SAMPLER) { VkSamplerId:made = relay (await vk_create_sampler(c, format != 0i64, 2i64, false)); t.s = made; pass t; }
+    if (raw is_image(type)) {
+        VkImageId:made = relay (await vk_create_image(c, ImageDesc{ format: format, second_format: 0i64, width: width, height: height, levels: levels,
+                                                          usage: IMAGE_COPY_TO | IMAGE_COPY_FROM | (is (type == TYPE_STORAGE_IMAGE) : IMAGE_STORAGE : IMAGE_SAMPLED) }));
+        t.m = made;
+        int64:at = 0i64;
+        int64:level = 0i64;
+        while (level < levels) decreases (levels - level) {
+            int64:w = raw at_least_1(width >> level);
+            int64:h = raw at_least_1(height >> level);
+            int64:row = w * (raw format_bytes(format));
+            relay (await vk_upload_image_region(c, t.m, level, 0i64, 0i64, w, h, data[at...at + (row * h)], row));
+            at = at + (row * h);
+            level = level + 1i64;
+        }
+        pass t;
+    }
+    VkBufferId:made = relay (await vk_create_buffer(c, data.len, BUFFER_COPY_TO | BUFFER_COPY_FROM | (is (type == TYPE_UNIFORM) : BUFFER_UNIFORM : BUFFER_STORAGE), BufferHome.Device));
+    t.b = made;
+    relay (await vk_upload_buffer(c, t.b, 0i64, data));
+    pass t;
+};
+func:pushed = PushedDescriptor(Thing:t) never fails {
+    int64:thing = is (t.type == TYPE_SAMPLER) : (raw sampler_handle(t.s)) : (is (raw is_image(t.type)) : (raw image_handle(t.m)) : (raw buffer_handle(t.b)));
+    pass PushedDescriptor{ binding: t.binding, type: t.type, thing: thing, offset: 0i64, bytes: is ((t.type == TYPE_UNIFORM) || (t.type == TYPE_STORAGE)) : t.bytes : 0i64, sampler: 0i64 };
+};
+func:use_things = NIL(RenderGraph->:g, List<Thing>->:all, int64:stages) never fails {
+    int64:k = 0i64;
+    while (k < (<-all).count) decreases ((<-all).count - k) {
+        Thing:t = (<-all)[k];
+        if (t.type == TYPE_UNIFORM) { drop pass_uses_buffer(g, raw buffer_handle(t.b), stages, ACCESS_UNIFORM_READ); }
+        if (t.type == TYPE_STORAGE) { drop pass_uses_buffer(g, raw buffer_handle(t.b), stages, ACCESS_STORAGE_READ | ACCESS_STORAGE_WRITE); }
+        if (t.type == TYPE_SAMPLED_IMAGE) { drop pass_samples(g, raw image_handle(t.m), stages); }
+        if (t.type == TYPE_STORAGE_IMAGE) { drop pass_uses(g, GraphUse{ thing: raw image_handle(t.m), is_image: true, level: 0i64, stages: stages, access: ACCESS_STORAGE_READ | ACCESS_STORAGE_WRITE, layout: LAYOUT_GENERAL, forget: false }); }
+        k = k + 1i64;
+    }
+    pass NIL;
+};
+func:push_things = NIL(RenderGraph->:g, List<Thing>->:all) never fails {
+    PushedDescriptor[16]:d = [];
+    int64:n = (<-all).count;
+    if ((n < 1i64) || (n > 16i64)) { pass NIL; }
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) { d[k] = raw pushed((<-all)[k]); k = k + 1i64; }
+    drop graph_push_descriptors(g, d[0i64...n]);
+    pass NIL;
+};
+// What the shader can have written, one thing after the other.
+async func:results = NIL(VulkanContext->:c, List<Thing>->:all, List<uint8>->:out) {
+    int64:k = 0i64;
+    while (k < (<-all).count) decreases ((<-all).count - k) {
+        Thing:t = (<-all)[k];
+        k = k + 1i64;
+        if ((t.type != TYPE_STORAGE) && (t.type != TYPE_STORAGE_IMAGE)) { continue; }
+        buffer:got = buffer_new(t.bytes);
+        if (t.type == TYPE_STORAGE_IMAGE) { relay (await vk_readback_image(c, raw image_handle(t.m), 0i64, 0i64, t.width, t.height, got[0i64...got.len])); }
+        else {
+            VkBufferId:back = relay (await vk_create_buffer(c, t.bytes, BUFFER_COPY_TO, BufferHome.ReadBack));
+            relay (await vk_begin_work(c));
+            drop add_transfer_pass(@c.graph);
+            drop pass_uses_buffer(@c.graph, raw buffer_handle(t.b), STAGE_COPY, ACCESS_COPY_READ);
+            drop pass_uses_buffer(@c.graph, raw buffer_handle(back), STAGE_COPY, ACCESS_COPY_WRITE);
+            drop cmd_copy_buffer(@c.graph.commands, raw buffer_handle(t.b), 0i64, raw buffer_handle(back), 0i64, t.bytes);
+            drop end_pass(@c.graph);
+            int64:value = relay (await vk_submit_work(c));
+            relay (await vk_wait_for(c, value));
+            relay (await vk_read_buffer(c, back, 0i64, got[0i64...got.len]));
+            discard(raw vk_destroy_buffer(c, back));
+        }
+        int64:i = 0i64;
+        while (i < got.len) decreases (got.len - i) { drop list_push(out, got[i]); i = i + 1i64; }
+    }
+    pass NIL;
+};
+func:drop_things = NIL(VulkanContext->:c, List<Thing>->:all) never fails {
+    int64:k = 0i64;
+    while (k < (<-all).count) decreases ((<-all).count - k) {
+        Thing:t = (<-all)[k];
+        if (raw is_image(t.type)) { discard(raw vk_destroy_image(c, t.m)); } else if (t.type != TYPE_SAMPLER) { discard(raw vk_destroy_buffer(c, t.b)); }
+        k = k + 1i64;
+    }
+    pass NIL;
+};
+
+// --- Jobs
+
+async func:compute = NIL(VulkanContext->:c, In->:i, List<uint8>->:out) {
+    List<uint32>:shader = raw shader_in(i);
+    fixed uint8[]:push = raw bytes_in(i);
+    int64:x = raw number_in(i);
+    int64:y = raw number_in(i);
+    int64:z = raw number_in(i);
+    LayoutDesc:l = raw layout_desc(push.len, is (push.len > 0i64) : IN_COMPUTE : 0i64, false);
+    List<Thing>:all = raw list_init::<Thing>(4i64);
+    int64:n = raw number_in(i);
+    while (n > 0i64) decreases n { n = n - 1i64; Thing:t = relay (await thing_in(c, i, @l, IN_COMPUTE)); drop list_push(@all, t); }
+    VkLayoutId:layout = relay (await vk_create_layout(c, @l));
+    ComputePipelineDesc:q = ComputePipelineDesc{ layout: raw layout_handle(layout), shader: move(shader) };
+    VkPipelineId:p = relay (await vk_create_compute_pipeline(c, @q));
+    relay (await vk_begin_work(c));
+    drop add_compute_pass(@c.graph);
+    drop use_things(@c.graph, @all, STAGE_COMPUTE);
+    drop cmd_bind_pipeline(@c.graph.commands, raw pipeline_handle(p));
+    if (push.len > 0i64) { drop cmd_push_constants(@c.graph.commands, 0i64, push); }
+    drop push_things(@c.graph, @all);
+    drop cmd_dispatch(@c.graph.commands, x, y, z);
+    drop end_pass(@c.graph);
+    int64:value = relay (await vk_submit_work(c));
+    relay (await vk_wait_for(c, value));
+    relay (await results(c, @all, out));
+    discard(raw vk_destroy_pipeline(c, p));
+    drop drop_things(c, @all);
+    pass NIL;
+};
+
+async func:draw = NIL(VulkanContext->:c, In->:i, List<uint8>->:out) {
+    List<uint32>:vertex = raw shader_in(i);
+    List<uint32>:fragment = raw shader_in(i);
+    fixed uint8[]:push = raw bytes_in(i);
+    int64:push_stages = raw number_in(i);
+    fixed uint8[]:block = raw bytes_in(i);              // set 0, binding 0
+    int64:width = raw number_in(i);
+    int64:height = raw number_in(i);
+    int64:format = raw number_in(i);
+    int64:blend = raw number_in(i);
+    int64:depth = raw number_in(i);
+    int64:vertices = raw number_in(i);
+    int64:instances = raw number_in(i);
+    LayoutDesc:l = raw layout_desc(push.len, push_stages, false);
+    // Vertices
+    GraphicsPipelineDesc:d = raw quad_pipeline(0i64, move(vertex), move(fragment), format, blend);
+    d.flags = is ((raw number_in(i)) != 0i64) : PIPE_STRIP : 0i64;
+    if (depth != 0i64) { d.depth = FORMAT_D32_SFLOAT; d.compare = COMPARE_GREATER_EQUAL; d.flags = d.flags | PIPE_DEPTH_WRITE; }
+    List<VkBufferId>:sources = raw list_init::<VkBufferId>(1i64);
+    int64:n = raw number_in(i);
+    while (n > 0i64) decreases n {
+        n = n - 1i64;
+        int64:stride = raw number_in(i);
+        bool:each = ((raw number_in(i)) != 0i64);
+        fixed uint8[]:data = raw bytes_in(i);
+        VkBufferId:v = relay (await vk_create_buffer(c, data.len, BUFFER_VERTEX | BUFFER_COPY_TO, BufferHome.Device));
+        relay (await vk_upload_buffer(c, v, 0i64, data));
+        d.buffers[d.buffer_count] = VertexBuffer{ stride: stride, per_instance: each };
+        d.buffer_count = d.buffer_count + 1i64;
+        drop list_push(@sources, v);
+    }
+    n = raw number_in(i);
+    while (n > 0i64) decreases n {
+        n = n - 1i64;
+        int64:location = raw number_in(i);
+        int64:from = raw number_in(i);
+        int64:kind = raw number_in(i);
+        d.attributes[d.attribute_count] = VertexAttribute{ location: location, from: from, format: kind, offset: raw number_in(i) };
+        d.attribute_count = d.attribute_count + 1i64;
+    }
+    List<Thing>:all = raw list_init::<Thing>(4i64);
+    n = raw number_in(i);
+    while (n > 0i64) decreases n { n = n - 1i64; Thing:t = relay (await thing_in(c, i, @l, IN_VERTEX | IN_FRAGMENT)); drop list_push(@all, t); }
+    VkLayoutId:layout = relay (await vk_create_layout(c, @l));
+    d.layout = raw layout_handle(layout);
+    VkPipelineId:p = relay (await vk_create_pipeline(c, @d));
+    VkImageId:target = relay (await vk_create_image(c, ImageDesc{ format: format, second_format: 0i64, width: width, height: height, levels: 1i64, usage: IMAGE_COLOR | IMAGE_COPY_FROM }));
+    relay (await vk_begin_work(c));
+    int64:place = 0i64;
+    if (block.len > 0i64) { place = relay vk_frame_block(c, block); }
+    DepthTarget:z = NO_DEPTH;
+    if (depth != 0i64) { z = DepthTarget{ image: raw transient_image(@c.graph, TransientDesc{ format: FORMAT_D32_SFLOAT, second_format: 0i64, width: width, height: height, usage: IMAGE_DEPTH }), what: RENDER_CLEAR, clear: 0u32 }; }
+    ColorTarget[1]:to = [ColorTarget{ image: raw image_handle(target), what: RENDER_CLEAR, clear: [0u32, 0u32, 0u32, 0u32] }];
+    drop add_graphics_pass(@c.graph, 0i64, 0i64, width, height, to[0i64...1i64], z, true);
+    drop use_things(@c.graph, @all, STAGE_VERTEX | STAGE_FRAGMENT);
+    n = 0i64;
+    while (n < sources.count) decreases (sources.count - n) { drop pass_uses_buffer(@c.graph, raw buffer_handle(sources[n]), STAGE_ATTRIBUTES, ACCESS_ATTRIBUTE_READ); n = n + 1i64; }
+    drop cmd_viewport(@c.graph.commands, 0i64, 0i64, width, height, 0i64, 0i64, width, height);
+    drop cmd_bind_pipeline(@c.graph.commands, raw pipeline_handle(p));
+    if (block.len > 0i64) { drop cmd_bind_frame(@c.graph.commands, place); }
+    if (push.len > 0i64) { drop cmd_push_constants(@c.graph.commands, 0i64, push); }
+    drop push_things(@c.graph, @all);
+    n = 0i64;
+    while (n < sources.count) decreases (sources.count - n) { drop cmd_bind_vertices(@c.graph.commands, n, raw buffer_handle(sources[n]), 0i64); n = n + 1i64; }
+    drop cmd_draw(@c.graph.commands, vertices, instances, 0i64, 0i64);
+    drop end_pass(@c.graph);
+    int64:value = relay (await vk_submit_work(c));
+    relay (await vk_wait_for(c, value));
+    buffer:got = buffer_new((raw format_bytes(format)) * (width * height));
+    relay (await vk_readback_image(c, raw image_handle(target), 0i64, 0i64, width, height, got[0i64...got.len]));
+    relay (await results(c, @all, out));
+    n = 0i64;
+    while (n < got.len) decreases (got.len - n) { drop list_push(out, got[n]); n = n + 1i64; }
+    discard(raw vk_destroy_pipeline(c, p));
+    discard(raw vk_destroy_image(c, target));
+    n = 0i64;
+    while (n < sources.count) decreases (sources.count - n) { discard(raw vk_destroy_buffer(c, sources[n])); n = n + 1i64; }
+    drop drop_things(c, @all);
+    pass NIL;
+};
+
+async func:run = NIL(string:driver, fixed uint8[]:file) {
+    VkInitDesc:how = raw init_desc(driver);
+    how.frame_block = 1024i64;
+    how.deadlines.call_ms = 20000i64;
+    VulkanContext:c = relay (await vk_init(@how));
+    In:i = In{ b: file, at: 0i64 };
+    while (i.at < file.len) unbounded {
+        int64:kind = raw number_in(@i);
+        fixed uint8[]:job = raw bytes_in(@i);
+        In:j = In{ b: job, at: 0i64 };
+        List<uint8>:got = raw list_init::<uint8>(4096i64);
+        int64:code = 0i64;
+        if (kind == 0i64) { Result<NIL>:r = await compute(@c, @j, @got); if (r.is_error) { code = raw code_of(r.err); } }
+        else { Result<NIL>:r = await draw(@c, @j, @got); if (r.is_error) { code = raw code_of(r.err); } }
+        drop tell(code, got[0i64...(is (code == 0i64) : got.count : 0i64)]);
+    }
+    // What the validation layer has said
+    VkCounters:n = relay (await vk_counters(@c));
+    string:words = bridge_stderr_tail(@c.link.driver.bridge) ?| "";
+    drop tell(1000i64 + (1000i64 * n.errors) + n.warnings, string_bytes(words));
+    relay (await vk_shutdown(@c));
+    pass NIL;
+};
+
+func:whole_file = buffer(string:name) never fails {
+    string:path = string_concat(name, "\0");
+    Result<int64>:f = sys(257i64, -100i64, string_bytes(path).ptr =>! uint8->, 0i64, 0i64);
+    int64:file = f ?| -1i64;
+    if (file < 0i64) { pass buffer_new(0i64); }
+    Result<int64>:e = sys(8i64, file, 0i64, 2i64);
+    int64:size = e ?| 0i64;
+    Result<int64>:s = sys(8i64, file, 0i64, 0i64);
+    if (s.is_error) { pass buffer_new(0i64); }
+    buffer:b = buffer_new(size);
+    int64:n = 0i64;
+    while (n < size) unbounded { Result<int64>:r = sys(0i64, file, b[n...size].ptr, size - n); int64:got = r ?| 0i64; if (got <= 0i64) { break; } n = n + got; }
+    pass b;
+};
+async func:main = int32(cstring[]:argv) {
+    if (argv.len < 3i64) { exit 2i32; }
+    buffer:file = raw whole_file(string_from_bytes(argv[2i64].ptr, argv[2i64].len));
+    Result<NIL>:r = await run(string_from_bytes(argv[1i64].ptr, argv[1i64].len), file[0i64...file.len]);
+    int32:code = 0i32;
+    if (r.is_error) { code = (10i64 + (raw code_of(r.err))) =>! int32; }
+    exit code;
+};
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (EDriverSpawn, EDriverFault, EDriverDeadline, EDriverProtocol, EDriverError, EBridgePoisoned, ERingFull, EShmCreate, EShmSeal, EShmMap) { exit 101i32; },
+        (EVkUnsupported, EVkDeviceLost, EVkOutOfMemory, EVkFailed, EVkContextLost, EVkBadUse, EVkBadPipeline) { exit 102i32; },
+        (BadPath, DeadlineExceeded, OutOfBounds, IntOverflow, DivByZero, DivOverflow, ShiftRange, LimitViolated, DecreasesViolated) { exit 103i32; },
+        (HeapOom, HeapBadRequest, StackExhausted, MachineFault, Unreachable, WildLeak, DriverLeak) { exit 104i32; },
+        (*) { exit 105i32; }
+    }
+    exit 106i32;
+};

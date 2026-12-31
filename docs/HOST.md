@@ -66,6 +66,15 @@ Its SPIR-V module has one fragment entry point, `main`. Together with `GUI_VERTE
 | Set 0, binding 0, uniform buffer | `params`, if there are any |
 | Location 0 | The colour, multiplied by alpha: blend with `ONE`, `ONE_MINUS_SRC_ALPHA` |
 
+Nitpick reads a struct as bytes only when it's told to. This is a view of `params` for the call that fills the buffer, and nothing is copied:
+
+```
+string:bytes = string_from_bytes((@params) =>! wild uint8->, BADGE_PARAMS_BYTES);
+relay vk_frame_block(@context, string_bytes(bytes));            // npkvulkan's
+```
+
+[`switch.npk.in`](../tests/gpu/switch.npk.in) is a whole program with two pipelines like that, on [npkvulkan](https://github.com/shaglama/npkvulkan).
+
 The same widget on the CPU is a function call, described in [FAILOVER.md](FAILOVER.md).
 
 ## Bundles

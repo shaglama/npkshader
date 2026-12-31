@@ -5,7 +5,8 @@
 # written at its top. --part 2/3 runs every third step, beginning with the second: three machines share the work.
 #
 # NIKOS is needed. Where it is not installed, as on hosted runners, NPKSHADER_ALLOW_NO_NIKOS=1 leaves the proofs out and
-# says so; everything else runs.
+# says so; everything else runs. Four suites run shaders on Vulkan: they need npkvulkan and Nitpick checked out beside this
+# repository, a C compiler, Mesa's lavapipe and Khronos' validation layer. NPKSHADER_ALLOW_NO_GPU=1 leaves these out.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
@@ -24,6 +25,15 @@ if command -v "${IKOS_PP:-ikos-pp}" >/dev/null 2>&1 && command -v "${IKOS_ANALYZ
 elif [[ "${NPKSHADER_ALLOW_NO_NIKOS:-0}" != "1" ]]; then
     echo "[ci] FAIL: ikos-pp / ikos-analyzer not found (set NPKSHADER_ALLOW_NO_NIKOS=1 to do without the proofs)" >&2
     exit 1
+fi
+
+has_gpu=1
+if missing="$(python3 -B tests/gpu/gpu.py)" && [[ -n "$missing" ]]; then
+    has_gpu=0
+    if [[ "${NPKSHADER_ALLOW_NO_GPU:-0}" != "1" ]]; then
+        echo "[ci] FAIL: $missing not found (set NPKSHADER_ALLOW_NO_GPU=1 to do without the suites on Vulkan)" >&2
+        exit 1
+    fi
 fi
 
 count=0 ran=0
@@ -69,6 +79,14 @@ step "WP-SHD-34 interpreter, the kernels' pixels bit for bit (PORT-SHD-15, AT-SH
 step "WP-SHD-27 generated modules under NIKOS (AT-SHD-17, AT-SHD-24)" bash tests/test_generated_npk_nikos.sh
 step "WP-SHD-30 speed, against the recorded figures (AT-SHD-27)" python3 -B tests/wp30_bench/wp30_bench.py
 step "WP-SHD-33 Q16.16 scalar+SIMD runtime (AT-SHD-25)" python3 -B tests/wp33_q16_rt/wp33_q16_rt.py
+if (( has_gpu )); then
+    step "WP-SHD-20 safety rules on lavapipe (AT-SHD-07, AT-SHD-09, AT-SHD-10)" python3 -B tests/wp20_safety/wp20_lavapipe.py
+    step "WP-SHD-21 struct layouts on lavapipe (AT-SHD-16)" python3 -B tests/wp21_layout/wp21_lavapipe.py
+    step "WP-SHD-22 GPU against CPU kernels, and from one to the other (AT-SHD-13, AT-SHD-18, AT-SHD-21)" python3 -B tests/wp22_gui_parity/wp22_gui_parity.py
+    step "WP-SHD-22 the rest of the corpus on lavapipe (AT-SHD-13)" python3 -B tests/wp22_gui_parity/wp22_corpus.py
+else
+    echo "[ci] the four suites on Vulkan are SKIPPED: $missing not found"
+fi
 if (( has_nikos )); then
     step "NIKOS gate: 56 controls + prepared programs" python3 -B tests/nikos_gate.py
     echo "[ci] $ran of $count GATES GREEN"

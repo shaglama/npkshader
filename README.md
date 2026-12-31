@@ -46,8 +46,7 @@ fn knob(in_uv: vec2<f32>, rect_px: vec2<f32>, time_s: f32, params: Knob) -> vec4
 ## What's missing
 
 Metal and Direct3D. The language and the compiler are made for them, but the back ends come with the Windows and macOS versions of the [GUI stack](https://github.com/shaglama/npkgui) this is
-part of. Then there are the checks that run shaders on a GPU from Nitpick. They wait for `npkvulkan`, the next library in that stack; until then, pictures that Mesa's lavapipe drew once from this
-compiler's SPIR-V are what the kernels are compared with.
+part of. And a test on a graphics card: so far every shader has run on lavapipe, Mesa's Vulkan for the CPU.
 
 ## Build it
 
@@ -60,7 +59,7 @@ build/npkshaderc_main.O2 --help                          # copy it to anywhere a
 examples/badge/run.sh build/npkshaderc_main.O2           # build/badge/badge.ppm
 ```
 
-On Ubuntu 24.04, `.github/ci/setup-tools.sh DIR` fetches all of it, checks it against the pinned hashes and writes `DIR/env.sh` to source.
+On Ubuntu 26.04, `.github/ci/setup-tools.sh DIR` fetches all of it, checks it against the pinned hashes and writes `DIR/env.sh` to source.
 
 ## Test it
 
@@ -70,16 +69,19 @@ scripts/ci.sh                                            # with NIKOS installed
 python3 tests/wp19_cli/wp19_cli.py                       # one suite
 ```
 
-GitHub runs the first of these for every push and pull request; it doesn't have NIKOS. Where `spirv-val` and `spirv-dis` are installed, they're asked too. Each suite says at its top what it checks, and
+GitHub runs the first of these for every push and pull request; it doesn't have NIKOS. Four suites run shaders on Vulkan, by way of [npkvulkan](https://github.com/shaglama/npkvulkan). They need that
+and Nitpick checked out beside this repository, a C compiler, and the packages `mesa-vulkan-drivers` and `vulkan-validationlayers`; without these, `NPKSHADER_ALLOW_NO_GPU=1` leaves them out. Where `spirv-val` and `spirv-dis` are installed, they're asked too. Each suite says at its top what it checks, and
 proves that it does by planting mistakes in copies of the source and catching them. Some of what they do:
 
 | | |
 |---|---|
 | `tests/wp17_fuzz` | 50,000 random and damaged programs: no crash, no silent refusal, every result valid. 150 small programs that break one rule each, with the message they get |
 | `tests/wp34_interp` | 269 shaders, 200 of them random: the CPU kernels and the interpreter draw the same bytes |
-| `tests/wp15_cpu_kernel`, `tests/wp16_stdlib_ui` | Kernels against pictures from lavapipe |
+| `tests/wp15_cpu_kernel`, `tests/wp16_stdlib_ui` | Kernels against recorded pictures from lavapipe, for machines without it |
+| `tests/wp22_gui_parity` | GPU and CPU draw the same 194 pictures; the driver is killed between two frames, and the kernels draw the next one. The other 30 example shaders run on Vulkan, and every number they write is compared with a second calculation |
+| `tests/wp20_safety` | Everything that has to be refused is. On Vulkan: 32,670 results of operators at the edges of their types, endless loops that end, 990 reads and writes far outside of arrays that stay inside |
 | `tests/wp27_generated` | NIKOS proves the generated modules for every input, and that no index, sum, division or shift in a kernel can trap |
-| `tests/wp21_layout` | Struct layouts against tables written by hand from the Vulkan specification, and random ones against a second calculation |
+| `tests/wp21_layout` | Struct layouts against tables written by hand from the Vulkan specification, and random ones against a second calculation and on their way through a GPU and back |
 | `tests/wp24_const_fold` | 40,000 pairs of numbers and 9,600 expressions through the constant folder, against Python |
 | `tests/wp23_spirv_disasm` | The disassembler against `spirv-dis`, letter for letter |
 | `tests/wp28_reproducible` | The same bytes from sources in any order |
